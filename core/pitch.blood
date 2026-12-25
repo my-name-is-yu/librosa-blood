@@ -1,0 +1,160 @@
+namespace librosa
+
+priv fn pitch_bad(message: str) -> Error { Error.Parameter { message: message.clone() } }
+
+priv fn pitch_check_rate(sr: f64) fails { Error } {
+    if !(sr > 0.0 && sr.is_finite()) { fail pitch_bad("sr=$sr must be a positive number") }
+}
+
+/// Note names have to go through `note_to_hz` first.
+pub struct PiptrackOptions {
+    pub sr: f64 = 22050.0
+    /// With a given spectrogram, only the fallback when its number of bins fits.
+    pub n_fft: Option<u64> = .Some(2048)
+    /// `win_length / 4` by default.
+    pub hop_length: Option<u64> = .None
+    /// Bins below `fmin` or not below `fmax`, in Hz, are never pitches.
+    pub fmin: f64 = 150.0
+    pub fmax: f64 = 4000.0
+    /// A peak counts when it exceeds this fraction of the statistic `ref` of its frame.
+    pub threshold: f64 = 0.1
+    /// `n_fft` by default.
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+    /// A statistic is taken over all bins of each frame. A value is compared with peaks directly, without
+    /// `threshold`.
+    pub ref: Reference = .Max
+}
+
+/// What `piptrack` finds. Both arrays have the shape of the spectrogram, `(.., n_bins, n_frames)`, and are 0
+/// where there is no peak.
+pub struct Piptrack {
+    /// The interpolated frequency of each peak in Hz.
+    pub pitches: Array
+    /// The interpolated height of each peak.
+    pub magnitudes: Array
+}
+
+/// Pitches as the peaks of each frame of a spectrogram, refined by fitting a parabola to the peak and its
+/// neighbours. A peak in the very last bin, which only an odd `n_fft` allows, stays unrefined.
+pub fn piptrack(source: SpectrogramSource, options: PiptrackOptions = PiptrackOptions {}) -> Piptrack fails { Error } {
+    pitch_check_rate(options.sr)?
+    let spec = spectrogram(source, .{
+        n_fft: options.n_fft
+        hop_length: options.hop_length
+        win_length: options.win_length
+        window: options.window.clone()
+        center: options.center
+        pad_mode: options.pad_mode
+    })?
+    let (bins, cols) = (spec.s.rows(), spec.s.cols())
+    let size = bins * cols
+    let out = Piptrack { pitches: Array.zeros(spec.s.shape.clone()), magnitudes: Array.zeros(spec.s.shape.clone()) }
+    if size == 0 { return out }
+    if spec.s.min() < 0.0 { for v in mut spec.s.data { v = v.abs() } }
+    let freqs = fft_frequencies(.{ sr: options.sr, n_fft: spec.n_fft })
+    for b in 0..spec.s.batches() {
+        let s = spec.s.data.view_of()[b * size..(b + 1) * size]
+        let least = pitch_references(s, cols, options.ref, options.threshold)?
+        for k in 1..bins {
+            // The upper limit is exclusive even at the Nyquist frequency.
+            let f = freqs[k]
+            if !(f >= options.fmin && f < options.fmax && f < options.sr / 2.0) { continue }
+            let last = k + 1 == bins
+            let (here, below) = (s[k * cols..(k + 1) * cols], s[(k - 1) * cols..k * cols])
+            let above = if last { here } else { s[(k + 1) * cols..(k + 2) * cols] }
+            for t in 0..cols {
+                let (v, lo, hi) = (here[t], below[t], above[t])
+                if !(v > lo && v >= hi && v > least[t]) { continue }
+                let shift = if last { 0.0 } else { pitch_shift(lo, v, hi) }
+                let at = b * size + k * cols + t
+                out.pitches.data[at] = (k.to_f64() + shift) * options.sr / spec.n_fft.to_f64()
+                out.magnitudes.data[at] = v + 0.5 * (0.5 * (hi - lo)) * shift
+            }
+        }
+    }
+    out
+}
+
+/// How far from the middle of three samples the vertex of the parabola through them lies; 0 if that is not
+/// within a sample.
+@inline
+priv fn pitch_shift(lo: f64, v: f64, hi: f64) -> f64 {
+    let a = hi + lo - 2.0 * v
+    let b = 0.5 * (hi - lo)
+    if b.abs() < a.abs() { (0.0 - b) / a } else { 0.0 }
+}
+
+/// The value a peak has to exceed in each column of `s`.
+priv fn pitch_references(s: [f64], cols: u64, ref: Reference, threshold: f64) -> Vec<f64> fails { Error } {
+    if ref is .Value(v) { return Vec.filled<f64>(cols, v.abs()) }
+    if ref is .Max {
+        let out = s[..cols].to_vec()
+        for r in 1..s.len() / cols {
+            let row = s[r * cols..(r + 1) * cols]
+            for t in 0..cols { if row[t] > out[t] || row[t].is_nan() { out[t] = row[t] } }
+        }
+        for v in mut out { v *= threshold }
+        return out
+    }
+    let lane = Vec.filled<f64>(s.len() / cols, 0.0)
+    let out: Vec<f64> = Vec.with_capacity(cols)
+    for t in 0..cols {
+        for r in 0..lane.len() { lane[r] = s[r * cols + t] }
+        out.push(threshold * spectrum_reference(lane, ref)?)
+    }
+    out
+}
+
+@derive(Copy)
+pub struct PitchTuningOptions {
+    /// The width of the histogram bins, in fractions of a pitch bin.
+    pub resolution: f64 = 0.01
+    pub bins_per_octave: u64 = 12
+}
+
+/// The most common deviation of `frequencies` in Hz from the scale tuned to A440: a fraction of a bin in
+/// `[-0.5, 0.5)`. Frequencies that are not positive are left out; without any others, the result is 0.
+pub fn pitch_tuning(frequencies: [f64], options: PitchTuningOptions = PitchTuningOptions {}) -> f64 fails { Error } {
+    let steps = (1.0 / options.resolution).ceil()
+    if !(options.resolution > 0.0 && steps >= 1.0 && steps <= 1e8) {
+        fail pitch_bad("resolution=${options.resolution} must be between 0 and 1")
+    }
+    let bins = options.bins_per_octave.to_f64()
+    let residual: Vec<f64> = []
+    for f in frequencies {
+        if !(f > 0.0) { continue }
+        let x = bins * hz_to_octs(f)
+        let r = x - x.floor()
+        // Just below the next bin up is a small negative deviation from it.
+        residual.push(if r >= 0.5 { r - 1.0 } else { r })
+    }
+    if residual.is_empty() { return 0.0 }
+    let edges = librosa.util.linspace(-0.5, 0.5, steps.to_u64() + 1)
+    let counts = librosa.util.histogram(residual, edges)?
+    let best: u64 = 0
+    for k in 1..counts.len() { if counts[k] > counts[best] { best = k } }
+    edges[best]
+}
+
+pub struct EstimateTuningOptions {
+    /// The width of the histogram bins, in fractions of a pitch bin.
+    pub resolution: f64 = 0.01
+    pub bins_per_octave: u64 = 12
+    /// How pitches are found, including `sr` and `n_fft`: Python's remaining keyword arguments.
+    pub track: PiptrackOptions = PiptrackOptions {}
+}
+
+/// `pitch_tuning` of the louder half of the pitches that `piptrack` finds in any channel.
+pub fn estimate_tuning(
+    source: SpectrogramSource, options: EstimateTuningOptions = EstimateTuningOptions {}
+) -> f64 fails { Error } {
+    let found = piptrack(source, options.track)?
+    let (pitches, mags) = (found.pitches.data.view_of(), found.magnitudes.data.view_of())
+    let heights = [mags[i] for i in 0..mags.len() if pitches[i] > 0.0]
+    let threshold = if heights.is_empty() { 0.0 } else { librosa.util.median(heights) }
+    let loud = [pitches[i] for i in 0..mags.len() if pitches[i] > 0.0 && mags[i] >= threshold]
+    pitch_tuning(loud, .{ resolution: options.resolution, bins_per_octave: options.bins_per_octave })?
+}
