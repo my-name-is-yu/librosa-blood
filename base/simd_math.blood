@@ -63,6 +63,23 @@ pub fn append(mut out: Vec<f64>, xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> fr
     }
 }
 
+/// Appends `f` of the pairs of elements of `xs` and `ys`, which have the same length, to `out`, like `collect`.
+@inline(always)
+pub fn append_pairs(mut out: Vec<f64>, xs: [f64], ys: [f64], f: (simd<f64, 4>, simd<f64, 4>) -> simd<f64, 4> from { f }) {
+    let (n, at) = (xs.len(), out.len())
+    assert ys.len() == n
+    out.reserve(n)
+    let i: u64 = 0
+    while i < n {
+        let full = n - i >= 4
+        let x = if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) }
+        let y = if full { std.simd.f64x4.load_slice(ys, i) } else { load_rest(ys, i) }
+        let r = f(x, y).to_array()
+        if full { out.items.copy_from_slice(at + i, r, 0, 4) } else { out.items.copy_from_slice(at + i, r, 0, n - i) }
+        i += 4
+    }
+}
+
 /// Replaces `xs` by `f` of it, four elements at a time. The last group is filled up with ones.
 @inline(always)
 pub fn each(mut xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) {

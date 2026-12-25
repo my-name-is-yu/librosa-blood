@@ -326,55 +326,71 @@ pub fn spectral_flatness(
 ) -> librosa.Array fails { librosa.Error } {
     let o = options
     if !(o.amin > 0.0) { fail spectral_bad("amin must be strictly positive") }
-    let r = spectral_magnitudes(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode)?
-    for x in mut r.s.data { x = o.amin.maximum(if o.power == 2.0 { x * x } else { x.pow(o.power) }) }
-    let logs = spectral_log_sums(r.s)
-    let sums = spectral_sum(r.s.shape, { i, mut sums =>
-        let row = r.s.row(i)
-        for t in 0..row.len() { sums[t] += row[t] }
-    })
-    let n = r.s.rows().to_f64()
-    librosa.Array.new(logs.shape.clone(), [(logs.data[t] / n).exp() / (sums.data[t] / n) for t in 0..logs.len()])
+    // The powers of a signal come straight from its spectrum.
+    let given = source is .Spectrogram(_)
+    let r = if given {
+        spectral_magnitudes(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode)?
+    } else {
+        spectral_input(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode, o.power)?
+    }
+    if given { librosa.simd.pow(mut r.s.data, o.power) }
+    let (bins, cols) = (r.s.rows(), r.s.cols())
+    let out: Vec<f64> = Vec.with_capacity(r.s.batches() * cols)
+    for b in 0..r.s.batches() {
+        let (logs, sums) = spectral_floored_sums(r.s.data.view_of()[b * bins * cols..(b + 1) * bins * cols], cols, o.amin)
+        let n = bins.to_f64()
+        for t in 0..cols { logs[t] /= n }
+        librosa.simd.exp(mut logs)
+        for t in 0..cols { out.push(logs[t] / (sums[t] / n)) }
+    }
+    librosa.Array.new(spectral_shape(r.s.shape, 1), move out)
 }
 
 priv const SPECTRAL_FRACTION: u64 = (1 << 52) - 1
 priv const SPECTRAL_ONE: u64 = 1023 << 52
 
-/// The sum of the logarithms of each column of `s`, whose elements are positive or NaN: `(.., 1, n_frames)`.
-priv fn spectral_log_sums(s: librosa.Array) -> librosa.Array {
-    for x in s.data {
-        if !(x >= librosa.util.tiny() && x.is_finite()) {
-            return spectral_sum(s.shape, { i, mut sums =>
-                let row = s.row(i)
-                for t in 0..row.len() { sums[t] += row[t].ln() }
-            })
-        }
-    }
+/// For each column of the powers `s`, the sums of the logarithms and of the powers themselves, none counted as less than
+/// `amin`.
+priv fn spectral_floored_sums(s: [f64], cols: u64, amin: f64) -> (Vec<f64>, Vec<f64>) {
     // One logarithm per column: that of the product of the mantissas, which lie in [1, 2). The exponents are summed.
-    let (bins, cols) = (s.rows(), s.cols())
+    let (logs, sums) = (Vec.filled<f64>(cols, 0.0), Vec.filled<f64>(cols, 0.0))
     let (product, exponent) = (Vec.filled<f64>(cols, 1.0), Vec.filled<u64>(cols, 0))
-    spectral_sum(s.shape, { i, mut sums =>
-        let row = s.row(i)
-        for t in 0..cols {
-            let bits = row[t].to_bits()
-            exponent[t] = exponent[t].wrapping_add(bits >> 52)
-            product[t] *= std.f64.from_bits(bits & SPECTRAL_FRACTION | SPECTRAL_ONE)
-        }
-        let k = i % bins + 1
+    let bins = s.len() / std.num.max(cols, 1)
+    let odd: u64 = 0
+    for k in 0..bins {
+        odd |= spectral_floored_row(s[k * cols..(k + 1) * cols], amin, mut sums, mut product, mut exponent)
         // The product of 1000 mantissas is below 2^1000.
-        if k % 1000 == 0 || k == bins {
+        if (k + 1) % 1000 == 0 || k + 1 == bins {
+            librosa.simd.ln(mut product)
             for t in 0..cols {
-                sums[t] += product[t].ln()
+                logs[t] += product[t]
                 product[t] = 1.0
             }
         }
-        if k == bins {
-            for t in 0..cols {
-                sums[t] += (exponent[t].to_f64() - 1023.0 * bins.to_f64()) * 0.6931471805599453
-                exponent[t] = 0
-            }
-        }
-    })
+    }
+    for t in 0..cols { logs[t] += (exponent[t].to_f64() - 1023.0 * bins.to_f64()) * 0.6931471805599453 }
+    if odd != 0 {
+        // Subnormal numbers, infinities or NaN.
+        for v in mut logs { v = 0.0 }
+        for k in 0..bins { for t in 0..cols { logs[t] += amin.maximum(s[k * cols + t]).ln() } }
+    }
+    (move logs, move sums)
+}
+
+/// Adds one row to the running values of `spectral_floored_sums`. Returns 0 if all of it are normal numbers.
+priv fn spectral_floored_row(row: [f64], amin: f64, mut sums: [f64], mut product: [f64], mut exponent: [u64]) -> u64 {
+    let n = row.len()
+    assert sums.len() == n && product.len() == n && exponent.len() == n
+    let odd: u64 = 0
+    for t in 0..n {
+        let v = if row[t] < amin { amin } else { row[t] }
+        let bits = v.to_bits()
+        sums[t] += v
+        product[t] *= std.f64.from_bits(bits & SPECTRAL_FRACTION | SPECTRAL_ONE)
+        exponent[t] = exponent[t].wrapping_add(bits >> 52)
+        odd |= if v >= 2.2250738585072014e-308 && v < std.f64.INFINITY { 0 } else { 1 }
+    }
+    odd
 }
 
 /// Frame lengths above this are refused, which keeps index arithmetic from overflowing.

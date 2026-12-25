@@ -58,7 +58,7 @@ pub fn pcen_with_state(s: Array, options: PcenOptions = PcenOptions {}) -> Pcen 
     if !(b >= 0.0 && b <= 1.0) { fail spectrum_bad("b=$b must be between 0 and 1") }
 
     let axis = librosa.util.axis_index(options.axis, s.ndim())?
-    let level = spectrum_pcen_reference(s, axis, options)?
+    let other = spectrum_pcen_reference(s, axis, options)?
     let l = librosa.util.lanes(s.shape, axis.to_i64())?
     let state_shape = s.shape.clone()
     state_shape[axis] = 1
@@ -86,40 +86,117 @@ pub fn pcen_with_state(s: Array, options: PcenOptions = PcenOptions {}) -> Pcen 
         for v in mut zf.data { v = 1.0 - b }
     }
 
-    let out = Array.zeros(s.shape.clone())
-    let log_eps = eps.ln()
-    let outer = bias.pow(power)
-    for o in 0..l.outer {
-        for k in 0..l.n {
+    let gains = SpectrumPcenGains { gain, bias, power, eps }
+    let out = if other is .Some(level) { spectrum_pcen_run(s.data, level.data, l, b, gains, mut zf.data) } else {
+        spectrum_pcen_run(s.data, s.data, l, b, gains, mut zf.data)
+    }
+    Pcen { s: Array.new(s.shape.clone(), move out), zf: move zf }
+}
+
+/// `gains` applied to `xs` and the smoothed `level`. `z` is the state of the filter.
+priv fn spectrum_pcen_run(
+    xs: [f64], level: [f64], l: librosa.util.Lanes, b: f64, gains: SpectrumPcenGains, mut z: [f64]
+) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    if l.inner == 1 {
+        // Time runs along the rows; four of them are smoothed side by side.
+        let smooth = Vec.filled<f64>(4 * l.n, 0.0)
+        for o in 0..l.outer {
+            let k = o % 4
+            if k == 0 { spectrum_pcen_smooth(level, o, std.num.min(l.outer - o, 4), l.n, b, mut z, mut smooth) }
+            gains.apply(xs[o * l.n..(o + 1) * l.n], smooth.view_of()[k * l.n..(k + 1) * l.n], mut out)
+        }
+    } else {
+        let smooth = Vec.filled<f64>(l.inner, 0.0)
+        for at in 0..l.outer * l.n {
+            let from = at / l.n * l.inner
             for i in 0..l.inner {
-                let at = (o * l.n + k) * l.inner + i
-                let smooth = b * level.data[at] + zf.data[o * l.inner + i]
-                zf.data[o * l.inner + i] = (1.0 - b) * smooth
-                // Working with logarithms avoids overflow.
-                let weight = (0.0 - gain * (log_eps + (smooth / eps).log1p())).exp()
-                let v = s.data[at]
-                out.data[at] = if power == 0.0 { (v * weight).log1p() }
-                    else if bias == 0.0 { (power * (v.ln() + weight.ln())).exp() }
-                    else { outer * spectrum_compress(v * weight / bias, power) }
+                smooth[i] = b * level[at * l.inner + i] + z[from + i]
+                z[from + i] = (1.0 - b) * smooth[i]
             }
+            gains.apply(xs[at * l.inner..(at + 1) * l.inner], smooth, mut out)
         }
     }
-    Pcen { s: move out, zf: move zf }
+    out
 }
 
-/// `(1 + x)^power - 1` without a loss of precision for small `x`.
-@inline
-priv fn spectrum_compress(x: f64, power: f64) -> f64 {
-    if power == 0.5 && x < std.f64.INFINITY { x / ((1.0 + x).sqrt() + 1.0) } else { (power * x.log1p()).expm1() }
+/// Runs the smoothing filter over `count <= 4` rows of `level`, `n` long, from row `row` on. `z` holds the state of each
+/// row.
+priv fn spectrum_pcen_smooth(level: [f64], row: u64, count: u64, n: u64, b: f64, mut z: [f64], mut out: [f64]) {
+    if count < 4 {
+        for k in 0..count {
+            let state = z[row + k]
+            let x = level[(row + k) * n..(row + k + 1) * n]
+            for t in 0..n {
+                let v = b * x[t] + state
+                state = (1.0 - b) * v
+                out[k * n + t] = v
+            }
+            z[row + k] = state
+        }
+        return
+    }
+    let (r0, r1) = (level[row * n..(row + 1) * n], level[(row + 1) * n..(row + 2) * n])
+    let (r2, r3) = (level[(row + 2) * n..(row + 3) * n], level[(row + 3) * n..(row + 4) * n])
+    let (rise, keep) = (std.simd.f64x4.splat(b), std.simd.f64x4.splat(1.0 - b))
+    let state = std.simd.f64x4.load_slice(z, row)
+    for t in 0..n {
+        let v = rise * std.simd.f64x4.from_array([r0[t], r1[t], r2[t], r3[t]]) + state
+        state = keep * v
+        let y = v.to_array()
+        out[t] = y[0]
+        out[n + t] = y[1]
+        out[2 * n + t] = y[2]
+        out[3 * n + t] = y[3]
+    }
+    std.simd.f64x4.store_slice(state, mut z, row)
 }
 
-/// The magnitudes that are smoothed.
-priv fn spectrum_pcen_reference(s: Array, axis: u64, options: PcenOptions) -> Array fails { Error } {
+/// How levels and their smoothed values make the result.
+@derive(Copy)
+priv struct SpectrumPcenGains { gain: f64, bias: f64, power: f64, eps: f64 }
+
+/// Appends `(v * w + bias)^power - bias^power` with the weight `w = (eps + smooth)^-gain` for each `v` of `xs` to `out`.
+/// Working with logarithms avoids overflow.
+priv fn SpectrumPcenGains.apply(g: SpectrumPcenGains, xs: [f64], smooth: [f64], mut out: Vec<f64>) {
+    let (down, eps) = (std.simd.f64x4.splat(-g.gain), std.simd.f64x4.splat(g.eps))
+    let (power, bias, one) = (std.simd.f64x4.splat(g.power), std.simd.f64x4.splat(g.bias), std.simd.f64x4.splat(1.0))
+    if g.power == 0.0 {
+        librosa.simd.append_pairs(mut out, xs, smooth) { v, m =>
+            librosa.simd.log1p_x4(v * librosa.simd.exp_x4(down * librosa.simd.ln_x4(eps + m)))
+        }
+        return
+    }
+    if g.bias == 0.0 {
+        librosa.simd.append_pairs(mut out, xs, smooth) { v, m =>
+            librosa.simd.exp_x4(power * (librosa.simd.ln_x4(v) + down * librosa.simd.ln_x4(eps + m)))
+        }
+        return
+    }
+    let outer = std.simd.f64x4.splat(g.bias.pow(g.power))
+    // `(1 + x)^power - 1` without a loss of precision for small `x`.
+    if g.power == 0.5 {
+        let top = std.simd.f64x4.splat(std.f64.MAX)
+        librosa.simd.append_pairs(mut out, xs, smooth) { v, m =>
+            let x = v * librosa.simd.exp_x4(down * librosa.simd.ln_x4(eps + m)) / bias
+            let y = x / ((one + x).sqrt() + one)
+            outer * std.simd.f64x4.select(x > top, x, y)
+        }
+        return
+    }
+    librosa.simd.append_pairs(mut out, xs, smooth) { v, m =>
+        let x = v * librosa.simd.exp_x4(down * librosa.simd.ln_x4(eps + m)) / bias
+        outer * librosa.simd.expm1_x4(power * librosa.simd.log1p_x4(x))
+    }
+}
+
+/// The magnitudes that are smoothed, unless they are those of the input.
+priv fn spectrum_pcen_reference(s: Array, axis: u64, options: PcenOptions) -> Option<Array> fails { Error } {
     if options.s_ref is .Some(given) {
         if given.shape != s.shape { fail spectrum_bad("s_ref must have the shape of the input") }
-        return given.clone()
+        return .Some(given.clone())
     }
-    if options.max_size == 1 { return s.clone() }
+    if options.max_size == 1 { return .None }
     if s.ndim() == 1 { fail spectrum_bad("Max-filtering cannot be applied to 1-dimensional input") }
     let over = 1 - axis.to_i64()
     if options.max_axis is .Some(a) { over = a } else {
@@ -127,5 +204,5 @@ priv fn spectrum_pcen_reference(s: Array, axis: u64, options: PcenOptions) -> Ar
             fail spectrum_bad("Max-filtering a ${s.ndim()}-dimensional spectrogram requires you to specify max_axis")
         }
     }
-    librosa.signal.maximum_filter1d(s, options.max_size, .{ axis: over })?
+    .Some(librosa.signal.maximum_filter1d(s, options.max_size, .{ axis: over })?)
 }
