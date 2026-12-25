@@ -276,11 +276,11 @@ priv fn affinity_scales(
 /// Turns the distances in `graph` into affinities.
 priv fn apply_affinity(mut graph: librosa.util.Csr, bandwidth: Bandwidth, scales: Scales) fails { librosa.Error } {
     if scales is .Shared(scale) {
-        for d in mut graph.data { d = (-d / scale).exp() }
+        for d in mut graph.data { d = -d / scale }
     }
     if bandwidth is .Scalar(value) {
         if !(value > 0.0) { fail bad("Invalid scalar bandwidth=$value. Must be strictly positive.") }
-        for d in mut graph.data { d = (-d / value).exp() }
+        for d in mut graph.data { d = -d / value }
     }
     if bandwidth is .Matrix(values) {
         // The result is the transpose of `graph`.
@@ -290,7 +290,7 @@ priv fn apply_affinity(mut graph: librosa.util.Csr, bandwidth: Bandwidth, scales
         if !values.data.view_of().all({ v => v > 0.0 }) { fail bad("Invalid bandwidth. All entries must be strictly positive.") }
         for r in 0..graph.rows {
             for e in graph.indptr[r]..graph.indptr[r + 1] {
-                graph.data[e] = (-graph.data[e] / values.data[graph.indices[e] * graph.rows + r]).exp()
+                graph.data[e] = -graph.data[e] / values.data[graph.indices[e] * graph.rows + r]
             }
         }
     }
@@ -305,10 +305,11 @@ priv fn apply_affinity(mut graph: librosa.util.Csr, bandwidth: Bandwidth, scales
                     .GmeanKAvg => (a.average * b.average).sqrt()
                     _ => (a.average + b.average + d) / 3.0
                 }
-                graph.data[e] = (-d / scale).exp()
+                graph.data[e] = -d / scale
             }
         }
     }
+    librosa.simd.exp(mut graph.data)
 }
 
 /// `RowStatistics.furthest` of each row.

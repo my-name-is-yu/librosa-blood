@@ -350,3 +350,69 @@ test "transition matrices refuse bad arguments" {
     assert is_parameter_error(try librosa.sequence.transition_local(4, .All(5)))
     assert is_parameter_error(try librosa.sequence.transition_local(4, .Each([1, 2])))
 }
+
+test "dtw treats its default steps like the same steps given explicitly" {
+    let same: Option<Vec<(u64, u64)>> = .Some([(1, 1), (0, 1), (1, 0)])
+    for (n, m) in [(1u64, 1u64), (1, 6), (6, 1), (9, 14), (17, 12)] {
+        // Few distinct values, so that many steps tie, and some infinite costs.
+        let c = librosa.Array.new([n, m], Vec.from_fn(n * m) { i =>
+            let v = (i * 7919 + i * i * 13) % 11
+            if v == 10 && i > 0 && i + 1 < n * m { std.f64.INFINITY } else { (v / 3).to_f64() }
+        })
+        for subseq in [false, true] {
+            for global_constraints in [false, true] {
+                let o = librosa.sequence.DtwOptions { subseq, global_constraints, band_rad: 0.4, return_steps: true, backtrack: false }
+                let plain = librosa.sequence.dtw_cost(c, o)?
+                let explicit = librosa.sequence.dtw_cost(c, librosa.sequence.DtwOptions { step_sizes_sigma: same.clone(), ..o.clone() })?
+                assert plain.cost == explicit.cost
+                let (a, b) = (plain.steps ?? c.clone(), explicit.steps ?? c.clone())
+                // Custom steps are numbered from 3, and 0 stands for no step.
+                for i in 0..a.len() { assert b.data[i] == (if b.data[i] == 0.0 { a.data[i] } else { a.data[i] + 3.0 }) }
+                let walk = librosa.sequence.DtwOptions { backtrack: true, ..o.clone() }
+                let explicit_walk = librosa.sequence.DtwOptions { step_sizes_sigma: same.clone(), ..walk.clone() }
+                match (try librosa.sequence.dtw_cost(c, walk)) {
+                    .Ok(r) => assert r.path == librosa.sequence.dtw_cost(c, explicit_walk)?.path
+                    .Err(_) => assert (try librosa.sequence.dtw_cost(c, explicit_walk)) is .Err(.Parameter { .. })
+                }
+            }
+        }
+    }
+}
+
+test "viterbi finds the best of all paths for any number of states" {
+    let rng = std.rand.seeded(5)
+    for n in [1u64, 2, 3, 4, 7, 8, 9, 13, 70] {
+        let steps: u64 = 6
+        let transition = librosa.Array.zeros([n, n])
+        for i in 0..n {
+            let total = 0.0
+            for j in 0..n {
+                // Some transitions are impossible.
+                let p = if i != j && (i + 2 * j) % 5 == 0 { 0.0 } else { 0.05 + rng.unit() }
+                transition.set(i, j, p)
+                total += p
+            }
+            for j in 0..n { transition.set(i, j, transition.at(i, j) / total) }
+        }
+        let prob = librosa.Array.new([n, steps], Vec.from_fn(n * steps) { _ => rng.unit() })
+        let got = librosa.sequence.viterbi(prob, transition)?
+        // The best log probability of a path that ends in each state.
+        let tiny = std.f64.MIN_POSITIVE
+        let best = [(prob.at(s, 0) + tiny).ln() + (1.0 / n.to_f64() + tiny).ln() for s in 0..n]
+        for t in 1..steps {
+            best = Vec.from_fn(n) { j =>
+                let top = std.f64.NEG_INFINITY
+                for k in 0..n { top = top.max(best[k] + (transition.at(k, j) + tiny).ln()) }
+                top + (prob.at(j, t) + tiny).ln()
+            }
+        }
+        let want = std.f64.NEG_INFINITY
+        for v in best { want = want.max(v) }
+        assert (got.logp.data[0] - want).abs() <= 1e-12 * want.abs()
+        // The states returned have that probability.
+        let s = [v.to_u64() for v in got.states.data]
+        let sum = (prob.at(s[0], 0) + tiny).ln() + (1.0 / n.to_f64() + tiny).ln()
+        for t in 1..steps { sum += (transition.at(s[t - 1], s[t]) + tiny).ln() + (prob.at(s[t], t) + tiny).ln() }
+        assert (sum - want).abs() <= 1e-12 * want.abs()
+    }
+}

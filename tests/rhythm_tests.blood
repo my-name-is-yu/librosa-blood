@@ -595,3 +595,15 @@ test "onset strength of no frames is empty" {
         assert librosa.onset.onset_strength(.Spectrogram(none), .{ max_size: 3, detrend })?.len() <= 1
     }
 }
+
+test "tempograms scale their columns like normalize" {
+    // Silence at the end leaves columns whose peak is too small to divide by.
+    let env = librosa.Array.from_vec(Vec.from_fn(61) { i => if i < 30 { (i * i % 7).to_f64() } else { 0.0 } })
+    for win_length in [1u64, 2, 9, 16] {
+        let raw = librosa.feature.tempogram(.Envelope(env), .{ win_length, norm: .None })?
+        let want = librosa.util.normalize(raw, .{ norm: .Some(.Inf), axis: .Some(-2) })?
+        assert librosa.feature.tempogram(.Envelope(env), .{ win_length })? == want
+    }
+    let broken = env.map { v => if v == 4.0 { std.f64.INFINITY } else { v } }
+    assert (try librosa.feature.tempogram(.Envelope(broken), .{ win_length: 9 })) is .Err(.Parameter { .. })
+}

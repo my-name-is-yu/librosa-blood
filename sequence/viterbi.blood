@@ -49,7 +49,11 @@ priv fn check_unit(name: str, xs: [f64]) fails { librosa.Error } {
     for x in xs { if x < 0.0 || x > 1.0 { fail bad("$name must be between 0 and 1") } }
 }
 
-priv fn log_all(xs: [f64]) -> Vec<f64> { [(x + TINY).ln() for x in xs] }
+priv fn log_all(xs: [f64]) -> Vec<f64> {
+    let out = [x + TINY for x in xs]
+    librosa.simd.ln(mut out)
+    out
+}
 
 /// Most likely state sequences for emission likelihoods `prob`, `(.., n_states, n_steps)`.
 /// `states` is `(.., n_steps)` and `logp` has the leading axes, so it is 0-dimensional for one matrix.
@@ -222,6 +226,27 @@ priv fn best_origins(value: [f64], table: [f64], mut best: [f64], mut arg: [u32]
     let n = value.len()
     assert best.len() == n && arg.len() == n
     let j: u64 = 0
+    // Eight states at a time, since each comparison has to wait for the one before.
+    while j + 8 <= n {
+        let low = std.simd.f64x4.splat(std.f64.NEG_INFINITY)
+        let (top, high) = (low, low)
+        let (who, whose) = (std.simd.u32x4.splat(0), std.simd.u32x4.splat(0))
+        for k in 0..n {
+            let row = table[k * n + j..k * n + j + 8]
+            let (x, origin) = (std.simd.f64x4.splat(value[k]), std.simd.u32x4.splat(k.to_u32()))
+            let (v, w) = (x + std.simd.f64x4.load_slice(row, 0), x + std.simd.f64x4.load_slice(row, 4))
+            let (better, higher) = (v > top, w > high)
+            top = std.simd.f64x4.select(better, v, top)
+            high = std.simd.f64x4.select(higher, w, high)
+            who = std.simd.u32x4.select(better, origin, who)
+            whose = std.simd.u32x4.select(higher, origin, whose)
+        }
+        std.simd.f64x4.store_slice(top, mut best, j)
+        std.simd.f64x4.store_slice(high, mut best, j + 4)
+        std.simd.u32x4.store_slice(who, mut arg, j)
+        std.simd.u32x4.store_slice(whose, mut arg, j + 4)
+        j += 8
+    }
     while j + 4 <= n {
         let top = std.simd.f64x4.splat(std.f64.NEG_INFINITY)
         let who = std.simd.u32x4.splat(0)

@@ -418,3 +418,62 @@ test "segment correlation of constant vectors" {
         assert librosa.testkit.diff(rec, want, 1e-9, 1e-9) == ""
     }
 }
+
+/// Entry `(i, j)` is 1 when `i` is one of the `k` observations nearest to `j`, given their distances, at least
+/// `width` positions away.
+priv fn segment_nearest(distances: librosa.Array, k: u64, width: u64) -> librosa.Array {
+    let n = distances.rows()
+    let out = librosa.Array.zeros([n, n])
+    for j in 0..n {
+        let near = [i for i in 0..n if (if i > j { i - j } else { j - i }) >= width]
+        near.sort_by { a, b => distances.at(a, j).cmp(distances.at(b, j)) }
+        for i in near.view_of()[..std.num.min(k, near.len())] { out.set(i, j, 1.0) }
+    }
+    out
+}
+
+test "segment finds the nearest neighbours of data without ties" {
+    let (n, d): (u64, u64) = (150, 17)
+    let rng = std.rand.seeded(3)
+    let noise = librosa.Array.new([d, n], Vec.from_fn(n * d) { _ => rng.unit() })
+    // Distances that grow quickly from one query to the next, so that no query is a guide to the one after it.
+    let spread = librosa.Array.new([d, n], Vec.from_fn(n * d) { i => noise.data[i] * std.f64.pow(1.2, (i % n * 37 % n).to_f64()) })
+    for x in [noise.clone(), spread.clone()] {
+        for metric in [librosa.segment.Metric.Euclidean, .SqEuclidean, .Cityblock, .Chebyshev, .Cosine, .Correlation, .Canberra] {
+            // All distances, by asking for every pair.
+            let all = librosa.segment.recurrence_matrix(x, .{ metric, mode: .Distance, full: true })?
+            for i in 0..n { for j in 0..n { assert i == j || all.at(i, j) > 0.0 } }
+            if metric == .Euclidean {
+                let want = 0.0
+                for f in 0..d { want += (x.at(f, 3) - x.at(f, 90)).pow(2.0) }
+                assert (all.at(3, 90) - want.sqrt()).abs() <= 1e-14 * want.sqrt()
+            }
+            for (k, width) in [(1u64, 1u64), (5, 1), (12, 30), (149, 1), (149, 9)] {
+                let rec = librosa.segment.recurrence_matrix(x, .{ metric, k: .Count(k), width })?
+                assert rec == segment_nearest(all, k, width)
+                let cross = librosa.segment.cross_similarity(x, x, .{ metric, k: .Count(k) })?
+                assert cross == segment_nearest(all, k, 0)
+            }
+        }
+    }
+}
+
+test "segment lag matrices match their definition" {
+    for t in [1u64, 2, 7, 8, 9, 21] {
+        let r = librosa.Array.new([t, t], [i.to_f64() + 1.0 for i in 0..t * t])
+        for pad in [true, false] {
+            let lags = if pad { 2 * t } else { t }
+            let (by_column, by_row) = (librosa.Array.zeros([lags, t]), librosa.Array.zeros([t, lags]))
+            for i in 0..t {
+                for j in 0..t {
+                    by_column.set((i + lags - j) % lags, j, r.at(i, j))
+                    by_row.set(i, (j + lags - i) % lags, r.at(i, j))
+                }
+            }
+            assert librosa.segment.recurrence_to_lag(r, .{ pad })? == by_column
+            assert librosa.segment.recurrence_to_lag(r, .{ pad, axis: 0 })? == by_row
+            assert librosa.segment.lag_to_recurrence(by_column)? == r
+            assert librosa.segment.lag_to_recurrence(by_row, 0)? == r
+        }
+    }
+}

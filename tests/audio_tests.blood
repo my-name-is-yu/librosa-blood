@@ -453,3 +453,38 @@ test "mu-law" {
         assert (try librosa.mu_expand(x, .{ mu: -1.0 })) is .Err(.Parameter { .. })
     }
 }
+
+/// `envelope` for the kinds that are extremes, by looking at every element of every window.
+priv fn envelope_reference(y: [f64], o: librosa.EnvelopeOptions) -> Vec<f64> {
+    Vec.from_fn((y.len() - 1) / o.hop_length + 1) { i =>
+        let from = (i * o.hop_length).to_i64() - (if o.center { (o.frame_length / 2).to_i64() } else { 0 })
+        let best = std.f64.NEG_INFINITY
+        for k in 0..o.frame_length {
+            let x = if o.mode.index(from + k.to_i64(), y.len()) is .Some(at) { y[at] } else { 0.0 }
+            best = best.max(match o.kind {
+                .Min => 0.0 - x
+                .MaxAbs => x.abs()
+                _ => x
+            })
+        }
+        if o.kind == .Min { 0.0 - best } else { best }
+    }
+}
+
+test "envelope extremes match a scan of every window" {
+    for n in [1u64, 2, 33, 150] {
+        let y = Vec.from_fn(n) { i => ((i * 7919 + i * i * 31) % 1009).to_f64() - 600.0 }
+        for frame_length in [1u64, 2, 16, 37, 64, 211] {
+            for hop_length in [1u64, 3, 16, 37, 64] {
+                for kind in [librosa.EnvelopeKind.Max, .Min, .MaxAbs] {
+                    for mode in [librosa.signal.Boundary.Reflect, .Constant, .Wrap] {
+                        for center in [true, false] {
+                            let o = librosa.EnvelopeOptions { frame_length, hop_length, kind, mode, center }
+                            assert librosa.envelope(librosa.Array.from_slice(y), o)?.data == envelope_reference(y, o)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
