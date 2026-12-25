@@ -106,25 +106,61 @@ pub fn Array.transpose(a: Array) -> Array {
     let (r, c, b) = (a.rows(), a.cols(), a.batches())
     let out = Array.zeros(swapped_shape(a.shape))
     for k in 0..b {
-        let base = k * r * c
-        for i in 0..r {
-            for j in 0..c { out.data[base + j * r + i] = a.data[base + i * c + j] }
-        }
+        let from = a.data.view_of()[k * r * c..(k + 1) * r * c]
+        transpose_into(from, r, c, mut out.data.slice_mut(k * r * c, (k + 1) * r * c))
     }
     out
+}
+/// Writes the transpose of the `r x c` matrix `a`, a tile at a time, so that few rows of the result are in use at once.
+priv fn transpose_into<T: std.Copy>(a: [T], r: u64, c: u64, mut out: [T]) {
+    let tile: u64 = 16
+    let top: u64 = 0
+    while top < r {
+        let end = std.num.min(top + tile, r)
+        let left: u64 = 0
+        while left < c {
+            let right = std.num.min(left + tile, c)
+            for i in top..end {
+                let row = a[i * c + left..i * c + right]
+                for j in 0..row.len() { out[(left + j) * r + i] = row[j] }
+            }
+            left = right
+        }
+        top = end
+    }
 }
 pub fn Array.map(a: Array, f: f64 -> f64 from { f }) -> Array {
     Array { shape: a.shape.clone(), data: [f(x) for x in a.data] }
 }
-pub fn Array.max(a: Array) -> f64 {
-    let m = 0.0 - std.f64.INFINITY
-    for x in a.data { if x > m || x.is_nan() { m = x } }
-    m
-}
-pub fn Array.min(a: Array) -> f64 {
-    let m = std.f64.INFINITY
-    for x in a.data { if x < m || x.is_nan() { m = x } }
-    m
+/// NaN when any element is NaN.
+pub fn Array.max(a: Array) -> f64 { array_extreme(a.data, 0.0 - std.f64.INFINITY, { x, m => std.simd.f64x4.max(x, m) }) }
+/// NaN when any element is NaN.
+pub fn Array.min(a: Array) -> f64 { array_extreme(a.data, std.f64.INFINITY, { x, m => std.simd.f64x4.min(x, m) }) }
+
+/// The best of `start` and all elements, as `pick` judges, or NaN when there is one.
+priv fn array_extreme(
+    xs: [f64], start: f64, pick: (simd<f64, 4>, simd<f64, 4>) -> simd<f64, 4> from { pick }
+) -> f64 {
+    let (m, n) = (std.simd.f64x4.splat(start), std.simd.f64x4.splat(start))
+    let bad = std.simd.boolx4.splat(false)
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let (x, y) = (std.simd.f64x4.load_slice(xs, i), std.simd.f64x4.load_slice(xs, i + 4))
+        bad = bad | (x != x) | (y != y)
+        m = pick(x, m)
+        n = pick(y, n)
+        i += 8
+    }
+    m = pick(m, n)
+    while i < xs.len() {
+        if xs[i].is_nan() { return std.f64.NAN }
+        m = pick(std.simd.f64x4.splat(xs[i]), m)
+        i += 1
+    }
+    if bad.any() { return std.f64.NAN }
+    let lanes = std.simd.f64x4.to_array(m)
+    for j in 1..4 { m = pick(std.simd.f64x4.splat(lanes[j]), m) }
+    std.simd.f64x4.lane(m, 0)
 }
 
 /// A dense row-major array of complex numbers.
@@ -173,10 +209,8 @@ pub fn CArray.transpose(a: CArray) -> CArray {
     let (r, c, b) = (a.rows(), a.cols(), a.batches())
     let out = CArray.zeros(swapped_shape(a.shape))
     for k in 0..b {
-        let base = k * r * c
-        for i in 0..r {
-            for j in 0..c { out.data[base + j * r + i] = a.data[base + i * c + j] }
-        }
+        let from = a.data.view_of()[k * r * c..(k + 1) * r * c]
+        transpose_into(from, r, c, mut out.data.slice_mut(k * r * c, (k + 1) * r * c))
     }
     out
 }

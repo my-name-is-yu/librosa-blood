@@ -24,7 +24,7 @@ priv fn spectral_input(
 /// `basis @ s` for each matrix of `s`. Infinities and NaN spread over their whole frame, as in NumPy.
 priv fn spectral_project(basis: librosa.Array, s: librosa.Array) -> librosa.Array fails { librosa.Error } {
     let out = librosa.util.Csr.from_dense(basis)?.matmul(s)?
-    if s.data.all({ x => x.is_finite() }) { return out }
+    if spectral_finite(s.data) { return out }
     let (rows, bins, cols) = (basis.rows(), s.rows(), s.cols())
     for i in 0..s.len() {
         if s.data[i].is_finite() { continue }
