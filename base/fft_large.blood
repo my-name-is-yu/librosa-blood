@@ -17,27 +17,41 @@ priv const SPLIT_FROM: u64 = 16384
 priv const SPLIT_WIDE: u64 = 8192
 
 /// About how long the transform of `n` points takes per point, from the number of passes and from how far
-/// their data is from the processor.
-priv fn point_cost(n: u64) -> f64 {
+/// their data is from the processor: each pass takes longer from `2^near` points on.
+priv fn point_cost(n: u64, near: f64 = 16.0) -> f64 {
     if !is_smooth(n) {
         let m = convolution_len(2 * n - 1)
-        return 2.0 * m.to_f64() / n.to_f64() * (point_cost(m) + 2.0)
+        return 2.0 * m.to_f64() / n.to_f64() * (point_cost(m, near) + 2.0)
     }
     let passes = n.to_f64().log2()
-    (passes + 2.0) * (1.0 + 0.35 * (passes - 16.0).max(0.0))
+    (passes + 2.0) * (1.0 + 0.35 * (passes - near).max(0.0))
+}
+
+/// How many points a transform of `n` really works on.
+priv fn split_points(n: u64) -> u64 { if is_smooth(n) { n } else { convolution_len(2 * n - 1) } }
+/// How much longer `count` transforms take because all lanes take part, whether there is a use for them or not.
+priv fn split_waste(count: u64, lanes: u64) -> f64 { ((count + lanes - 1) / lanes * lanes).to_f64() / count.to_f64() }
+
+/// What `point_cost` is for a transform of `a b` points as ones of `a` and `b` points.
+priv fn split_cost(a: u64, b: u64) -> f64 {
+    let lanes: u64 = if std.num.max(split_points(a), split_points(b)) > SPLIT_WIDE { 4 } else { 8 }
+    // The lanes share the cache.
+    let near = 14.0 - lanes.to_f64().log2()
+    // Lengths close to each other keep both sets of transforms short.
+    let skew = (b.to_f64().log2() - a.to_f64().log2()).abs()
+    point_cost(a, near) * split_waste(b, lanes) + point_cost(b, near) * split_waste(a, lanes) + 0.5 * skew
 }
 
 /// The best lengths of the columns and rows for `n` points, if splitting pays off. For a smooth `n` it only does
 /// when the first pass cannot use vectors.
 priv fn split_lengths(n: u64) -> Option<(u64, u64)> {
     if n < SPLIT_FROM || (is_smooth(n) && (n % 4 == 0 || n % 5 == 0 || n % 7 == 0)) { return .None }
-    let (best, cost) = (0u64, if is_smooth(n) { std.f64.INFINITY } else { point_cost(n) })
+    // A long convolution of a single signal takes longer than its passes let expect. The factor is from measurements.
+    let (best, cost) = (0u64, if is_smooth(n) { std.f64.INFINITY } else { 1.6 * point_cost(n) })
     let a: u64 = 2
     while a * a <= n {
         if n % a == 0 {
-            // Lengths close to each other keep both sets of transforms short. The copies count like some passes.
-            let skew = (n / a).to_f64().log2() - a.to_f64().log2()
-            let c = point_cost(a) + point_cost(n / a) + 0.5 * skew + 10.0
+            let c = split_cost(a, n / a)
             if c < cost {
                 best = a
                 cost = c

@@ -38,7 +38,7 @@ test "Transforms of single impulses are exact to a few units in the last place" 
         16384, 16875, 19683, 20449, 22050, 32768, 100100, 131072
     ]
     // Lengths that need a convolution, some of them split too.
-    let indirect = [17u64, 31, 1009, 16411, 17017, 17527]
+    let indirect = [17u64, 31, 1009, 16411, 17017, 17527, 20026, 24089, 40022]
     // One unit in the last place of 1 is 2.2e-16.
     for n in direct { check_impulses(n, 6.0 * std.f64.EPSILON) }
     for n in indirect { check_impulses(n, 12.0 * std.f64.EPSILON) }
