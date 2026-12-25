@@ -1,0 +1,43 @@
+namespace librosa.tests
+
+/// Thirty seconds at 22050 Hz.
+priv fn feature_bench_signal() -> librosa.Array {
+    librosa.Array.from_vec(Vec.from_fn(661500) { i => (i.to_f64() * i.to_f64() * 1e-6).sin() })
+}
+
+pub fn bench_melspectrogram(mut b: std.perf.Bencher) -> u64 {
+    let y = feature_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.melspectrogram(.Audio(y))) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_mfcc(mut b: std.perf.Bencher) -> u64 {
+    let y = feature_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.mfcc(.Audio(y))) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_chroma_stft(mut b: std.perf.Bencher) -> u64 {
+    let y = feature_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.chroma_stft(.Audio(y))) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_spectral_centroid(mut b: std.perf.Bencher) -> u64 {
+    let y = feature_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.spectral_centroid(.Audio(y))) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_spectral_contrast(mut b: std.perf.Bencher) -> u64 {
+    let y = feature_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.spectral_contrast(.Audio(y))) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_zero_crossing_rate(mut b: std.perf.Bencher) -> u64 {
+    let y = feature_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.zero_crossing_rate(y)) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}

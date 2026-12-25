@@ -128,3 +128,12 @@ pub fn broadcast_indices(from: [u64], to: [u64]) -> Vec<u64> {
     }
     index
 }
+
+/// `a` repeated along the axes where it has size 1, or that it lacks, to fill `shape`.
+pub fn broadcast_to(a: librosa.Array, shape: [u64]) -> librosa.Array fails { librosa.Error } {
+    if !(broadcast_shape(a.shape, shape) is .Some(s) && s.view_of() == shape) {
+        fail util_bad("cannot broadcast an array to another shape")
+    }
+    if a.shape.view_of() == shape { return a.clone() }
+    librosa.Array.new(shape.to_vec(), [a.data[i] for i in broadcast_indices(a.shape, shape)])
+}

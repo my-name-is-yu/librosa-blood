@@ -1,0 +1,84 @@
+namespace librosa.tests
+
+priv fn feature_fix(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.testkit.real("feature/$name")?
+}
+priv fn feature_diff(
+    got: librosa.Array, name: str, rtol: f64 = 1e-9, atol: f64 = 1e-11
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, feature_fix(name)?, rtol, atol)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+/// The sampling rate of the signal `y`.
+priv const FEATURE_SR: f64 = 8000.0
+
+/// The options the fixtures share, with 20 mel bands.
+priv fn feature_small_mel() -> librosa.feature.MelspectrogramOptions {
+    .{ sr: FEATURE_SR, n_fft: 256, hop_length: 300, n_mels: 20 }
+}
+
+test "melspectrogram matches librosa" {
+    provide { std.sys.Host } {
+        let y = feature_fix("y")?
+        assert feature_diff(librosa.feature.melspectrogram(.Audio(y), feature_small_mel())?, "mel")? == ""
+        let odd = librosa.feature.MelspectrogramOptions {
+            sr: FEATURE_SR, n_fft: 201, hop_length: 350, win_length: .Some(150), window: .Hamming, center: false
+            power: 1.0, n_mels: 12, fmin: 100.0, fmax: .Some(3000.0), htk: true, norm: .None
+        }
+        assert feature_diff(librosa.feature.melspectrogram(.Audio(y), odd)?, "mel_odd")? == ""
+        let padded = librosa.feature.MelspectrogramOptions { hop_length: 500, pad_mode: .Reflect, ..feature_small_mel() }
+        assert feature_diff(librosa.feature.melspectrogram(.Audio(y), padded)?, "mel_pad")? == ""
+        let left = librosa.Array.from_slice(y.row(0))
+        assert feature_diff(librosa.feature.melspectrogram(.Audio(left))?, "mel_default")? == ""
+
+        let s = feature_fix("S")?
+        let given = librosa.feature.MelspectrogramOptions { sr: FEATURE_SR, n_mels: 10, norm: .P(std.f64.INFINITY) }
+        assert feature_diff(librosa.feature.melspectrogram(.Spectrogram(s), given)?, "mel_given")? == ""
+        s.data[3 * s.cols() + 1] = std.f64.INFINITY
+        s.data[(129 + 70) * s.cols() + 2] = std.f64.NAN
+        let r = librosa.feature.melspectrogram(.Spectrogram(s), .{ sr: FEATURE_SR, n_mels: 6 })?
+        assert feature_diff(r, "mel_nonfinite")? == ""
+    }
+}
+
+test "mfcc matches librosa" {
+    provide { std.sys.Host } {
+        let y = feature_fix("y")?
+        assert feature_diff(librosa.feature.mfcc(.Audio(y), .{ mel: feature_small_mel() })?, "mfcc", 1e-9, 1e-10)? == ""
+        let r = librosa.feature.mfcc(.Audio(y), .{
+            n_mfcc: 5, lifter: 9.5, ref: .Max, top_db: .Some(20.0), mel: .{ norm: .None, ..feature_small_mel() }
+        })?
+        assert feature_diff(r, "mfcc_db", 1e-9, 1e-10)? == ""
+        r = librosa.feature.mfcc(.Audio(librosa.Array.from_slice(y.row(0))))?
+        assert feature_diff(r, "mfcc_default", 1e-9, 1e-10)? == ""
+
+        let s = feature_fix("logmel")?
+        assert feature_diff(librosa.feature.mfcc(.Spectrogram(s), .{ n_mfcc: 50 })?, "mfcc_many", 1e-9, 1e-10)? == ""
+        let part = librosa.util.fix_length(s, 4)?
+        for dct_type in 1u64..=4 {
+            for n in [(librosa.signal.DctNorm.Backward, "backward"), (.Ortho, "ortho"), (.Forward, "forward")] {
+                let c = librosa.feature.mfcc(.Spectrogram(part), .{ n_mfcc: 9, dct_type, norm: n.0, lifter: 3.0 })?
+                assert feature_diff(c, "mfcc_${dct_type}_${n.1}", 1e-9, 1e-10)? == ""
+            }
+        }
+    }
+}
+
+test "mel features refuse bad arguments" {
+    let y = librosa.Array.filled([500], 1.0)
+    let s = librosa.Array.filled([20, 3], 1.0)
+    assert is_parameter_error(try librosa.feature.melspectrogram(.Audio(y), .{ n_fft: 0 }))
+    assert is_parameter_error(try librosa.feature.melspectrogram(.Audio(y), .{ hop_length: 0 }))
+    assert is_parameter_error(try librosa.feature.melspectrogram(.Spectrogram(y)))
+    assert is_parameter_error(try librosa.feature.melspectrogram(.Spectrogram(librosa.Array.zeros([0, 4]))))
+    assert is_parameter_error(try librosa.feature.melspectrogram(.Spectrogram(librosa.Array.zeros([1, 4]))))
+    assert is_parameter_error(try librosa.feature.mfcc(.Spectrogram(y)))
+    assert is_parameter_error(try librosa.feature.mfcc(.Spectrogram(librosa.Array.zeros([0, 4]))))
+    for lifter in [-1.0f64, std.f64.NAN] {
+        assert is_parameter_error(try librosa.feature.mfcc(.Spectrogram(s), .{ lifter }))
+    }
+    assert is_parameter_error(try librosa.feature.mfcc(.Spectrogram(s), .{ n_mfcc: 21, lifter: 2.0 }))
+    assert is_parameter_error(try librosa.feature.mfcc(.Spectrogram(s), .{ dct_type: 5 }))
+    let none = librosa.feature.mfcc(.Spectrogram(s), .{ n_mfcc: 0, lifter: 2.0 })?
+    assert none.shape == [0, 3]
+}

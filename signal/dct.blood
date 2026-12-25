@@ -6,11 +6,13 @@ pub enum DctNorm {
     Backward
     /// Makes the transform orthonormal.
     Ortho
+    /// The opposite of `Backward`: `dct` divides by the transform length and `idct` is unscaled.
+    Forward
 }
 
 @derive(Copy)
 pub struct DctOptions {
-    /// 1, 2 or 3.
+    /// 1, 2, 3 or 4.
     pub dct_type: u64 = 2
     pub norm: DctNorm = .Backward
     /// Crops or zero-pads the axis to this length first.
@@ -30,23 +32,24 @@ pub fn idct(x: librosa.Array, opts: DctOptions = .{}) -> librosa.Array fails { l
 }
 
 priv fn cosine_transform(x: librosa.Array, opts: DctOptions, kind: u64, inverse: bool) -> librosa.Array fails { librosa.Error } {
-    if kind == 0 || kind > 3 {
-        if kind == 4 { fail librosa.Error.Unsupported { message: "DCT type 4 is not supported" } }
-        fail bad_parameter("dct_type=${opts.dct_type} must be 1, 2 or 3")
-    }
+    if kind == 0 || kind > 4 { fail bad_parameter("dct_type=${opts.dct_type} must be 1, 2, 3 or 4") }
     let have = x.shape[resolve_axis(x, opts.axis)?]
     let n = opts.n ?? have
     if n == 0 || (kind == 1 && n < 2) { fail bad_parameter("too few samples for a DCT of type $kind") }
     let ortho = opts.norm is .Ortho
     let period = if kind == 1 { 2 * (n - 1) } else { 2 * n }
-    let scale = if ortho { (1.0 / period.to_f64()).sqrt() } else if inverse { 1.0 / period.to_f64() } else { 1.0 }
+    let scale = match opts.norm {
+        .Ortho => (1.0 / period.to_f64()).sqrt()
+        .Backward => if inverse { 1.0 / period.to_f64() } else { 1.0 }
+        .Forward => if inverse { 1.0 } else { 1.0 / period.to_f64() }
+    }
     let root2 = 2.0f64.sqrt()
-    let plan = librosa.fft.Plan.new(if kind == 1 { period } else { n })
+    let plan = librosa.fft.Plan.new(if kind == 1 || kind == 4 { period } else { n })
     // exp(-i pi k / 2n)
     let turn = [librosa.Complex.from_polar(1.0, -std.f64.PI * k.to_f64() / period.to_f64()) for k in 0..n]
     along(x, opts.axis, n) { line, mut out =>
         for i in 0..std.num.min(n, have) { out[i] = line[i] }
-        if ortho && kind != 2 { out[0] *= root2 }
+        if ortho && kind is 1 | 3 { out[0] *= root2 }
         if ortho && kind == 1 { out[n - 1] *= root2 }
         let v = Vec.filled<librosa.Complex>(plan.n, librosa.COMPLEX_ZERO)
         if kind == 1 {
@@ -60,6 +63,12 @@ priv fn cosine_transform(x: librosa.Array, opts: DctOptions, kind: u64, inverse:
             for i in 0..n { v[if i % 2 == 0 { i / 2 } else { n - 1 - i / 2 }].re = out[i] }
             plan.forward(mut v)
             for k in 0..n { out[k] = 2.0 * scale * v[k].mul(turn[k]).re }
+        } else if kind == 4 {
+            for i in 0..n { v[i] = turn[i].scale(out[i]) }
+            plan.forward(mut v)
+            // exp(-i pi / 4n) for the two half steps the FFT leaves out.
+            let half = librosa.Complex.from_polar(1.0, -std.f64.PI / (2 * period).to_f64())
+            for k in 0..n { out[k] = 2.0 * scale * v[k].mul(turn[k]).mul(half).re }
         } else {
             v[0].re = out[0]
             for k in 1..n { v[k] = librosa.Complex.new(out[k], out[n - k]).mul(turn[k]) }
@@ -67,7 +76,7 @@ priv fn cosine_transform(x: librosa.Array, opts: DctOptions, kind: u64, inverse:
             plan.forward(mut v)
             for i in 0..n { out[i] = scale * v[if i % 2 == 0 { i / 2 } else { n - 1 - i / 2 }].re }
         }
-        if ortho && kind != 3 { out[0] /= root2 }
+        if ortho && kind is 1 | 2 { out[0] /= root2 }
         if ortho && kind == 1 { out[n - 1] /= root2 }
     }?
 }

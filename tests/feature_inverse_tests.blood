@@ -1,0 +1,178 @@
+namespace librosa.tests
+
+test "delta matches librosa" {
+    provide { std.sys.Host } {
+        let d = feature_fix("D")?
+        assert feature_diff(librosa.feature.delta(d)?, "delta")? == ""
+        let r = librosa.feature.delta(d, .{ width: 5, order: 2, axis: 1, polyorder: .Some(3), delta: 0.5 })?
+        assert feature_diff(r, "delta_first")? == ""
+        let short = librosa.util.fix_length(d, 5)?
+        let modes: Vec<(str, librosa.signal.SavgolMode)> = [
+            ("nearest", .Nearest), ("mirror", .Mirror), ("constant", .Constant), ("wrap", .Wrap)
+        ]
+        for (name, mode) in modes {
+            r = librosa.feature.delta(short, .{ width: 7, mode, cval: 2.0 })?
+            assert feature_diff(r, "delta_$name")? == ""
+            // A polynomial of a lower degree than the derivative has none.
+            r = librosa.feature.delta(short, .{ width: 7, order: 3, polyorder: .Some(1), mode })?
+            assert r == librosa.Array.zeros([2, 11, 5])
+        }
+        for width in [0u64, 1, 2, 4, 13, std.u64.MAX] {
+            assert is_parameter_error(try librosa.feature.delta(d, .{ width }))
+            assert width == 13 || is_parameter_error(try librosa.feature.delta(d, .{ width, mode: .Wrap }))
+        }
+        assert is_parameter_error(try librosa.feature.delta(d, .{ order: 0 }))
+        assert is_parameter_error(try librosa.feature.delta(d, .{ order: 9 }))
+        assert is_parameter_error(try librosa.feature.delta(d, .{ axis: 3 }))
+        assert is_parameter_error(try librosa.feature.delta(librosa.Array.zeros([0]), .{ mode: .Nearest }))
+    }
+}
+
+test "stack_memory matches librosa" {
+    provide { std.sys.Host } {
+        let d = feature_fix("D")?
+        assert feature_diff(librosa.feature.stack_memory(d)?, "stack")? == ""
+        let r = librosa.feature.stack_memory(d, .{ n_steps: 4, delay: -5, constant_value: 7.0 })?
+        assert feature_diff(r, "stack_back")? == ""
+        r = librosa.feature.stack_memory(d.batch(0), .{ n_steps: 3, delay: 5, mode: .Edge })?
+        assert feature_diff(r, "stack_edge")? == ""
+        r = librosa.feature.stack_memory(librosa.Array.from_slice(d.row(0)), .{ n_steps: 3, delay: -2, mode: .Reflect })?
+        assert feature_diff(r, "stack_reflect")? == ""
+        assert librosa.feature.stack_memory(d, .{ n_steps: 1, delay: std.i64.MIN })? == d
+        assert is_parameter_error(try librosa.feature.stack_memory(d, .{ n_steps: 0 }))
+        assert is_parameter_error(try librosa.feature.stack_memory(d, .{ n_steps: std.u64.MAX }))
+        assert is_parameter_error(try librosa.feature.stack_memory(d, .{ delay: 0 }))
+        assert is_parameter_error(try librosa.feature.stack_memory(d, .{ delay: std.i64.MIN }))
+        assert is_parameter_error(try librosa.feature.stack_memory(librosa.Array.zeros([4, 0])))
+    }
+}
+
+/// Compares squares: a root turns the rounding errors around zero into much larger ones.
+priv fn feature_power_diff(got: librosa.Array, name: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.testkit.diff(got.map({ x => x * x }), feature_fix(name)?.map({ x => x * x }), 1e-9, 1e-11)
+}
+
+test "features map back to spectrograms like librosa" {
+    provide { std.sys.Host } {
+        let s = feature_fix("S")?
+        let (sr, power) = (FEATURE_SR, s.map({ x => x * x }))
+        let m = librosa.feature.melspectrogram(.Spectrogram(power), .{ sr, n_mels: 20 })?
+        let r = librosa.feature.inverse.mel_to_stft(m, .{ sr, n_fft: 256 })?
+        // Python's own solution moves by up to 1e-6 when the input changes by 1e-15 of its size.
+        assert feature_diff(r, "inv_mel", 0.0, 2e-6)? == ""
+        m = librosa.feature.melspectrogram(.Spectrogram(s), .{ sr, n_mels: 12 })?
+        r = librosa.feature.inverse.mel_to_stft(m, .{
+            sr, n_fft: 201, power: 1.5, fmin: 50.0, fmax: .Some(3500.0), htk: true, norm: .None
+        })?
+        assert feature_diff(r, "inv_mel_odd")? == ""
+
+        let cc = feature_fix("cc")?
+        for dct_type in 1u64..=4 {
+            r = librosa.feature.inverse.mfcc_to_mel(cc, .{ n_mels: 15, dct_type, lifter: 5.0, ref: 2.0 })?
+            assert feature_diff(r, "inv_mfcc_$dct_type")? == ""
+        }
+        r = librosa.feature.inverse.mfcc_to_mel(cc, .{ n_mels: 6, norm: .Backward })?
+        assert feature_diff(r, "inv_mfcc")? == ""
+
+        let l = librosa.feature.logfrequency_spectrogram(.Spectrogram(power), .{ sr })?
+        r = librosa.feature.inverse.logfrequency_to_stft(l, .{ sr, n_fft: 256 })?
+        assert feature_power_diff(r, "inv_logfreq")? == ""
+        // These two are found by iteration, which stops within about 1e-9 of the same point.
+        let bands = librosa.util.take(s, [i for i in 5..25], 1)?
+        r = librosa.feature.inverse.logfrequency_to_stft(bands, .{
+            sr, n_fft: 201, power: 1.0, n_bins: .Some(20), bins_per_octave: 6, fmin: .Some(100.0), tuning: 0.2
+            filter_window: .Hann, norm: .None
+        })?
+        assert feature_diff(r, "inv_logfreq_opt", 1e-9, 1e-8)? == ""
+
+        let p = librosa.feature.pitch_spectrogram(.Spectrogram(power), .{ sr })?
+        r = librosa.feature.inverse.pitch_to_stft(p, .{ sr, n_fft: 256 })?
+        assert feature_power_diff(r, "inv_pitch")? == ""
+        r = librosa.feature.inverse.pitch_to_stft(bands, .{
+            sr, n_fft: 201, power: 1.0, n_pitches: .Some(20), bins_per_octave: 6, fmin: .Some(200.0), intervals: .Ji5
+            tuning: 0.2, filter_window: .Triangle, norm: .Slaney
+        })?
+        assert feature_diff(r, "inv_pitch_opt", 1e-9, 1e-8)? == ""
+    }
+}
+
+/// The relative distance of two arrays.
+priv fn feature_distance(a: librosa.Array, b: librosa.Array) -> f64 {
+    let (off, all) = (0.0f64, 0.0f64)
+    for i in 0..a.len() {
+        off += (a.data[i] - b.data[i]) * (a.data[i] - b.data[i])
+        all += b.data[i] * b.data[i]
+    }
+    (off / all).sqrt()
+}
+
+test "features map back to audio with the same features" {
+    provide { std.sys.Host } {
+        let y = feature_fix("y")?
+        let sr = FEATURE_SR
+        let stft = librosa.GriffinLimOptions {
+            n_iter: 3, hop_length: .Some(70), win_length: .Some(200), n_fft: .Some(257), window: .Hamming
+            length: .Some(2390), pad_mode: .Reflect, seed: 5
+        }
+        let r = librosa.stft(y, .{ n_fft: 257, hop_length: .Some(70), win_length: .Some(200), window: .Hamming })?
+        let s = r.abs().map({ x => x.sqrt() })
+
+        // The options reach both steps.
+        let m = librosa.feature.melspectrogram(.Spectrogram(s), .{ sr, n_mels: 20, n_fft: 257, fmax: .Some(3000.0) })?
+        let mel = librosa.feature.inverse.MelToAudioOptions {
+            sr, n_fft: 257, hop_length: .Some(70), win_length: .Some(200), window: .Hamming, pad_mode: .Reflect, power: 0.5
+            n_iter: 3, length: .Some(2390), seed: 5, fmax: .Some(3000.0)
+        }
+        let half = librosa.feature.inverse.mel_to_stft(m, .{ sr, n_fft: 257, power: 0.5, fmax: .Some(3000.0) })?
+        let audio = librosa.feature.inverse.mel_to_audio(m, mel)?
+        assert audio.shape == [2, 2390]
+        assert audio == librosa.griffinlim(half, stft)?
+        assert !(audio == librosa.feature.inverse.mel_to_audio(m, .{ seed: 6, ..mel.clone() })?)
+
+        let levels = librosa.power_to_db(m)?
+        let cc = librosa.feature.mfcc(.Spectrogram(levels), .{ n_mfcc: 9, lifter: 3.0 })?
+        let back = librosa.feature.inverse.mfcc_to_mel(cc, .{ n_mels: 20, lifter: 3.0, ref: 2.0 })?
+        audio = librosa.feature.inverse.mfcc_to_audio(cc, .{ n_mels: 20, lifter: 3.0, ref: 2.0, mel: mel.clone() })?
+        assert audio == librosa.feature.inverse.mel_to_audio(back, mel)?
+
+        let l = librosa.feature.logfrequency_spectrogram(.Spectrogram(s), .{ sr, n_fft: 257, fmin: .Some(200.0) })?
+        half = librosa.feature.inverse.logfrequency_to_stft(l, .{ sr, n_fft: 257, power: 0.5, fmin: .Some(200.0) })?
+        audio = librosa.feature.inverse.logfrequency_to_audio(l, .{
+            sr, n_fft: 257, hop_length: .Some(70), win_length: .Some(200), window: .Hamming, pad_mode: .Reflect, power: 0.5
+            n_iter: 3, length: .Some(2390), seed: 5, fmin: .Some(200.0)
+        })?
+        assert audio == librosa.griffinlim(half, stft)?
+
+        let p = librosa.feature.pitch_spectrogram(.Spectrogram(s), .{ sr, n_fft: 257, n_pitches: 40, fmin: .Some(200.0) })?
+        half = librosa.feature.inverse.pitch_to_stft(p, .{ sr, n_fft: 257, power: 0.5, fmin: .Some(200.0) })?
+        audio = librosa.feature.inverse.pitch_to_audio(p, .{
+            sr, n_fft: 257, hop_length: .Some(70), win_length: .Some(200), window: .Hamming, pad_mode: .Reflect, power: 0.5
+            n_iter: 3, length: .Some(2390), seed: 5, n_pitches: .Some(40), fmin: .Some(200.0)
+        })?
+        assert audio == librosa.griffinlim(half, stft)?
+
+        // Enough iterations bring the features back.
+        m = librosa.feature.melspectrogram(.Audio(y), .{ sr, n_fft: 256, hop_length: 64, n_mels: 20 })?
+        audio = librosa.feature.inverse.mel_to_audio(m, .{ sr, n_fft: 256, hop_length: .Some(64) })?
+        let again = librosa.feature.melspectrogram(.Audio(audio), .{ sr, n_fft: 256, hop_length: 64, n_mels: 20 })?
+        assert feature_distance(again, m) < 0.3
+    }
+}
+
+test "feature inversion refuses bad arguments" {
+    let line = librosa.Array.filled([20], 1.0)
+    let m = librosa.Array.filled([20, 3], 1.0)
+    assert is_parameter_error(try librosa.feature.inverse.mel_to_stft(line))
+    assert is_parameter_error(try librosa.feature.inverse.mel_to_stft(m, .{ n_fft: 0 }))
+    assert is_parameter_error(try librosa.feature.inverse.mel_to_stft(m, .{ n_fft: 128, power: 0.0 }))
+    for lifter in [-1.0f64, std.f64.NAN] {
+        assert is_parameter_error(try librosa.feature.inverse.mfcc_to_mel(m, .{ lifter }))
+    }
+    assert is_parameter_error(try librosa.feature.inverse.mfcc_to_mel(line))
+    assert is_parameter_error(try librosa.feature.inverse.mfcc_to_mel(m, .{ n_mels: 0 }))
+    assert is_parameter_error(try librosa.feature.inverse.logfrequency_to_stft(line))
+    assert is_parameter_error(try librosa.feature.inverse.logfrequency_to_stft(m, .{ n_bins: .Some(21) }))
+    assert is_parameter_error(try librosa.feature.inverse.pitch_to_stft(line))
+    assert is_parameter_error(try librosa.feature.inverse.pitch_to_stft(m, .{ n_pitches: .Some(21) }))
+    assert is_parameter_error(try librosa.feature.inverse.mel_to_audio(m, .{ n_fft: 128, hop_length: .Some(0) }))
+}
