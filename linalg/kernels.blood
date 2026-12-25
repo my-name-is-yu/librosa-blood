@@ -1,0 +1,203 @@
+/// Dense linear algebra on row-major arrays: products, solvers, decompositions, constrained
+/// optimisation and splines.
+namespace librosa.linalg
+
+priv fn bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// Rows and columns of a 2-D array.
+priv fn dims2(a: librosa.Array, what: str) -> (u64, u64) fails { librosa.Error } {
+    if a.shape.len() != 2 { fail bad("$what must be 2-dimensional, got ${a.shape.len()} dimensions") }
+    (a.shape[0], a.shape[1])
+}
+priv fn square(a: librosa.Array, what: str) -> u64 fails { librosa.Error } {
+    let (n, m) = dims2(a, what)?
+    if n != m { fail bad("$what must be square, got $n x $m") }
+    n
+}
+priv fn all_finite(xs: [f64]) -> bool {
+    for x in xs { if !x.is_finite() { return false } }
+    true
+}
+
+/// Inner product of two slices of equal length.
+pub fn dot(a: [f64], b: [f64]) -> f64 {
+    let n = a.len()
+    assert b.len() == n
+    let s0 = std.simd.f64x4.splat(0.0)
+    let s1 = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), s0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 4), std.simd.f64x4.load_slice(b, i + 4), s1)
+        i += 8
+    }
+    let s = std.simd.f64x4.reduce_add(s0 + s1)
+    while i < n {
+        s += a[i] * b[i]
+        i += 1
+    }
+    s
+}
+
+/// `y += alpha * x`.
+pub fn axpy(alpha: f64, x: [f64], mut y: [f64]) {
+    let n = x.len()
+    assert y.len() == n
+    let k = std.simd.f64x4.splat(alpha)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f64x4.fma(k, std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(y, i))
+        std.simd.f64x4.store_slice(v, mut y, i)
+        i += 4
+    }
+    while i < n {
+        y[i] += alpha * x[i]
+        i += 1
+    }
+}
+
+/// Euclidean norm.
+pub fn norm(a: [f64]) -> f64 {
+    let s = dot(a, a)
+    if s.is_finite() && s > 1e-290 { return s.sqrt() }
+    let big = max_abs(a)
+    if big == 0.0 || !big.is_finite() { return big }
+    let t = 0.0
+    for x in a { t += (x / big) * (x / big) }
+    big * t.sqrt()
+}
+
+/// Largest magnitude; NaN when any element is NaN.
+priv fn max_abs(a: [f64]) -> f64 {
+    let m = 0.0
+    for x in a { if x.abs() > m || x.is_nan() { m = x.abs() } }
+    m
+}
+
+/// Plane rotation of the rows of length `n` that start at `p` and `q`:
+/// `p' = c p - s q`, `q' = s p + c q`.
+priv fn rotate(mut a: [f64], p: u64, q: u64, n: u64, c: f64, s: f64) {
+    let vc = std.simd.f64x4.splat(c)
+    let vs = std.simd.f64x4.splat(s)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let x = std.simd.f64x4.load_slice(a, p + i)
+        let y = std.simd.f64x4.load_slice(a, q + i)
+        std.simd.f64x4.store_slice(vc * x - vs * y, mut a, p + i)
+        std.simd.f64x4.store_slice(vs * x + vc * y, mut a, q + i)
+        i += 4
+    }
+    while i < n {
+        let x = a[p + i]
+        let y = a[q + i]
+        a[p + i] = c * x - s * y
+        a[q + i] = s * x + c * y
+        i += 1
+    }
+}
+
+/// `c += op(a) * b` where `op(a)` is `m x k` with element `(i, p)` at `i * row + p * col`,
+/// `b` is `k x n` and `c` is `m x n`, both row-major.
+priv fn gemm(m: u64, n: u64, k: u64, a: [f64], row: u64, col: u64, b: [f64], mut c: [f64]) {
+    let block: u64 = 64
+    let from: u64 = 0
+    while from < k {
+        let to = std.num.min(from + block, k)
+        for i in 0..m {
+            let out = i * n
+            let p = from
+            while p + 4 <= to {
+                let a0 = a[i * row + p * col]
+                let a1 = a[i * row + (p + 1) * col]
+                let a2 = a[i * row + (p + 2) * col]
+                let a3 = a[i * row + (p + 3) * col]
+                // Filter banks are mostly zeros, so whole groups can be skipped.
+                if a0 != 0.0 || a1 != 0.0 || a2 != 0.0 || a3 != 0.0 {
+                    axpy4(a0, a1, a2, a3, b, p * n, n, mut c, out)
+                }
+                p += 4
+            }
+            while p < to {
+                let x = a[i * row + p * col]
+                if x != 0.0 { axpy(x, b[p * n..(p + 1) * n], mut c[out..out + n]) }
+                p += 1
+            }
+        }
+        from = to
+    }
+}
+
+/// Adds four consecutive rows of `b`, the first at `at`, to the row of `c` at `out`.
+priv fn axpy4(a0: f64, a1: f64, a2: f64, a3: f64, b: [f64], at: u64, n: u64, mut c: [f64], out: u64) {
+    let v0 = std.simd.f64x4.splat(a0)
+    let v1 = std.simd.f64x4.splat(a1)
+    let v2 = std.simd.f64x4.splat(a2)
+    let v3 = std.simd.f64x4.splat(a3)
+    let (b1, b2, b3) = (at + n, at + 2 * n, at + 3 * n)
+    let j: u64 = 0
+    while j + 4 <= n {
+        let v = std.simd.f64x4.load_slice(c, out + j)
+        v = std.simd.f64x4.fma(v0, std.simd.f64x4.load_slice(b, at + j), v)
+        v = std.simd.f64x4.fma(v1, std.simd.f64x4.load_slice(b, b1 + j), v)
+        v = std.simd.f64x4.fma(v2, std.simd.f64x4.load_slice(b, b2 + j), v)
+        v = std.simd.f64x4.fma(v3, std.simd.f64x4.load_slice(b, b3 + j), v)
+        std.simd.f64x4.store_slice(v, mut c, out + j)
+        j += 4
+    }
+    while j < n {
+        c[out + j] += a0 * b[at + j] + a1 * b[b1 + j] + a2 * b[b2 + j] + a3 * b[b3 + j]
+        j += 1
+    }
+}
+
+/// Matrix product `a @ b` of two 2-D arrays. Zeros in `a` are skipped, so unlike NumPy they do not
+/// turn an infinity or NaN in `b` into NaN.
+pub fn matmul(a: librosa.Array, b: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    let (m, k) = dims2(a, "a")?
+    let (kb, n) = dims2(b, "b")?
+    if k != kb { fail bad("cannot multiply $m x $k by $kb x $n") }
+    let c = librosa.Array.zeros([m, n])
+    gemm(m, n, k, a.data, k, 1, b.data, mut c.data)
+    c
+}
+
+/// `a.T @ b` without forming the transpose.
+pub fn matmul_tn(a: librosa.Array, b: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    let (k, m) = dims2(a, "a")?
+    let (kb, n) = dims2(b, "b")?
+    if k != kb { fail bad("cannot multiply the transpose of $k x $m by $kb x $n") }
+    let c = librosa.Array.zeros([m, n])
+    gemm(m, n, k, a.data, 1, m, b.data, mut c.data)
+    c
+}
+
+/// `a @ x` for a vector `x`.
+pub fn matvec(a: librosa.Array, x: [f64]) -> Vec<f64> fails { librosa.Error } {
+    let (m, n) = dims2(a, "a")?
+    if x.len() != n { fail bad("cannot multiply $m x $n by a vector of ${x.len()}") }
+    [dot(a.row(i), x) for i in 0..m]
+}
+
+/// The Gram matrix `a.T @ a`, exactly symmetric.
+pub fn gram(a: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    let (_, n) = dims2(a, "a")?
+    let g = matmul_tn(a, a)?
+    for i in 0..n {
+        for j in 0..i { g.data[i * n + j] = g.data[j * n + i] }
+    }
+    g
+}
+
+/// `k / 2 * |a @ x - b|^2` for `x` given as its `n * N` elements in row-major order. Writes the
+/// gradient `k * a.T @ (a @ x - b)` to `g`.
+pub fn half_squares(a: librosa.Array, b: librosa.Array, k: f64, x: [f64], mut g: [f64]) -> f64 {
+    let (m, n, wide) = (a.shape[0], a.shape[1], b.shape[1])
+    let r = Vec.filled<f64>(m * wide, 0.0)
+    gemm(m, wide, n, a.data, n, 1, x, mut r)
+    axpy(-1.0, b.data, mut r)
+    let value = 0.5 * k * dot(r, r)
+    for v in mut r { v *= k }
+    for v in mut g { v = 0.0 }
+    gemm(n, wide, m, a.data, 1, n, r, mut g)
+    value
+}
