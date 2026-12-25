@@ -397,7 +397,7 @@ test "chirp" {
         assert check(librosa.chirp(over)?, "chirp_over")? == ""
         let all: Vec<f64> = []
         for linear in [false, true] {
-            for w in [librosa.ToneWeighting.A, .B, .C, .D, .Z] { all.append_copy(librosa.chirp(.{ linear, duration: .Some(0.02), weighting: .Some(w), ..over.clone() })?.data) }
+            for w in [librosa.Weighting.A, .B, .C, .D, .Z] { all.append_copy(librosa.chirp(.{ linear, duration: .Some(0.02), weighting: .Some(w), ..over.clone() })?.data) }
         }
         assert check(librosa.Array.new([10, 160], move all), "chirp_weights")? == ""
         assert (try librosa.chirp(.{ fmin: 1.0, fmax: 2.0 })) is .Err(.Parameter { .. })
@@ -414,6 +414,11 @@ test "Shepard tones" {
         assert check(librosa.shepard_scale(3000.0, .{ sr: 8000.0, duration: .Some(0.1), n_steps: -7, bins_per_octave: 5, tuning: 0.2, weighting: .Some(.C) })?, "scale_down")? == ""
         assert check(librosa.shepard_scale(220.0, .{ sr: 8000.0, length: .Some(700), n_steps: 9, bins_per_octave: 7, intervals: .Pythagorean })?, "scale_pyth")? == ""
         assert check(librosa.shepard_scale(220.0, .{ sr: 8000.0, length: .Some(700), n_steps: 5, intervals: .Ratios([1.0, 1.5, 1.25]) })?, "scale_ratios")? == ""
+        let just: [(librosa.IntervalSet, str); 3] = [(.Ji3, "scale_ji3"), (.Ji5, "scale_ji5"), (.Ji7, "scale_ji7")]
+        for j in just {
+            let up = librosa.shepard_scale(220.0, .{ sr: 8000.0, length: .Some(400), n_steps: 15, intervals: j.0.clone() })?
+            assert check(up, j.1)? == ""
+        }
         assert check(librosa.shepard_risset_glissando(440.0, .{ sr: 8000.0, duration: .Some(0.05) })?, "risset")? == ""
         assert check(librosa.shepard_risset_glissando(440.0, .{ sr: 8000.0, length: .Some(300), n_octaves: -0.5, weighting: .None })?, "risset_down")? == ""
     }

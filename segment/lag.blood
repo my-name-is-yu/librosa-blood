@@ -1,0 +1,100 @@
+namespace librosa.segment
+
+@derive(Copy)
+pub struct RecurrenceToLagOptions {
+    /// Double the lag axis with zeros first, so that positive and negative lags do not share rows.
+    pub pad: bool = true
+    /// The axis that stays time; the other becomes lag.
+    pub axis: i64 = -1
+}
+
+/// The axis that stays time, 0 or 1.
+priv fn time_axis(axis: i64) -> u64 fails { librosa.Error } {
+    if axis != 0 && axis != 1 && axis != -1 { fail bad("Invalid target axis: $axis") }
+    if axis == 0 { 0 } else { 1 }
+}
+
+priv fn check_recurrence(rows: u64, cols: u64, ndim: u64) fails { librosa.Error } {
+    if ndim != 2 || rows != cols { fail bad("non-square recurrence matrix shape: ($rows, $cols)") }
+}
+
+/// Turns the diagonals of an `(n, n)` recurrence matrix into rows: element `(i, j)` moves to
+/// `(i - j, j)`, wrapping around. The result is `(2 n, n)`, or `(n, n)` without padding.
+pub fn recurrence_to_lag(
+    rec: librosa.Array, options: RecurrenceToLagOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let axis = time_axis(options.axis)?
+    check_recurrence(rec.rows(), rec.cols(), rec.ndim())?
+    let shear = librosa.util.ShearOptions { factor: -1, axis: axis.to_i64() }
+    if !options.pad { return librosa.util.shear(rec, shear)? }
+    let t = rec.rows()
+    let padded = librosa.Array.zeros(if axis == 0 { [t, 2 * t] } else { [2 * t, t] })
+    for i in 0..t {
+        for j in 0..t { padded.set(i, j, rec.at(i, j)) }
+    }
+    librosa.util.shear(padded, shear)?
+}
+
+/// `recurrence_to_lag` for a sparse matrix.
+pub fn recurrence_to_lag_sparse(
+    rec: librosa.util.Csr, options: RecurrenceToLagOptions = .{}
+) -> librosa.util.Csr fails { librosa.Error } {
+    let axis = time_axis(options.axis)?
+    check_recurrence(rec.rows, rec.cols, 2)?
+    let wide = rec.clone()
+    if options.pad && axis == 0 { wide.cols *= 2 }
+    if options.pad && axis == 1 {
+        wide.rows *= 2
+        for _ in 0..rec.rows { wide.indptr.push(rec.nnz()) }
+    }
+    librosa.util.shear_sparse(wide, .{ factor: -1, axis: axis.to_i64() })?
+}
+
+/// The size of the time axis of a lag matrix.
+priv fn lag_length(rows: u64, cols: u64, ndim: u64, axis: u64) -> u64 fails { librosa.Error } {
+    let (t, lags) = if axis == 0 { (rows, cols) } else { (cols, rows) }
+    if ndim != 2 || (rows != cols && lags != 2 * t) { fail bad("Invalid lag matrix shape: ($rows, $cols)") }
+    t
+}
+
+/// The inverse of `recurrence_to_lag`, from a square or a padded lag matrix.
+pub fn lag_to_recurrence(lag: librosa.Array, axis: i64 = -1) -> librosa.Array fails { librosa.Error } {
+    let a = time_axis(axis)?
+    let t = lag_length(lag.rows(), lag.cols(), lag.ndim(), a)?
+    let rec = librosa.util.shear(lag, .{ factor: 1, axis: a.to_i64() })?
+    librosa.Array.new([t, t], [rec.at(k / t, k % t) for k in 0..t * t])
+}
+
+/// `lag_to_recurrence` for a sparse matrix.
+pub fn lag_to_recurrence_sparse(
+    lag: librosa.util.Csr, axis: i64 = -1
+) -> librosa.util.Csr fails { librosa.Error } {
+    let a = time_axis(axis)?
+    let t = lag_length(lag.rows, lag.cols, 2, a)?
+    let rec = librosa.util.shear_sparse(lag, .{ factor: 1, axis: a.to_i64() })?
+    let out = librosa.util.Csr { rows: t, cols: t, indptr: [0], indices: [], data: [] }
+    for r in 0..t {
+        for e in rec.indptr[r]..rec.indptr[r + 1] {
+            if rec.indices[e] >= t { continue }
+            out.indices.push(rec.indices[e])
+            out.data.push(rec.data[e])
+        }
+        out.indptr.push(out.indices.len())
+    }
+    out
+}
+
+/// Runs `function` on a recurrence matrix in time-lag form and converts the result back, so that a
+/// filter along rows works along diagonals. Python returns the wrapped function instead.
+pub fn timelag_filter(
+    rec: librosa.Array, function: librosa.Array -> librosa.Array from { function } fails E, pad: bool = true
+) -> librosa.Array fails { librosa.Error, E } {
+    lag_to_recurrence(function(recurrence_to_lag(rec, .{ pad })?)?)?
+}
+
+/// `timelag_filter` for a sparse matrix.
+pub fn timelag_filter_sparse(
+    rec: librosa.util.Csr, function: librosa.util.Csr -> librosa.util.Csr from { function } fails E, pad: bool = true
+) -> librosa.util.Csr fails { librosa.Error, E } {
+    lag_to_recurrence_sparse(function(recurrence_to_lag_sparse(rec, .{ pad })?)?)?
+}

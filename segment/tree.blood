@@ -1,0 +1,234 @@
+namespace librosa.segment
+
+/// Leaves hold between this many observations and twice as many.
+priv const LEAF_SIZE: u64 = 30
+
+@derive(Copy)
+priv struct Node { start: u64, end: u64, radius: f64 }
+
+/// The space-partitioning trees of scikit-learn. Reproducing their layout, rather than any exact
+/// search, matters in two cases: it decides which of several equally distant neighbours are kept,
+/// and a ball tree misses neighbours under metrics that break the triangle inequality.
+priv struct Tree {
+    /// Bounding boxes per node if true, balls otherwise.
+    boxes: bool
+    metric: Metric
+    points: librosa.Array
+    /// Node `i` has children `2 i + 1` and `2 i + 2`; it covers `order[start..end]`.
+    nodes: Vec<Node>
+    order: Vec<u64>
+    /// The lower bounds of each box or the centre of each ball, one row per node.
+    low: Vec<f64>
+    high: Vec<f64>
+}
+
+priv fn tree_build(points: librosa.Array, metric: Metric, boxes: bool) -> Tree {
+    let (n, d) = (points.rows(), points.cols())
+    let levels = (((n - 1).to_f64() / LEAF_SIZE.to_f64()).max(1.0).log2() + 1.0).to_u64()
+    let count = (1u64 << levels) - 1
+    let t = Tree {
+        boxes, metric, points: points.clone(),
+        nodes: Vec.filled<Node>(count, Node { start: 0, end: 0, radius: 0.0 }),
+        order: [i for i in 0..n],
+        low: Vec.filled<f64>(count * d, 0.0),
+        high: Vec.filled<f64>(if boxes { count * d } else { 0 }, 0.0),
+    }
+    tree_split(mut t, 0, 0, n)
+    t
+}
+
+/// Fills in node `i` and everything below it.
+priv fn tree_split(mut t: Tree, i: u64, start: u64, end: u64) {
+    let d = t.points.cols()
+    t.nodes[i] = Node { start, end, radius: 0.0 }
+    if t.boxes { tree_box(mut t, i) } else { tree_ball(mut t, i) }
+    if 2 * i + 1 >= t.nodes.len() || end - start < 2 { return }
+    // The first feature with the widest range.
+    let (dim, widest): (u64, f64) = (0, 0.0)
+    for j in 0..d {
+        let (lo, hi) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+        for k in start..end {
+            let x = t.points.data[t.order[k] * d + j]
+            lo = lo.min(x)
+            hi = hi.max(x)
+        }
+        if hi - lo > widest {
+            widest = hi - lo
+            dim = j
+        }
+    }
+    let middle = (end - start) / 2
+    let keys = [t.points.data[t.order[k] * d + dim] for k in start..end]
+    let part = [Ranked { value: keys[k], index: t.order[start + k] } for k in 0..end - start]
+    nth_element(mut part, middle)
+    for k in 0..part.len() { t.order[start + k] = part[k].index }
+    tree_split(mut t, 2 * i + 1, start, start + middle)
+    tree_split(mut t, 2 * i + 2, start + middle, end)
+}
+
+priv fn tree_box(mut t: Tree, i: u64) {
+    let d = t.points.cols()
+    let node = t.nodes[i]
+    for j in 0..d {
+        let (lo, hi) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+        for k in node.start..node.end {
+            let x = t.points.data[t.order[k] * d + j]
+            lo = lo.min(x)
+            hi = hi.max(x)
+        }
+        t.low[i * d + j] = lo
+        t.high[i * d + j] = hi
+    }
+}
+
+priv fn tree_ball(mut t: Tree, i: u64) {
+    let d = t.points.cols()
+    let node = t.nodes[i]
+    let centre = Vec.filled<f64>(d, 0.0)
+    for k in node.start..node.end {
+        let p = t.points.row(t.order[k])
+        for j in 0..d { centre[j] += p[j] }
+    }
+    for j in 0..d { centre[j] /= (node.end - node.start).to_f64() }
+    let radius: f64 = 0.0
+    for k in node.start..node.end {
+        radius = radius.max(reduced_distance(centre, t.points.row(t.order[k]), t.metric))
+    }
+    t.nodes[i].radius = from_reduced(radius, t.metric)
+    for j in 0..d { t.low[i * d + j] = centre[j] }
+}
+
+/// A lower bound on the reduced distance from `q` to anything in node `i`.
+priv fn tree_bound(t: Tree, i: u64, q: [f64]) -> f64 {
+    let d = q.len()
+    let low = t.low.view_of()[i * d..(i + 1) * d]
+    if !t.boxes {
+        let to_centre = from_reduced(reduced_distance(q, low, t.metric), t.metric)
+        return to_reduced((to_centre - t.nodes[i].radius).max(0.0), t.metric)
+    }
+    let high = t.high.view_of()[i * d..(i + 1) * d]
+    let s: f64 = 0.0
+    for j in 0..d {
+        let (under, over) = (low[j] - q[j], q[j] - high[j])
+        let gap = 0.5 * ((under + under.abs()) + (over + over.abs()))
+        match t.metric {
+            .Chebyshev => { s = s.max(gap) }
+            .Cityblock => { s += gap }
+            _ => { s += gap * gap }
+        }
+    }
+    s
+}
+
+/// Offers `heap` the neighbours of `q` in node `i`, whose bound is `bound`.
+priv fn tree_search(t: Tree, i: u64, bound: f64, q: [f64], mut heap: NearestHeap) {
+    if bound > heap.values[0] { return }
+    let node = t.nodes[i]
+    let left = 2 * i + 1
+    if left >= t.nodes.len() || node.end - node.start < 2 {
+        for k in node.start..node.end {
+            let p = t.order[k]
+            heap_offer(mut heap, reduced_distance(q, t.points.row(p), t.metric), p)
+        }
+        return
+    }
+    let (a, b) = (tree_bound(t, left, q), tree_bound(t, left + 1, q))
+    if a <= b {
+        tree_search(t, left, a, q, mut heap)
+        tree_search(t, left + 1, b, q, mut heap)
+    } else {
+        tree_search(t, left + 1, b, q, mut heap)
+        tree_search(t, left, a, q, mut heap)
+    }
+}
+
+@derive(Copy)
+priv struct Ranked { value: f64, index: u64 }
+
+priv fn ranks_below(a: Ranked, b: Ranked) -> bool {
+    if a.value == b.value { a.index < b.index } else { a.value < b.value }
+}
+
+/// `std::nth_element` as GNU's standard library does it: scikit-learn's trees inherit the order it
+/// leaves behind on either side of position `nth`.
+priv fn nth_element(mut xs: [Ranked], nth: u64) {
+    let (first, last): (u64, u64) = (0, xs.len())
+    let depth = 2 * floor_log2(last)
+    while last - first > 3 {
+        if depth == 0 {
+            heap_select(mut xs, first, nth + 1, last)
+            xs.swap(first, nth)
+            return
+        }
+        depth -= 1
+        let cut = partition_pivot(mut xs, first, last)
+        if cut <= nth { first = cut } else { last = cut }
+    }
+    for i in first + 1..last {
+        let x = xs[i]
+        let j = i
+        while j > first && ranks_below(x, xs[j - 1]) {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = x
+    }
+}
+
+priv fn partition_pivot(mut xs: [Ranked], first: u64, last: u64) -> u64 {
+    let (a, b, c) = (first + 1, first + (last - first) / 2, last - 1)
+    let middle = if ranks_below(xs[a], xs[b]) {
+        if ranks_below(xs[b], xs[c]) { b } else if ranks_below(xs[a], xs[c]) { c } else { a }
+    } else if ranks_below(xs[a], xs[c]) { a } else if ranks_below(xs[b], xs[c]) { c } else { b }
+    xs.swap(first, middle)
+    let pivot = xs[first]
+    let (i, j) = (first + 1, last)
+    loop {
+        while ranks_below(xs[i], pivot) { i += 1 }
+        j -= 1
+        while ranks_below(pivot, xs[j]) { j -= 1 }
+        if i >= j { return i }
+        xs.swap(i, j)
+        i += 1
+    }
+}
+
+/// Moves the smallest elements of `first..last` to a max-heap in `first..middle`.
+priv fn heap_select(mut xs: [Ranked], first: u64, middle: u64, last: u64) {
+    let n = middle - first
+    let parent = n / 2
+    while parent > 0 {
+        parent -= 1
+        let x = xs[first + parent]
+        heap_adjust(mut xs, first, parent, n, x)
+    }
+    for i in middle..last {
+        if ranks_below(xs[i], xs[first]) {
+            let x = xs[i]
+            xs[i] = xs[first]
+            heap_adjust(mut xs, first, 0, n, x)
+        }
+    }
+}
+
+/// Fills the hole at `hole` of the heap of `n` elements from `first` with `x`: the hole sinks to the
+/// bottom, then `x` rises from there.
+priv fn heap_adjust(mut xs: [Ranked], first: u64, hole: u64, n: u64, x: Ranked) {
+    let top = hole
+    let at = hole
+    while 2 * at + 2 < n {
+        let child = 2 * at + 2
+        if ranks_below(xs[first + child], xs[first + child - 1]) { child -= 1 }
+        xs[first + at] = xs[first + child]
+        at = child
+    }
+    if 2 * at + 2 == n {
+        xs[first + at] = xs[first + 2 * at + 1]
+        at = 2 * at + 1
+    }
+    while at > top && ranks_below(xs[first + (at - 1) / 2], x) {
+        xs[first + at] = xs[first + (at - 1) / 2]
+        at = (at - 1) / 2
+    }
+    xs[first + at] = x
+}

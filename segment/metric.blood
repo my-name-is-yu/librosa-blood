@@ -1,0 +1,202 @@
+/// Structural analysis: similarity matrices, their transformations, and segmentation by clustering.
+namespace librosa.segment
+
+/// The distances between feature vectors that `sklearn.neighbors.NearestNeighbors` knows by name.
+/// Those from `Jaccard` on only look at which features are non-zero.
+@derive(Copy, Eq, Show)
+pub enum Metric {
+    /// Also Python's `l2`, `minkowski` and `p`.
+    Euclidean
+    SqEuclidean
+    /// Also Python's `manhattan` and `l1`.
+    Cityblock
+    /// Also Python's `infinity`.
+    Chebyshev
+    /// 1 from a vector of zeros to anything else.
+    Cosine
+    /// NaN when a vector is constant.
+    Correlation
+    Canberra
+    Braycurtis
+    /// The fraction of features that differ.
+    Hamming
+    /// Great-circle distance between two features, latitude and longitude in radians.
+    Haversine
+    /// Euclidean, ignoring features that are NaN in either vector and scaling up to make up for them.
+    NanEuclidean
+    /// Euclidean after decorrelating the features. Not available for `cross_similarity`.
+    Mahalanobis
+    /// The data already is the matrix of distances between observations.
+    Precomputed
+    Jaccard
+    Dice
+    RogersTanimoto
+    RussellRao
+    SokalMichener
+    SokalSneath
+    Yule
+}
+
+priv fn bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// `data` as a matrix with one row per position along `axis`, holding all other axes in C order.
+priv fn observations(data: librosa.Array, axis: i64) -> librosa.Array fails { librosa.Error } {
+    let shape: Vec<u64> = if data.ndim() < 2 { [1, data.len()] } else { data.shape.clone() }
+    let l = librosa.util.lanes(shape, axis)?
+    let out: Vec<f64> = Vec.with_capacity(data.len())
+    for k in 0..l.n {
+        for o in 0..l.outer {
+            let at = (o * l.n + k) * l.inner
+            for i in at..at + l.inner { out.push(data.data[i]) }
+        }
+    }
+    librosa.Array.new([l.n, l.outer * l.inner], move out)
+}
+
+/// Counts over the features of two vectors, for the metrics on non-zero patterns.
+@derive(Copy)
+priv struct Pattern { both: f64, first: f64, second: f64, neither: f64 }
+
+priv fn pattern(a: [f64], b: [f64]) -> Pattern {
+    let (both, first, second, neither): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for i in 0..a.len() {
+        let (x, y) = (a[i] != 0.0, b[i] != 0.0)
+        if x && y { both += 1.0 } else if x { first += 1.0 } else if y { second += 1.0 } else { neither += 1.0 }
+    }
+    Pattern { both, first, second, neither }
+}
+
+/// A quantity that orders pairs like their distance but may be cheaper; see `from_reduced`.
+/// Expects vectors that went through `prepare`.
+priv fn reduced_distance(a: [f64], b: [f64], metric: Metric) -> f64 {
+    let s: f64 = 0.0
+    let n = a.len()
+    match metric {
+        .Euclidean | .SqEuclidean | .Mahalanobis => {
+            for i in 0..n {
+                let d = a[i] - b[i]
+                s += d * d
+            }
+            s
+        }
+        .Cityblock => {
+            for i in 0..n { s += (a[i] - b[i]).abs() }
+            s
+        }
+        .Chebyshev => {
+            for i in 0..n { s = s.max((a[i] - b[i]).abs()) }
+            s
+        }
+        .Cosine | .Correlation => {
+            let d = 1.0 - librosa.linalg.dot(a, b)
+            if d < 0.0 { 0.0 } else if d > 2.0 { 2.0 } else { d }
+        }
+        .Canberra => {
+            for i in 0..n {
+                let d = a[i].abs() + b[i].abs()
+                if d > 0.0 { s += (a[i] - b[i]).abs() / d }
+            }
+            s
+        }
+        .Braycurtis => {
+            let t: f64 = 0.0
+            for i in 0..n {
+                s += (a[i] - b[i]).abs()
+                t += a[i].abs() + b[i].abs()
+            }
+            if t > 0.0 { s / t } else { 0.0 }
+        }
+        .Hamming => {
+            for i in 0..n { if a[i] != b[i] { s += 1.0 } }
+            s / n.to_f64()
+        }
+        .Haversine => {
+            let p = (0.5 * (a[0] - b[0])).sin()
+            let q = (0.5 * (a[1] - b[1])).sin()
+            p * p + a[0].cos() * b[0].cos() * q * q
+        }
+        .NanEuclidean => {
+            let present: f64 = 0.0
+            for i in 0..n {
+                let d = a[i] - b[i]
+                if d.is_nan() { continue }
+                present += 1.0
+                s += d * d
+            }
+            s / present * n.to_f64()
+        }
+        // Observation `b` is its own index; see `prepare`.
+        .Precomputed => a[b[0].to_u64()]
+        .Jaccard | .Dice | .RogersTanimoto | .RussellRao | .SokalMichener | .SokalSneath | .Yule => {
+            let p = pattern(a, b)
+            let differ = p.first + p.second
+            match metric {
+                .Jaccard => if differ + p.both == 0.0 { 0.0 } else { differ / (differ + p.both) }
+                .Dice => differ / (2.0 * p.both + differ)
+                .RussellRao => (n.to_f64() - p.both) / n.to_f64()
+                .SokalSneath => differ / (0.5 * p.both + differ)
+                .Yule => {
+                    let half = p.first * p.second
+                    if half == 0.0 { 0.0 } else { 2.0 * half / (p.both * p.neither + half) }
+                }
+                _ => 2.0 * differ / (n.to_f64() + differ)
+            }
+        }
+    }
+}
+
+/// The distance that a reduced distance stands for.
+priv fn from_reduced(d: f64, metric: Metric) -> f64 {
+    match metric {
+        .Euclidean | .NanEuclidean | .Mahalanobis => d.sqrt()
+        .Haversine => 2.0 * d.sqrt().asin()
+        _ => d
+    }
+}
+
+priv fn to_reduced(d: f64, metric: Metric) -> f64 {
+    match metric {
+        .Euclidean => d * d
+        .Haversine => {
+            let s = (0.5 * d).sin()
+            s * s
+        }
+        _ => d
+    }
+}
+
+/// Observations in the form `reduced_distance` compares, for searching among `n_fit` of them.
+priv fn prepare(points: librosa.Array, metric: Metric) -> librosa.Array fails { librosa.Error } {
+    let (n, d) = (points.rows(), points.cols())
+    let out = points.clone()
+    match metric {
+        .Cosine | .Correlation => {
+            for r in 0..n {
+                let row = out.data.slice_mut(r * d, (r + 1) * d)
+                if metric == .Correlation {
+                    let mean: f64 = 0.0
+                    for x in row { mean += x }
+                    mean /= d.to_f64()
+                    for j in 0..d { row[j] -= mean }
+                }
+                let norm = librosa.linalg.norm(row)
+                if norm == 0.0 && metric == .Cosine { continue }
+                for j in 0..d { row[j] /= norm }
+            }
+            out
+        }
+        .Mahalanobis => {
+            if n <= d { fail bad("the Mahalanobis metric needs more observations than features") }
+            for j in 0..d {
+                let mean: f64 = 0.0
+                for r in 0..n { mean += out.data[r * d + j] }
+                mean /= n.to_f64()
+                for r in 0..n { out.data[r * d + j] -= mean }
+            }
+            let cov = librosa.linalg.matmul_tn(out, out)?.map { v => v / (n - 1).to_f64() }
+            let whiten = librosa.linalg.inv(librosa.linalg.cholesky(cov)?)?
+            librosa.linalg.matmul(out, whiten.transpose())?
+        }
+        _ => out
+    }
+}

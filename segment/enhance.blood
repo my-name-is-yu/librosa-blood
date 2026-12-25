@@ -1,0 +1,180 @@
+namespace librosa.segment
+
+pub struct PathEnhanceOptions {
+    pub window: librosa.signal.Window = .Hann
+    /// The steepest slope to look for.
+    pub max_ratio: f64 = 2.0
+    /// The shallowest slope; `1 / max_ratio` by default.
+    pub min_ratio: Option<f64> = .None
+    /// The number of slopes, spaced evenly on a log scale.
+    pub n_filters: u64 = 7
+    /// Subtract the mean of each filter, which suppresses blocks along with noise.
+    pub zero_mean: bool = false
+    /// Raise negative values to 0.
+    pub clip: bool = true
+    /// How the matrix continues beyond its edges.
+    pub convolve: librosa.signal.ConvolveNdOptions = .{}
+}
+
+/// The matrices of `r`, `(.., rows, cols)`, smoothed along near-diagonal lines: the largest response
+/// of `n`-point diagonal filters over a range of slopes.
+pub fn path_enhance(
+    r: librosa.Array, n: u64, options: PathEnhanceOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    if r.ndim() < 2 { fail bad("path_enhance needs a matrix") }
+    if options.n_filters == 0 { fail bad("n_filters must be positive") }
+    let high = options.max_ratio
+    if options.min_ratio is .Some(low) && low > high { fail bad("min_ratio=$low cannot exceed max_ratio=$high") }
+    let from = (options.min_ratio ?? 1.0 / high).log2()
+    let to = high.log2()
+    if !from.is_finite() || !to.is_finite() { fail bad("the ratios must be positive and finite") }
+    let gaps = std.num.max(options.n_filters, 2) - 1
+    let step = (to - from) / gaps.to_f64()
+    let out: Option<librosa.Array> = .None
+    for i in 0..options.n_filters {
+        let slope = (if i > 0 && i == gaps { to } else { from + i.to_f64() * step }).exp2()
+        let kernel = librosa.filters.diagonal_filter(options.window, n, .{ slope, zero_mean: options.zero_mean })?
+        let smooth = librosa.signal.convolve_nd(r, kernel, options.convolve)?
+        if out is .Some(best) {
+            for k in 0..smooth.len() { smooth.data[k] = smooth.data[k].maximum(best.data[k]) }
+        }
+        out = .Some(move smooth)
+    }
+    let .Some(best) = out else { fail bad("n_filters must be positive") }
+    if options.clip { best.map { x => x.maximum(0.0) } } else { best }
+}
+
+/// A two-dimensional kernel.
+pub enum DiagonalKernel {
+    /// A matrix, or a vector `v` standing for the outer product of `v` with itself.
+    Dense { values: librosa.Array }
+    /// The outer product of `rows` and `cols`.
+    Separable { rows: Vec<f64>, cols: Vec<f64> }
+}
+
+@derive(Copy)
+pub struct DiagonalConvolveOptions {
+    /// The diagonal to evaluate: `k` columns right of the main one.
+    pub k: i64 = 0
+    pub mode: librosa.signal.ConvolveMode = .Same
+    /// How the matrix continues beyond its edges. Python's `fill` is `Constant`, `symm` is `Reflect`,
+    /// `reflect` is `Mirror` and `edge` is `Nearest`.
+    pub boundary: librosa.signal.Boundary = .Constant
+    /// The value beyond the edges for `Constant`.
+    pub fillvalue: f64 = 0.0
+}
+
+/// The kernel as a matrix.
+priv fn kernel_matrix(kernel: DiagonalKernel) -> librosa.Array fails { librosa.Error } {
+    let out = match kernel {
+        .Dense(values) => match values.ndim() {
+            1 => outer_product(values.data, values.data)
+            2 => values.clone()
+            _ => fail bad("kernel must be 2D or 1D, not ${values.ndim()}D")
+        }
+        .Separable { rows, cols } => outer_product(rows, cols)
+    }
+    if out.len() == 0 { fail bad("Kernel dimensions must be positive, got (${out.rows()}, ${out.cols()})") }
+    out
+}
+priv fn outer_product(u: [f64], v: [f64]) -> librosa.Array {
+    let out: Vec<f64> = Vec.with_capacity(u.len() * v.len())
+    for x in u {
+        for y in v { out.push(x * y) }
+    }
+    librosa.Array.new([u.len(), v.len()], move out)
+}
+
+/// Diagonal `k` of the two-dimensional convolution of each matrix of `data` with `kernel`,
+/// `(.., length)`, without computing the rest. The last axis is empty when there is no such diagonal.
+pub fn diagonal_convolve(
+    data: librosa.Array, kernel: DiagonalKernel, options: DiagonalConvolveOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    if data.ndim() < 2 { fail bad("diagonal_convolve needs a matrix") }
+    let flipped = kernel_matrix(kernel)?
+    let (m1, m2) = (flipped.rows(), flipped.cols())
+    flipped.data.reverse()
+    let (n1, n2) = (data.rows(), data.cols())
+    // Output `(i, j)` sums the block of the padded matrix, `m1 - 1` rows and `m2 - 1` columns larger
+    // on each side, that starts at `(top + i, left + j)`.
+    let (top, left, rows, cols): (u64, u64, u64, u64) = match options.mode {
+        .Full => (0, 0, n1 + m1 - 1, n2 + m2 - 1)
+        .Same => ((m1 - 1) / 2, (m2 - 1) / 2, n1, n2)
+        .Valid => (m1 - 1, m2 - 1, (n1 + 1).saturating_sub(m1), (n2 + 1).saturating_sub(m2))
+    }
+    let down = if options.k < 0 { options.k.unsigned_abs() } else { 0 }
+    let right = if options.k > 0 { options.k.unsigned_abs() } else { 0 }
+    let length = std.num.min(rows.saturating_sub(down), cols.saturating_sub(right))
+    let shape = data.shape.view_of()[..data.ndim() - 2].to_vec()
+    shape.push(length)
+    if length == 0 { return librosa.Array.zeros(move shape) }
+    if data.rows() * data.cols() == 0 && options.boundary != .Constant { fail bad("cannot extend an empty matrix") }
+    top += down
+    left += right
+    let at_row = [options.boundary.index((top + i).to_i64() - (m1 - 1).to_i64(), n1) for i in 0..length + m1 - 1]
+    let at_col = [options.boundary.index((left + j).to_i64() - (m2 - 1).to_i64(), n2) for j in 0..length + m2 - 1]
+    let out: Vec<f64> = Vec.with_capacity(data.batches() * length)
+    for b in 0..data.batches() {
+        for l in 0..length {
+            let sum: f64 = 0.0
+            // Whether a stretch of row lies inside the matrix, starting at column `left + l - (m2 - 1)`.
+            let inside = left + l + 1 >= m2 && left + l < n2
+            for i in 0..m1 {
+                let weights = flipped.row(i)
+                if at_row[l + i] is .Some(r) {
+                    let row = data.row(b * n1 + r)
+                    if inside {
+                        let c = left + l + 1 - m2
+                        sum += librosa.linalg.dot(row[c..c + m2], weights)
+                    } else {
+                        for j in 0..m2 {
+                            sum += weights[j] * (if at_col[l + j] is .Some(c) { row[c] } else { options.fillvalue })
+                        }
+                    }
+                } else {
+                    for w in weights { sum += w * options.fillvalue }
+                }
+            }
+            out.push(sum)
+        }
+    }
+    librosa.Array.new(move shape, move out)
+}
+
+pub struct RecurrenceNoveltyOptions {
+    /// The size of the checkerboard kernel.
+    pub n: u64 = 33
+    pub window: librosa.filters.Taper = .Flat
+    /// The norm the checkerboard kernel is scaled by.
+    pub norm: Option<f64> = .Some(1.0)
+    /// Used instead of a checkerboard kernel.
+    pub kernel: Option<DiagonalKernel> = .None
+    /// Raise negative values to 0.
+    pub clip: bool = true
+    /// With mode `Same`, silence the ends, where the kernel hangs over the edge.
+    pub exclude: bool = false
+    pub mode: librosa.signal.ConvolveMode = .Same
+    pub boundary: librosa.signal.Boundary = .Constant
+    pub fillvalue: f64 = 0.0
+}
+
+/// How strongly the blocks of each self-similarity matrix `(.., n, n)` change at each time, from a
+/// checkerboard kernel moved along the main diagonal.
+pub fn recurrence_novelty(
+    rec: librosa.Array, options: RecurrenceNoveltyOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let kernel = if options.kernel is .Some(k) { kernel_matrix(k)? } else {
+        librosa.filters.checkerboard_kernel(options.n, .{ window: options.window.clone(), norm: options.norm })?
+    }
+    let edge = std.num.max(kernel.rows(), kernel.cols()) / 2
+    let out = diagonal_convolve(rec, .Dense(move kernel), .{
+        mode: options.mode, boundary: options.boundary, fillvalue: options.fillvalue,
+    })?
+    let length = out.cols()
+    for i in 0..out.len() {
+        let t = i % length
+        if options.clip { out.data[i] = out.data[i].maximum(0.0) }
+        if options.exclude && options.mode == .Same && (t < edge || t + edge >= length) { out.data[i] = 0.0 }
+    }
+    out
+}

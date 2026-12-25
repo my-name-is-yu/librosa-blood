@@ -1,0 +1,369 @@
+namespace librosa.tests
+
+priv fn segment_fix(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.testkit.real("segment/$name")?
+}
+priv fn segment_diff(
+    got: librosa.Array,
+    name: str,
+    rtol: f64 = 1e-9,
+    atol: f64 = 1e-9,
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, segment_fix(name)?, rtol, atol)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+priv fn segment_starts(starts: [u64]) -> librosa.Array {
+    librosa.Array.from_vec([s.to_f64() for s in starts])
+}
+/// The rows of the non-zero entries in each column, which must all have `k` of them.
+priv fn segment_neighbors(m: librosa.util.Csr, k: u64) -> librosa.Array {
+    librosa.Array.new([m.cols, k], [i.to_f64() for i in m.transpose().indices])
+}
+priv const SEGMENT_MODES: [(librosa.segment.SimilarityMode, str); 3] =
+    [(.Connectivity, "connectivity"), (.Distance, "distance"), (.Affinity, "affinity")]
+
+test "segment similarity modes" {
+    provide { std.sys.Host } {
+        let (x, y) = (segment_fix("x")?, segment_fix("y")?)
+        for m in SEGMENT_MODES {
+            let (mode, name) = m
+            assert segment_diff(librosa.segment.recurrence_matrix(x, .{ mode })?, "rec_$name")? == ""
+            assert segment_diff(librosa.segment.cross_similarity(x, y, .{ mode })?, "cross_$name")? == ""
+            let rec = librosa.segment.recurrence_matrix_sparse(x, .{
+                mode, mutual: true, k: .Each { first: .Some(4), second: .Some(9) }, width: 3, include_self: true,
+            })?
+            assert segment_diff(rec.to_dense(), "rec_mutual_$name")? == ""
+            let cross = librosa.segment.cross_similarity_sparse(x, y, .{
+                mode, mutual: true, k: .Each { first: .Some(3), second: .None },
+            })?
+            assert segment_diff(cross.to_dense(), "cross_mutual_$name")? == ""
+        }
+    }
+}
+
+test "segment metrics" {
+    provide { std.sys.Host } {
+        let x = segment_fix("x")?
+        let metrics: [(librosa.segment.Metric, str); 8] = [
+            (.SqEuclidean, "sqeuclidean"), (.Cityblock, "cityblock"), (.Chebyshev, "chebyshev"), (.Cosine, "cosine"),
+            (.Correlation, "correlation"), (.Canberra, "canberra"), (.Braycurtis, "braycurtis"),
+            (.Mahalanobis, "mahalanobis"),
+        ]
+        for m in metrics {
+            let rec = librosa.segment.recurrence_matrix(x, .{ metric: m.0, k: .Count(12), mode: .Distance })?
+            assert segment_diff(rec, "rec_${m.1}")? == ""
+        }
+        let k: librosa.segment.NeighborCount = .Count(5)
+        let angles = librosa.util.take(x, [0, 1], 0)?.map { v => v / 9.0 }
+        let rec = librosa.segment.recurrence_matrix(angles, .{ metric: .Haversine, k, mode: .Distance })?
+        assert segment_diff(rec, "rec_haversine")? == ""
+        rec = librosa.segment.recurrence_matrix(segment_fix("x_nan")?, .{ metric: .NanEuclidean, k, mode: .Distance })?
+        assert segment_diff(rec, "rec_nan_euclidean")? == ""
+        let row = x.row(0)
+        let far = librosa.Array.new([26, 26], [(row[i / 26] - row[i % 26]).abs() for i in 0u64..26 * 26])
+        rec = librosa.segment.recurrence_matrix(far, .{ metric: .Precomputed, k, mode: .Distance })?
+        assert segment_diff(rec, "rec_precomputed", 1e-7, 1e-8)? == ""
+        assert (try librosa.segment.recurrence_matrix(x, .{ metric: .Haversine })) is .Err(.Parameter { .. })
+        assert (try librosa.segment.recurrence_matrix(x, .{ metric: .Precomputed })) is .Err(.Parameter { .. })
+        assert (try librosa.segment.cross_similarity(x, x, .{ metric: .Mahalanobis })) is .Err(.Parameter { .. })
+    }
+}
+
+priv fn segment_bandwidth(name: str) -> librosa.segment.Bandwidth {
+    match name {
+        "mean_k" => .MeanK
+        "gmean_k" => .GmeanK
+        "mean_k_avg" => .MeanKAvg
+        "gmean_k_avg" => .GmeanKAvg
+        "mean_k_avg_and_pair" => .MeanKAvgAndPair
+        _ => .MedKScalar
+    }
+}
+
+test "segment bandwidths" {
+    provide { std.sys.Host } {
+        let (x, y) = (segment_fix("x")?, segment_fix("y")?)
+        let (short_x, short_y) = (librosa.util.take(x, [i for i in 0..9])?, librosa.util.take(y, [i for i in 0..12])?)
+        for name in ["med_k_scalar", "mean_k", "gmean_k", "mean_k_avg", "gmean_k_avg", "mean_k_avg_and_pair"] {
+            let rec = librosa.segment.recurrence_matrix(x, .{
+                mode: .Affinity, bandwidth: segment_bandwidth(name), mutual: true,
+                k: .Each { first: .Some(5), second: .Some(3) },
+            })?
+            assert segment_diff(rec, "rec_bw_$name")? == ""
+            let cross = librosa.segment.cross_similarity(x, y, .{
+                mode: .Affinity, bandwidth: segment_bandwidth(name), k: .Count(4),
+            })?
+            assert segment_diff(cross, "cross_bw_$name")? == ""
+            cross = librosa.segment.cross_similarity(short_x, short_y, .{
+                mode: .Affinity, bandwidth: segment_bandwidth(name), k: .Count(2), full: true,
+            })?
+            assert segment_diff(cross, "cross_full_$name")? == ""
+        }
+        let rec = librosa.segment.recurrence_matrix(x, .{
+            mode: .Affinity, bandwidth: .MeanK, full: true, width: 2, k: .Count(3), include_self: true,
+        })?
+        assert segment_diff(rec, "rec_full")? == ""
+        rec = librosa.segment.recurrence_matrix(x, .{ mode: .Distance, full: true, include_self: true })?
+        assert segment_diff(rec, "rec_full_distance")? == ""
+        let cross = librosa.segment.cross_similarity(x, y, .{ mode: .Affinity, bandwidth: .Scalar(2.5) })?
+        assert segment_diff(cross, "cross_scalar")? == ""
+        let bandwidth: librosa.segment.Bandwidth = .Matrix(segment_fix("bandwidths")?)
+        cross = librosa.segment.cross_similarity(x, y, .{ mode: .Affinity, bandwidth: move bandwidth })?
+        assert segment_diff(cross, "cross_matrix")? == ""
+        let wrong: librosa.segment.Bandwidth = .Matrix(librosa.Array.filled([3, 3], 1.0))
+        assert (try librosa.segment.cross_similarity(x, y, .{ mode: .Affinity, bandwidth: move wrong })) is .Err(.Parameter { .. })
+        let zero: librosa.segment.Bandwidth = .Matrix(librosa.Array.zeros([17, 26]))
+        assert (try librosa.segment.cross_similarity(x, y, .{ mode: .Affinity, bandwidth: move zero })) is .Err(.Parameter { .. })
+        for value in [0.0f64, -1.0, std.f64.NAN] {
+            let r = try librosa.segment.recurrence_matrix(x, .{ mode: .Affinity, bandwidth: .Scalar(value) })
+            assert r is .Err(.Parameter { .. })
+        }
+    }
+}
+
+test "segment similarity of multichannel features" {
+    provide { std.sys.Host } {
+        let m = segment_fix("multi")?
+        let k: librosa.segment.NeighborCount = .Count(4)
+        assert segment_diff(librosa.segment.recurrence_matrix(m, .{ k, mode: .Distance })?, "rec_multi")? == ""
+        let front = librosa.Array.zeros([15, 2, 3])
+        for t in 0..15 { for f in 0..6 { front.data[t * 6 + f] = m.data[f * 15 + t] } }
+        let rec = librosa.segment.recurrence_matrix(front, .{ k, mode: .Distance, axis: 0 })?
+        assert segment_diff(rec, "rec_multi_axis")? == ""
+        let part = librosa.util.take(m, [i for i in 3..12])?.map { v => v + 0.1 }
+        assert segment_diff(librosa.segment.cross_similarity(m, part, .{ k, mode: .Distance })?, "cross_multi")? == ""
+        assert (try librosa.segment.cross_similarity(m, front)) is .Err(.Parameter { .. })
+        assert (try librosa.segment.cross_similarity(m, rec)) is .Err(.Parameter { .. })
+    }
+}
+
+test "segment keeps the same ones of equally distant neighbours" {
+    provide { std.sys.Host } {
+        let ties = segment_fix("ties")?
+        let part = librosa.util.take(ties, [i for i in 0..90])?
+        let metrics: [(librosa.segment.Metric, str); 12] = [
+            (.Euclidean, "euclidean"), (.Cityblock, "cityblock"), (.Chebyshev, "chebyshev"), (.Canberra, "canberra"),
+            (.Braycurtis, "braycurtis"), (.Hamming, "hamming"), (.Jaccard, "jaccard"), (.Dice, "dice"),
+            (.RogersTanimoto, "rogerstanimoto"), (.RussellRao, "russellrao"), (.SokalMichener, "sokalmichener"),
+            (.SokalSneath, "sokalsneath"),
+        ]
+        for m in metrics {
+            let (metric, name) = m
+            let shift: f64 = if metric == .Dice { 1.0 } else { 0.0 }
+            let rec = librosa.segment.recurrence_matrix_sparse(part.map { v => v + shift }, .{ metric, k: .Count(5) })?
+            assert segment_diff(segment_neighbors(rec, 5), "ties_tree_$name")? == ""
+        }
+        let reference = librosa.util.take(ties, [i for i in 90..120])?
+        for m in [(librosa.segment.Metric.Euclidean, "euclidean"), (.SqEuclidean, "sqeuclidean"), (.Cityblock, "cityblock")] {
+            let rec = librosa.segment.recurrence_matrix_sparse(ties, .{ metric: m.0, k: .Count(139) })?
+            let degrees = [(rec.indptr[r + 1] - rec.indptr[r]).to_f64() for r in 0..rec.rows]
+            assert segment_diff(librosa.Array.from_vec(move degrees), "ties_block_${m.1}")? == ""
+            let cross = librosa.segment.cross_similarity_sparse(part, reference, .{ metric: m.0, k: .Count(16) })?
+            assert segment_diff(segment_neighbors(cross, 16), "ties_cross_${m.1}")? == ""
+        }
+        let rec = librosa.segment.recurrence_matrix(segment_fix("duplicates")?, .{ k: .Count(6), metric: .Cityblock })?
+        assert segment_diff(rec, "rec_duplicates")? == ""
+    }
+}
+
+test "segment similarity rejects bad arguments" {
+    let x = librosa.Array.new([3, 10], [(i * i % 7).to_f64() for i in 0..30])
+    for width in [0u64, 4, 11, std.u64.MAX] {
+        assert (try librosa.segment.recurrence_matrix(x, .{ width })) is .Err(.Parameter { .. })
+    }
+    assert (try librosa.segment.recurrence_matrix(x, .{ k: .Count(0) })) is .Err(.Parameter { .. })
+    let pair: librosa.segment.NeighborCount = .Each { first: .Some(2), second: .Some(3) }
+    assert (try librosa.segment.recurrence_matrix(x, .{ k: pair })) is .Err(.Parameter { .. })
+    assert (try librosa.segment.cross_similarity(x, x, .{ k: pair })) is .Err(.Parameter { .. })
+    assert (try librosa.segment.recurrence_matrix(x, .{ axis: 2 })) is .Err(.Parameter { .. })
+    for v in [std.f64.NAN, std.f64.INFINITY, 1e300] {
+        let y = x.clone()
+        y.data[4] = v
+        assert (try librosa.segment.recurrence_matrix(y, .{ k: .Count(9) })) is .Err(.Parameter { .. })
+        assert (try librosa.segment.cross_similarity(y, x)) is .Err(.Parameter { .. })
+    }
+    for shape in [[0u64, 10], [3, 0], [0, 0]] {
+        let empty = librosa.Array.zeros(shape.to_vec())
+        assert (try librosa.segment.recurrence_matrix(empty)) is .Err(.Parameter { .. })
+        assert (try librosa.segment.cross_similarity(empty, empty)) is .Err(.Parameter { .. })
+    }
+    // Columns that are all alike have no neighbours at a positive distance.
+    let ones = librosa.Array.filled([3, 10], 1.0)
+    assert (try librosa.segment.recurrence_matrix(ones, .{ mode: .Affinity })) is .Err(.Parameter { .. })
+    assert (try librosa.segment.recurrence_matrix(ones, .{ mode: .Affinity, bandwidth: .MeanK })) is .Err(.Parameter { .. })
+    assert librosa.segment.recurrence_matrix_sparse(ones, .{ mode: .Distance })?.nnz() == 0
+    // More neighbours than there are observations.
+    assert librosa.segment.recurrence_matrix_sparse(x, .{ k: .Count(std.u64.MAX) })?.nnz() == 90
+}
+
+test "segment lag conversions" {
+    provide { std.sys.Host } {
+        let r = segment_fix("r")?
+        let sparse = librosa.util.Csr.from_dense(r)?
+        for pad in [true, false] {
+            for axis in [0i64, 1] {
+                let name = "lag_${if pad { 1u64 } else { 0 }}$axis"
+                let lag = librosa.segment.recurrence_to_lag(r, .{ pad, axis })?
+                assert segment_diff(lag, name)? == ""
+                assert librosa.segment.lag_to_recurrence(lag, axis)? == r
+                let thin = librosa.segment.recurrence_to_lag_sparse(sparse, .{ pad, axis })?
+                assert segment_diff(thin.to_dense(), name)? == ""
+                assert librosa.segment.lag_to_recurrence_sparse(thin, axis)? == sparse
+            }
+        }
+        assert librosa.segment.recurrence_to_lag(r)? == librosa.segment.recurrence_to_lag(r, .{ axis: 1 })?
+    }
+    for shape in [[17u64, 34], [17, 16]] {
+        let a = librosa.Array.zeros(shape.to_vec())
+        assert (try librosa.segment.recurrence_to_lag(a)) is .Err(.Parameter { .. })
+        assert (try librosa.segment.lag_to_recurrence(a)) is .Err(.Parameter { .. })
+        let s = librosa.util.Csr.from_dense(a)?
+        assert (try librosa.segment.recurrence_to_lag_sparse(s)) is .Err(.Parameter { .. })
+        assert (try librosa.segment.lag_to_recurrence_sparse(s)) is .Err(.Parameter { .. })
+    }
+    let square = librosa.Array.zeros([4, 4])
+    for axis in [2i64, -2] {
+        assert (try librosa.segment.recurrence_to_lag(square, .{ axis })) is .Err(.Parameter { .. })
+        assert (try librosa.segment.lag_to_recurrence(square, axis)) is .Err(.Parameter { .. })
+    }
+    assert (try librosa.segment.recurrence_to_lag(librosa.Array.zeros([4]))) is .Err(.Parameter { .. })
+    assert (try librosa.segment.lag_to_recurrence(librosa.Array.zeros([4, 4, 4]))) is .Err(.Parameter { .. })
+}
+
+test "segment timelag_filter" {
+    provide { std.sys.Host } {
+        let r = segment_fix("r")?
+        for pad in [true, false] {
+            assert librosa.segment.timelag_filter(r, { lag => lag.map { v => 2.0 * v } }, pad)? == r.map { v => 2.0 * v }
+            let kept = librosa.segment.timelag_filter_sparse(librosa.util.Csr.from_dense(r)?, { lag => lag.clone() }, pad)?
+            assert kept.to_dense() == r
+        }
+        // A median over time in the lag domain runs along diagonals.
+        let line = librosa.Array.zeros([9, 9])
+        for i in 0..9 { if i != 4 { line.set(i, i, 1.0) } }
+        let filled = librosa.segment.timelag_filter(line, { lag => librosa.signal.median_filter(lag, 3)? })?
+        assert filled == librosa.linalg.eye(9)
+    }
+}
+
+test "segment clustering" {
+    provide { std.sys.Host } {
+        let a = segment_fix("a")?
+        let want = segment_fix("agglomerative")?
+        for k in 1..61u64 {
+            let marks = Vec.filled<f64>(60, 0.0)
+            for s in librosa.segment.agglomerative(a, k)? { marks[s] = 1.0 }
+            assert marks.view_of() == want.row(k - 1)
+        }
+        // Many equal costs: the order of the merges decides.
+        let ties = segment_fix("i")?
+        want = segment_fix("agglomerative_ties")?
+        for i in 0..want.rows() {
+            let marks = Vec.filled<f64>(130, 0.0)
+            for s in librosa.segment.agglomerative(ties, 4 * i + 1)? { marks[s] = 1.0 }
+            assert marks.view_of() == want.row(i)
+        }
+        assert segment_diff(segment_starts(librosa.segment.agglomerative(segment_fix("multi")?, 6)?), "agglomerative_multi")? == ""
+        assert segment_diff(segment_starts(librosa.segment.subsegment(a, [7, 20, 23, 41])?), "subsegment")? == ""
+        let whole = librosa.segment.subsegment(a.transpose(), [7, 41], .{ n_segments: 1, axis: 0 })?
+        assert segment_diff(segment_starts(whole), "subsegment_one")? == ""
+        assert (try librosa.segment.subsegment(a, [7], .{ n_segments: 0 })) is .Err(.Parameter { .. })
+        assert (try librosa.segment.subsegment(a, [7, 8])) is .Err(.Parameter { .. })
+        for k in [0u64, 61] { assert (try librosa.segment.agglomerative(a, k)) is .Err(.Parameter { .. }) }
+    }
+    let line = librosa.Array.from_vec([0.0, 0.1, 5.0, 5.1, 5.2])
+    assert librosa.segment.agglomerative(line, 2)? == [0, 2]
+    let labels = librosa.segment.agglomerative_with(line, -1, { xs => [xs.at(i, 0).to_i64() for i in 0..xs.rows()] })?
+    assert labels == [0, 2]
+    assert (try librosa.segment.agglomerative_with(line, -1, { xs => [xs.len().to_i64()] })) is .Err(.Parameter { .. })
+    let rejects: Vec<Vec<f64>> = [[1.0], [1.0, std.f64.NAN], [], [1.0, std.f64.INFINITY]]
+    for bad in rejects {
+        assert (try librosa.segment.agglomerative(librosa.Array.from_vec(bad.clone()), 1)) is .Err(.Parameter { .. })
+    }
+    assert librosa.segment.agglomerative(librosa.Array.from_vec([1e200, -1e200, 1e200, 0.0]), 2)?.len() == 2
+}
+
+test "segment path_enhance" {
+    provide { std.sys.Host } {
+        let e = segment_fix("e")?
+        let r = e.batch(0)
+        assert segment_diff(librosa.segment.path_enhance(r, 5)?, "path")? == ""
+        let got = librosa.segment.path_enhance(r, 6, .{
+            window: .Hamming, max_ratio: 1.5, min_ratio: .Some(0.8), n_filters: 4, zero_mean: true, clip: false,
+        })?
+        assert segment_diff(got, "path_options")? == ""
+        got = librosa.segment.path_enhance(r, 5, .{ window: .Boxcar, max_ratio: 0.5, n_filters: 1 })?
+        assert segment_diff(got, "path_one")? == ""
+        let convolve = librosa.signal.ConvolveNdOptions { mode: .Constant, cval: 0.5, origin_rows: 1, origin_cols: -2 }
+        assert segment_diff(librosa.segment.path_enhance(e, 4, .{ n_filters: 2, convolve })?, "path_multi")? == ""
+        assert (try librosa.segment.path_enhance(r, 5, .{ max_ratio: 1.0, min_ratio: .Some(2.0) })) is .Err(.Parameter { .. })
+        assert (try librosa.segment.path_enhance(r, 5, .{ n_filters: 0 })) is .Err(.Parameter { .. })
+        assert (try librosa.segment.path_enhance(r, 0)) is .Err(.Parameter { .. })
+        for max_ratio in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+            assert (try librosa.segment.path_enhance(r, 5, .{ max_ratio })) is .Err(.Parameter { .. })
+        }
+        for origin_rows in [2i64, -3, std.i64.MIN, std.i64.MAX] {
+            let r = try librosa.segment.path_enhance(r, 4, .{ convolve: .{ origin_rows } })
+            assert r is .Err(.Parameter { .. })
+        }
+        assert (try librosa.segment.path_enhance(librosa.Array.zeros([4]), 3)) is .Err(.Parameter { .. })
+    }
+}
+
+test "segment diagonal_convolve" {
+    provide { std.sys.Host } {
+        let (e, k) = (segment_fix("e")?, segment_fix("k")?)
+        let modes: [(librosa.signal.ConvolveMode, str); 3] = [(.Full, "full"), (.Same, "same"), (.Valid, "valid")]
+        let edges: [(librosa.signal.Boundary, str); 5] =
+            [(.Constant, "fill"), (.Reflect, "symm"), (.Wrap, "wrap"), (.Mirror, "reflect"), (.Nearest, "edge")]
+        for m in modes {
+            for b in edges {
+                let parts = [librosa.segment.diagonal_convolve(e, .Dense(k.clone()), .{
+                    k: d, mode: m.0, boundary: b.0, fillvalue: 0.7,
+                })? for d in [-3i64, 0, 2]]
+                let rows: Vec<f64> = []
+                for r in 0..2 { for p in parts { rows.append_copy(p.row(r).to_vec()) } }
+                assert segment_diff(librosa.Array.new([2, rows.len() / 2], move rows), "diag_${m.1}_${b.1}")? == ""
+            }
+        }
+        let (u, v) = (segment_fix("u")?, segment_fix("v")?)
+        let got = librosa.segment.diagonal_convolve(e, .Separable { rows: u.data.clone(), cols: v.data.clone() })?
+        assert segment_diff(got, "diag_separable")? == ""
+        assert segment_diff(librosa.segment.diagonal_convolve(e, .Dense(u.clone()))?, "diag_line")? == ""
+        for d in [11i64, -14, std.i64.MIN, std.i64.MAX] {
+            assert librosa.segment.diagonal_convolve(e, .Dense(k.clone()), .{ k: d })?.shape == [2, 0]
+        }
+        let wide = librosa.Array.zeros([20, 3])
+        assert librosa.segment.diagonal_convolve(e, .Dense(move wide), .{ mode: .Valid })?.shape == [2, 0]
+        assert (try librosa.segment.diagonal_convolve(u, .Dense(k.clone()))) is .Err(.Parameter { .. })
+        let shapes: Vec<Vec<u64>> = [[0, 2], [2, 2, 2], []]
+        for shape in shapes {
+            assert (try librosa.segment.diagonal_convolve(e, .Dense(librosa.Array.zeros(shape.clone())))) is .Err(.Parameter { .. })
+        }
+        assert (try librosa.segment.diagonal_convolve(e, .Separable { rows: [], cols: [1.0] })) is .Err(.Parameter { .. })
+        let empty = librosa.Array.zeros([0, 4])
+        assert librosa.segment.diagonal_convolve(empty, .Dense(k.clone()))?.shape == [0]
+        assert (try librosa.segment.diagonal_convolve(empty, .Dense(k.clone()), .{ mode: .Full, boundary: .Wrap })) is .Err(.Parameter { .. })
+    }
+}
+
+test "segment recurrence_novelty" {
+    provide { std.sys.Host } {
+        let e = segment_fix("e")?
+        let big = librosa.linalg.matmul(e.batch(0), e.batch(0).transpose())?
+        // Python makes these kernels in float32.
+        let loose = 1e-6
+        assert segment_diff(librosa.segment.recurrence_novelty(big, .{ n: 5, clip: false })?, "novelty", loose, loose)? == ""
+        assert segment_diff(librosa.segment.recurrence_novelty(big)?, "novelty_default", loose, loose)? == ""
+        let got = librosa.segment.recurrence_novelty(big, .{
+            n: 6, window: .Gaussian { var: 0.7 }, norm: .None, exclude: true, boundary: .Mirror,
+        })?
+        assert segment_diff(got, "novelty_options", loose, loose)? == ""
+        got = librosa.segment.recurrence_novelty(e, .{
+            kernel: .Some(.Dense(segment_fix("k")?)), exclude: true, fillvalue: 0.3,
+        })?
+        assert segment_diff(got, "novelty_kernel")? == ""
+        assert (try librosa.segment.recurrence_novelty(big, .{ n: 0 })) is .Err(.Parameter { .. })
+        assert (try librosa.segment.recurrence_novelty(big, .{ window: .Gaussian { var: 0.0 } })) is .Err(.Parameter { .. })
+    }
+}
