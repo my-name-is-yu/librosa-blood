@@ -221,6 +221,7 @@ priv fn resample_kaiser(x: f64, beta: f64, scale: f64) -> f64 {
 }
 
 /// A Kaiser-windowed sinc, as a function of time in input samples.
+@derive(Copy)
 priv struct ResampleSinc {
     /// Twice the cutoff frequency, in cycles per sample.
     cutoff: f64

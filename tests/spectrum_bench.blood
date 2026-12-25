@@ -33,3 +33,77 @@ pub fn bench_griffinlim_4(mut b: std.perf.Bencher) -> u64 {
     while b.step() { if (try librosa.griffinlim(s, .{ n_iter: 4 })) is .Ok(x) { n = n.wrapping_add(x.len()) } }
     n
 }
+
+pub fn bench_iirt(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.iirt(y)) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_pcen(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(y) else { return 0 }
+    let s = d.abs()
+    while b.step() { if (try librosa.pcen(s)) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_power_to_db(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(y) else { return 0 }
+    let s = d.abs()
+    while b.step() { if (try librosa.power_to_db(s)) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_power_to_db_max(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(y) else { return 0 }
+    let s = d.abs()
+    while b.step() { if (try librosa.power_to_db(s, .{ ref: .Max })) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_amplitude_to_db(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(y) else { return 0 }
+    let s = d.abs()
+    while b.step() { if (try librosa.amplitude_to_db(s)) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_phase_vocoder(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(y) else { return 0 }
+    while b.step() { if (try librosa.phase_vocoder(d, .Rate(1.3))) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_reassigned(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.reassigned_spectrogram(y)) is .Ok(r) { n = n.wrapping_add(r.mags.len()) } }
+    n
+}
+pub fn bench_magphase(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(y) else { return 0 }
+    while b.step() {
+        let (m, _) = librosa.magphase(d)
+        n = n.wrapping_add(m.len())
+    }
+    n
+}
+pub fn bench_fmt(mut b: std.perf.Bencher) -> u64 {
+    let y = librosa.Array.from_slice(bench_signal().data.view_of()[..22050])
+    let n: u64 = 0
+    while b.step() { if (try librosa.fmt(y)) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}

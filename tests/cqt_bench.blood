@@ -38,3 +38,17 @@ pub fn bench_griffinlim_cqt_2(mut b: std.perf.Bencher) -> u64 {
     while b.step() { if (try librosa.griffinlim_cqt(m, .{ n_iter: 2 })) is .Ok(x) { n = n.wrapping_add(x.len()) } }
     n
 }
+
+pub fn bench_vqt(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.vqt(y)) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_pseudo_cqt(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.pseudo_cqt(y)) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}

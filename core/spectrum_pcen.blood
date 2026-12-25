@@ -64,8 +64,23 @@ pub fn pcen_with_state(s: Array, options: PcenOptions = PcenOptions {}) -> Pcen 
     state_shape[axis] = 1
     let zf = Array.zeros(move state_shape)
     if options.zi is .Some(zi) {
-        if zi.len() != 1 && zi.shape != zf.shape { fail spectrum_bad("zi must hold one value, or one for each lane") }
-        for i in 0..zf.len() { zf.data[i] = zi.data[if zi.len() == 1 { 0 } else { i }] }
+        let d = zf.ndim()
+        let fits = zi.len() == 1 || zi.ndim() == d
+        if fits && zi.len() != 1 { for k in 0..d { if zi.shape[k] != zf.shape[k] && zi.shape[k] != 1 { fits = false } } }
+        if !fits { fail spectrum_bad("zi must hold one value, or one for each lane") }
+        for i in 0..zf.len() {
+            // Axes of length one are repeated.
+            let (at, step, left) = (0u64, 1u64, i)
+            if zi.len() != 1 {
+                for j in 0..d {
+                    let k = d - 1 - j
+                    if zi.shape[k] != 1 { at += left % zf.shape[k] * step }
+                    left /= zf.shape[k]
+                    step *= zi.shape[k]
+                }
+            }
+            zf.data[i] = zi.data[at]
+        }
     } else {
         if b == 0.0 { fail spectrum_bad("b=0 has no steady state, so it needs zi") }
         for v in mut zf.data { v = 1.0 - b }

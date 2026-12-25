@@ -131,8 +131,8 @@ priv fn spectrum_levels(xs: [f64], squared: bool, amin: f64) -> Vec<f64> {
 /// without its special cases, so that the compiler can work on several elements at a time.
 @overflow(wrap)
 priv fn spectrum_log10(mut xs: [f64], amin: f64) {
-    for i in 0..xs.len() {
-        let x = if xs[i] > amin { xs[i] } else { amin }
+    for v in mut xs {
+        let x = if v > amin { v } else { amin }
         // `x = m * 2^k` with `m` between the square roots of 1/2 and 2.
         let raised = x.to_bits() + 0x0009_5f61_9980_c432
         let power = (raised - 0x3ff0_0000_0000_0000) & 0xfff0_0000_0000_0000
@@ -149,7 +149,7 @@ priv fn spectrum_log10(mut xs: [f64], amin: f64) {
         let lo = (f - hi) - half + tail
         let (big, small) = (k * 0.30102999566361177, k * 3.694239077158931e-13 + (lo + hi) * 2.5082946711645275e-11 + lo * 0.4342944818781689)
         let sum = big + hi * 0.4342944818781689
-        xs[i] = 10.0 * (small + ((big - sum) + hi * 0.4342944818781689) + sum)
+        v = 10.0 * (small + ((big - sum) + hi * 0.4342944818781689) + sum)
     }
 }
 
@@ -193,15 +193,14 @@ priv fn spectrum_to_db(
 /// Subtracts `base` from levels and lifts them to at most `top_db` below their peak.
 priv fn spectrum_shift(mut xs: [f64], base: f64, top_db: Option<f64>) {
     let (peak, missing) = (0.0 - std.f64.INFINITY, false)
-    for i in 0..xs.len() {
-        let v = xs[i] - base
-        xs[i] = v
+    for v in mut xs {
+        v -= base
         if v > peak { peak = v }
         if v != v { missing = true }
     }
     let .Some(range) = top_db else { return }
     let floor = if missing { std.f64.NAN } else { peak - range }
-    for i in 0..xs.len() { xs[i] = xs[i].maximum(floor) }
+    for v in mut xs { v = v.maximum(floor) }
 }
 
 /// `ref * 10^(s_db / 10)`, the powers of a spectrogram in dB.

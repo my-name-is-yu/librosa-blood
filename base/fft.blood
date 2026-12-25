@@ -93,8 +93,7 @@ priv fn Roots.at(r: Roots, k: u64) -> librosa.Complex {
 pub fn Plan.new(n: u64) -> Plan {
     assert n > 0
     if without(without(without(rough_part(n), 7), 11), 13) == 1 { return smooth_plan(n) }
-    // A multiple of four keeps every pass vectorized.
-    let m = 4 * next_fast_len((2 * n + 2) / 4)
+    let m = convolution_len(2 * n - 1)
     // k^2 is reduced modulo 2n first, so the angle keeps full precision.
     let roots = Roots.new(2 * n)
     let chirp = [roots.at(k * k % (2 * n)) for k in 0..n]
@@ -108,6 +107,25 @@ pub fn Plan.new(n: u64) -> Plan {
     let inner = smooth_plan(m)
     inner.forward(mut kernel)
     Plan { n, stages: [], tw_re: [], tw_im: [], inner: [move inner], chirp: move chirp, kernel: move kernel }
+}
+
+/// The length of at least `least` that is cheapest to transform: few passes matter as much as few points. A
+/// multiple of four keeps every pass vectorized.
+priv fn convolution_len(least: u64) -> u64 {
+    let (best, cost) = (0u64, std.u64.MAX)
+    for (odd, passes) in [(1u64, 0u64), (3, 1), (5, 1), (9, 2), (15, 2), (25, 2), (27, 3)] {
+        let (m, twos) = (4 * odd, 2u64)
+        while m < least {
+            m *= 2
+            twos += 1
+        }
+        let c = m * (passes + (twos + 1) / 2)
+        if c < cost {
+            best = m
+            cost = c
+        }
+    }
+    best
 }
 
 priv fn smooth_plan(n: u64) -> Plan {
