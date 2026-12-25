@@ -1,0 +1,60 @@
+namespace librosa.util
+
+/// The probability that a beta-distributed variable with positive shape parameters `a` and `b` is at most
+/// `x`: `scipy.stats.beta.cdf`. NaN for other parameters.
+pub fn beta_cdf(x: f64, a: f64, b: f64) -> f64 {
+    if !(a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) || x.is_nan() { return std.f64.NAN }
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    // The continued fraction converges fast on this side of the mean only.
+    if x < (a + 1.0) / (a + b + 2.0) { return beta_tail(x, 1.0 - x, a, b) }
+    1.0 - beta_tail(1.0 - x, x, b, a)
+}
+
+/// The regularized incomplete beta function at `x`, given `y = 1 - x`.
+priv fn beta_tail(x: f64, y: f64, a: f64, b: f64) -> f64 {
+    // `x^a y^b / B(a, b)` with Stirling's formula put in for the gamma functions, whose leading terms cancel.
+    let s = a + b
+    let log = a * (x * (s / a)).ln() + b * (y * (s / b)).ln() + 0.5 * (a / s * b / (2.0 * std.f64.PI)).ln()
+    let front = (log - (stirling_error(a) + stirling_error(b) - stirling_error(s))).exp()
+    std.num.min(front * beta_fraction(x, a, b) / a, 1.0)
+}
+
+/// How much `ln(gamma(z))` exceeds `(z - 1/2) ln(z) - z + ln(2 pi) / 2`.
+priv fn stirling_error(z: f64) -> f64 {
+    if z < 12.0 {
+        // `gamma(z + 1) = z gamma(z)`.
+        return stirling_error(z + 1.0) + (z + 0.5) * (1.0 / z).log1p() - 1.0
+    }
+    let w = 1.0 / (z * z)
+    let tail = 1.0 / 1680.0 - w * (1.0 / 1188.0 - w * (691.0 / 360360.0 - w / 156.0))
+    (1.0 / 12.0 - w * (1.0 / 360.0 - w * (1.0 / 1260.0 - w * tail))) / z
+}
+
+/// The continued fraction of the incomplete beta function, by Lentz's method.
+priv fn beta_fraction(x: f64, a: f64, b: f64) -> f64 {
+    let floor = 1e-300
+    let c = 1.0
+    let d = 1.0 - (a + b) * x / (a + 1.0)
+    d = 1.0 / (if d.abs() < floor { floor } else { d })
+    let value = d
+    // Around the mean, the number of steps grows with the square root of the parameters.
+    let steps = 1000 + (20.0 * std.num.max(a, b).sqrt()).to_u64()
+    for i in 1..std.num.min(steps, 100_000_000) {
+        let m = i.to_f64()
+        let even = m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m))
+        let odd = 0.0 - (a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0))
+        let change = 1.0
+        for term in [even, odd] {
+            d = 1.0 + term * d
+            c = 1.0 + term / c
+            if d.abs() < floor { d = floor }
+            if c.abs() < floor { c = floor }
+            d = 1.0 / d
+            change = c * d
+            value *= change
+        }
+        if (change - 1.0).abs() < 1e-16 || value.is_nan() { break }
+    }
+    value
+}

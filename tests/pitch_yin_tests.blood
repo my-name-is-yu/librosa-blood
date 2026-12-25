@@ -1,0 +1,162 @@
+namespace librosa.tests
+
+test "beta_cdf matches scipy" {
+    provide { std.sys.Host } {
+        let (x, shapes) = (pitch_fix("beta_x")?, pitch_fix("beta_shapes")?)
+        let got: Vec<f64> = []
+        for k in 0..shapes.rows() {
+            for v in x.data { got.push(librosa.util.beta_cdf(v, shapes.at(k, 0), shapes.at(k, 1))) }
+        }
+        // SciPy is off by 1e-12 for (0.5, 0.5) close to 1, going by the closed form of the arcsine distribution.
+        assert pitch_diff(librosa.Array.new([shapes.rows(), x.len()], move got), "beta_cdf", 2e-12, 0.0)? == ""
+        let y = 1.0 - x.data[10]
+        let arcsine = 1.0 - 2.0 / std.f64.PI * y.sqrt().asin()
+        assert (librosa.util.beta_cdf(x.data[10], 0.5, 0.5) - arcsine).abs() < 1e-15
+    }
+    assert librosa.util.beta_cdf(-1.0, 2.0, 3.0) == 0.0
+    assert librosa.util.beta_cdf(2.0, 2.0, 3.0) == 1.0
+    assert librosa.util.beta_cdf(0.5, 0.0, 3.0).is_nan()
+    assert librosa.util.beta_cdf(0.5, 2.0, std.f64.INFINITY).is_nan()
+}
+
+priv fn yin_options() -> librosa.YinOptions { .{ fmin: 100.0, fmax: 600.0, sr: 8000.0, frame_length: 512 } }
+
+test "yin matches librosa" {
+    provide { std.sys.Host } {
+        let v2 = pitch_fix("v2")?
+        let o = yin_options()
+        assert pitch_diff(librosa.yin(v2, o)?, "yin_default")? == ""
+        assert pitch_diff(librosa.yin(v2, .{ center: false, hop_length: .Some(100), ..o })?, "yin_left")? == ""
+        let odd = librosa.YinOptions { frame_length: 401, hop_length: .Some(333), trough_threshold: 0.3, ..o }
+        assert pitch_diff(librosa.yin(v2, odd)?, "yin_odd")? == ""
+        assert pitch_diff(librosa.yin(v2, .{ pad_mode: .Edge, trough_threshold: 0.0, ..o })?, "yin_edge")? == ""
+        let wide = librosa.YinOptions { pad_mode: .Reflect, fmin: 16.0, fmax: 4000.0, ..o }
+        assert pitch_diff(librosa.yin(v2, wide)?, "yin_reflect")? == ""
+        assert pitch_diff(librosa.yin(v2, .{ fmin: 150.0, fmax: 153.0, ..o })?, "yin_narrow")? == ""
+        assert pitch_diff(librosa.yin(librosa.Array.zeros([1000]), o)?, "yin_silence")? == ""
+        // Leading axes are kept.
+        let deep = librosa.yin(librosa.Array.new([2, 1, 5000], v2.data.clone()), o)?
+        assert deep.shape == [2, 1, 40]
+        assert pitch_diff(librosa.Array.new([2, 40], deep.data.clone()), "yin_default")? == ""
+    }
+}
+
+/// The largest difference in octaves between frequencies.
+priv fn octave_error(got: [f64], want: [f64]) -> f64 {
+    let worst = 0.0
+    for i in 0..want.len() {
+        let e = (got[i].log2() - want[i].log2()).abs()
+        if !(e <= worst) { worst = e }
+    }
+    worst
+}
+
+test "yin and pyin track a chirp like the reference plugin" {
+    provide { std.sys.Host } {
+        let y = librosa.chirp(.{ fmin: 220.0, fmax: 640.0, duration: .Some(1.0) })?
+        let o = librosa.YinOptions { fmin: 110.0, fmax: 880.0, center: false, frame_length: 1024, hop_length: .Some(512) }
+        let f0 = librosa.yin(y, o)?
+        assert pitch_diff(f0, "yin_chirp")? == ""
+        let target = pitch_fix("target_yin")?
+        assert f0.len() == target.len() + 2
+        assert octave_error(f0.data, target.data) <= 1e-2
+
+        let padded = librosa.util.pad(y, 22050, 22050)?
+        let p = librosa.pyin(padded, .{
+            fmin: 60.0, fmax: 900.0, center: false, frame_length: 1024, hop_length: .Some(512), resolution: 0.2,
+        })?
+        let reference = pitch_fix("target_pyin")?
+        assert p.f0.len() == reference.len() + 2
+        let (got, want): (Vec<f64>, Vec<f64>) = ([], [])
+        for i in 0..reference.len() {
+            assert (p.voiced_flag.data[i] == 1.0) == (reference.data[i] > 0.0)
+            if reference.data[i] > 0.0 {
+                got.push(p.f0.data[i])
+                want.push(reference.data[i])
+            }
+        }
+        assert octave_error(got, want) <= 1e-2
+    }
+}
+
+test "yin and pyin find tones" {
+    for freq in [110.0f64, 220.0, 440.0, 880.0] {
+        let y = librosa.tone(freq, .{ duration: .Some(0.3) })?
+        let f0 = librosa.yin(y, .{ fmin: 110.0, fmax: 880.0, center: false })?
+        assert octave_error(f0.data, Vec.filled<f64>(f0.len(), freq)) <= 1e-2
+        let p = librosa.pyin(y, .{ fmin: 110.0, fmax: 1000.0, center: false })?
+        assert octave_error(p.f0.data, Vec.filled<f64>(p.f0.len(), freq)) <= 1e-2
+        assert p.voiced_flag.min() == 1.0
+    }
+}
+
+priv fn pyin_options() -> librosa.PyinOptions { .{ fmin: 100.0, fmax: 600.0, sr: 8000.0, frame_length: 512 } }
+
+priv fn pyin_diff(got: librosa.Pyin, name: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = pitch_diff(got.f0, "pyin_${name}_f")?
+    d.push(pitch_diff(got.voiced_flag, "pyin_${name}_v")?)
+    d.push(pitch_diff(got.voiced_prob, "pyin_${name}_p")?)
+    d
+}
+
+test "pyin matches librosa" {
+    provide { std.sys.Host } {
+        let v2 = pitch_fix("v2")?
+        let o = pyin_options()
+        assert pyin_diff(librosa.pyin(v2, o)?, "default")? == ""
+        let left = librosa.PyinOptions { center: false, hop_length: .Some(100), fill_na: .Some(-1.0), ..o }
+        assert pyin_diff(librosa.pyin(v2, left)?, "left")? == ""
+        let guess = librosa.PyinOptions { fill_na: .None, resolution: 0.3, n_thresholds: 37, frame_length: 401, ..o }
+        assert pyin_diff(librosa.pyin(v2, guess)?, "guess")? == ""
+        let exact = librosa.PyinOptions { transition_min_prob: .None, resolution: 0.5, pad_mode: .Reflect, ..o }
+        assert pyin_diff(librosa.pyin(v2, exact)?, "exact")? == ""
+        let prior = librosa.PyinOptions {
+            beta_parameters: [1.5, 4.25], boltzmann_parameter: 0.3, no_trough_prob: 0.2, switch_prob: 0.1, ..o
+        }
+        assert pyin_diff(librosa.pyin(v2, prior)?, "prior")? == ""
+        let slow = librosa.PyinOptions {
+            max_transition_rate: 5.0, transition_min_prob: .Some(1e-3), hop_length: .Some(64), ..o
+        }
+        assert pyin_diff(librosa.pyin(v2, slow)?, "slow")? == ""
+        assert pyin_diff(librosa.pyin(v2, .{ max_transition_rate: 0.0, resolution: 0.25, ..o })?, "still")? == ""
+        let silence = librosa.pyin(librosa.Array.zeros([1000]), o)?
+        assert pitch_diff(silence.voiced_prob, "pyin_silence_p")? == ""
+        assert silence.voiced_flag.max() == 0.0 && silence.f0.data[0].is_nan()
+    }
+}
+
+test "yin and pyin refuse bad arguments" {
+    let (nan, inf) = (std.f64.NAN, std.f64.INFINITY)
+    let y = librosa.Array.zeros([3000])
+    let base = librosa.YinOptions { fmin: 110.0, fmax: 880.0 }
+    let bad: Vec<librosa.YinOptions> = [
+        .{ fmin: -1.0, ..base }, .{ fmin: 0.0, ..base }, .{ fmin: nan, ..base }, .{ fmin: 440.0, fmax: 220.0, ..base },
+        .{ fmax: 16000.0, ..base }, .{ fmax: nan, ..base }, .{ fmin: 10.0, fmax: 21.0, ..base }, .{ sr: 0.0, ..base },
+        .{ sr: nan, ..base }, .{ sr: inf, ..base }, .{ sr: -22050.0, ..base }, .{ hop_length: .Some(0), ..base },
+        .{ hop_length: .Some(std.u64.MAX), ..base }, .{ frame_length: 0, ..base }, .{ frame_length: 1, ..base },
+        .{ frame_length: std.u64.MAX, ..base }, .{ frame_length: 3001, center: false, ..base },
+    ]
+    for o in bad {
+        let r = try librosa.yin(y, o)
+        assert r is .Err(e) && pitch_refused(e)
+    }
+    let hole = try librosa.yin(librosa.Array.from_vec([1.0, nan]), base)
+    assert hole is .Err(e) && pitch_refused(e)
+    let point = try librosa.yin(librosa.Array.new([], [1.0]), base)
+    assert point is .Err(e) && pitch_refused(e)
+
+    let p = librosa.PyinOptions { fmin: 110.0, fmax: 880.0 }
+    let worse: Vec<librosa.PyinOptions> = [
+        .{ n_thresholds: 0, ..p }, .{ n_thresholds: std.u64.MAX, ..p }, .{ beta_parameters: [0.0, 1.0], ..p },
+        .{ beta_parameters: [1.0, nan], ..p }, .{ boltzmann_parameter: 0.0, ..p }, .{ boltzmann_parameter: inf, ..p },
+        .{ resolution: 0.0, ..p }, .{ resolution: nan, ..p }, .{ resolution: 1e-300, ..p }, .{ resolution: inf, ..p },
+        .{ resolution: -0.1, ..p }, .{ max_transition_rate: nan, ..p }, .{ max_transition_rate: inf, ..p },
+        .{ max_transition_rate: -9.0, ..p }, .{ switch_prob: 1.5, ..p }, .{ switch_prob: nan, ..p },
+        .{ no_trough_prob: 2.0, ..p }, .{ no_trough_prob: nan, ..p }, .{ transition_min_prob: .Some(nan), ..p },
+        .{ transition_min_prob: .Some(0.9), ..p }, .{ fmin: 875.0, ..p },
+    ]
+    for o in worse {
+        let r = try librosa.pyin(y, o)
+        assert r is .Err(e) && pitch_refused(e)
+    }
+}

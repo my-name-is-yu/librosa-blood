@@ -1,0 +1,367 @@
+namespace librosa
+
+@derive(Copy)
+pub struct YinOptions {
+    /// The lowest and highest pitch in Hz. Note names have to go through `note_to_hz` first.
+    pub fmin: f64
+    pub fmax: f64
+    pub sr: f64 = 22050.0
+    /// At least one period of `fmin` has to fit; estimates are only reliable from two on.
+    pub frame_length: u64 = 2048
+    /// `frame_length / 4` by default.
+    pub hop_length: Option<u64> = .None
+    /// The first period whose normalized difference is a local minimum below this is chosen.
+    pub trough_threshold: f64 = 0.1
+    /// Centre frame `t` on sample `t * hop_length`, padding the signal, instead of starting it there.
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+}
+
+/// Computes the difference functions of four frames at a time.
+priv struct PitchFrames {
+    frame_length: u64
+    hop: u64
+    /// The periods considered, in samples, both inclusive.
+    min_period: u64
+    max_period: u64
+    /// The signal after padding.
+    y: Array
+    /// Frames per channel.
+    count: u64
+    plan: librosa.fft.RealPlan
+    work: librosa.fft.Work
+    /// Selects a frame out of the longer transform.
+    window: Vec<f64>
+    /// Four rows with one value for each period.
+    diff: Vec<f64>
+}
+
+/// Checks the arguments that `yin` and `pyin` share.
+priv fn pitch_frames(y: Array, o: YinOptions) -> PitchFrames fails { Error } {
+    let (sr, fmin, fmax, n) = (o.sr, o.fmin, o.fmax, o.frame_length)
+    if n > SPECTRUM_MAX { fail pitch_bad("frame_length=$n is too large") }
+    if !(fmax <= sr / 2.0) { fail pitch_bad("fmax=$fmax cannot exceed Nyquist frequency ${sr / 2.0}") }
+    if !(fmin < fmax) { fail pitch_bad("fmin=$fmin must be less than fmax=$fmax") }
+    if !(fmin > 0.0) { fail pitch_bad("fmin=$fmin must be strictly positive") }
+    if !(sr / fmin < n.to_f64() - 1.0) { fail pitch_bad("fmin=$fmin is too small for frame_length=$n and sr=$sr") }
+    let hop = o.hop_length ?? n / 4
+    if hop == 0 || hop > SPECTRUM_MAX { fail pitch_bad("hop_length=$hop must be a positive integer") }
+    librosa.util.valid_audio(y)?
+    let half = if o.center { n / 2 } else { 0 }
+    if y.cols() + 2 * half < n { fail pitch_bad("Input is too short (n=${y.cols()}) for frame_length=$n") }
+    let min_period = (sr / fmax).floor().to_u64()
+    let max_period = std.num.min((sr / fmin).ceil().to_u64(), n - 1)
+    if min_period >= max_period { fail pitch_bad("fmin=$fmin and fmax=$fmax are too close together") }
+
+    let padded = librosa.util.pad(y, half, half, .{ mode: o.pad_mode })?
+    let count = 1 + (padded.cols() - n) / hop
+    // Long enough that lags up to `max_period` do not wrap around.
+    let size = librosa.fft.next_fast_len(n + max_period)
+    let plan = librosa.fft.RealPlan.new(size)
+    let work = plan.work(4)
+    let window = Vec.filled<f64>(size, 0.0)
+    for i in 0..n { window[i] = 1.0 }
+    let diff = Vec.filled<f64>(4 * (max_period - min_period + 1), 0.0)
+    PitchFrames {
+        frame_length: n, hop, min_period, max_period, y: move padded, count, plan: move plan, work: move work,
+        window: move window, diff: move diff,
+    }
+}
+
+priv fn pitch_periods(e: PitchFrames) -> u64 { e.max_period - e.min_period + 1 }
+
+/// The samples of channel `b`, followed by the zeros that transforming the last frame needs.
+priv fn pitch_channel(e: PitchFrames, b: u64) -> Vec<f64> {
+    let x = e.y.row(b).to_vec()
+    for _ in e.frame_length..e.plan.n { x.push(0.0) }
+    x
+}
+
+/// Fills the first rows of `diff` for frames `t..t + lanes` of channel `x`: the cumulative mean normalized
+/// difference function, equation 8 of the YIN paper.
+priv fn pitch_differences(mut e: PitchFrames, x: [f64], t: u64, lanes: u64) {
+    e.plan.load(mut e.work, x[t * e.hop..], e.hop, lanes, e.window)
+    e.plan.forward(mut e.work)
+    for i in 0..4 * e.plan.bins() {
+        let (re, im) = (e.work.re[i], e.work.im[i])
+        e.work.re[i] = re * re + im * im
+        e.work.im[i] = 0.0
+    }
+    e.plan.inverse(mut e.work)
+    let periods = pitch_periods(e)
+    for b in 0..lanes {
+        let frame = x[(t + b) * e.hop..]
+        let power = e.plan.signal_at(e.work, b, 0)
+        let (energy, total) = (0.0f64, 0.0f64)
+        for k in 1..e.max_period + 1 {
+            energy += frame[k - 1] * frame[k - 1]
+            // Python has already overwritten the energy that belongs to `k == 1` with zero.
+            let d = 2.0 * (power - e.plan.signal_at(e.work, b, k)) - (if k == 1 { 0.0 } else { energy })
+            total += d
+            if k >= e.min_period {
+                e.diff[b * periods + k - e.min_period] = d / (total / k.to_f64() + std.f64.MIN_POSITIVE)
+            }
+        }
+    }
+}
+
+/// Whether `d[k]` is a local minimum. Both ends may be one.
+@inline
+priv fn pitch_is_trough(d: [f64], k: u64) -> bool {
+    if k == 0 { return d[0] < d[1] }
+    d[k] < d[k - 1] && (k + 1 == d.len() || d[k] <= d[k + 1])
+}
+
+/// The frequency whose period is at position `k` of the difference function `d`, refined by a parabola.
+priv fn pitch_frequency(d: [f64], k: u64, min_period: u64, sr: f64) -> f64 {
+    let shift = if k > 0 && k + 1 < d.len() { pitch_shift(d[k - 1], d[k], d[k + 1]) } else { 0.0 }
+    sr / ((min_period + k).to_f64() + shift)
+}
+
+/// The shape `(.., n_frames)` of the results.
+priv fn pitch_shape(e: PitchFrames) -> Vec<u64> {
+    let shape = e.y.shape.clone()
+    shape[shape.len() - 1] = e.count
+    shape
+}
+
+/// The fundamental frequency in Hz of each frame of `y` by the YIN algorithm, `(.., n_frames)`. There is an
+/// estimate even for frames without a pitch.
+pub fn yin(y: Array, options: YinOptions) -> Array fails { Error } {
+    let e = pitch_frames(y, options)?
+    let shape = pitch_shape(e)
+    let out: Vec<f64> = Vec.with_capacity(shape_size(shape))
+    let periods = pitch_periods(e)
+    for b in 0..shape_size(shape.view_of()[..shape.len() - 1]) {
+        let x = pitch_channel(e, b)
+        for t in 0..e.count {
+            if t % 4 == 0 { pitch_differences(mut e, x, t, std.num.min(e.count - t, 4)) }
+            let d = e.diff.view_of()[t % 4 * periods..(t % 4 + 1) * periods]
+            let best = periods
+            for k in 0..periods {
+                if d[k] < options.trough_threshold && pitch_is_trough(d, k) {
+                    best = k
+                    break
+                }
+            }
+            if best == periods { best = librosa.util.argmin(d)? }
+            out.push(pitch_frequency(d, best, e.min_period, options.sr))
+        }
+    }
+    Array.new(move shape, move out)
+}
+
+pub struct PyinOptions {
+    /// The lowest and highest pitch in Hz. Note names have to go through `note_to_hz` first.
+    pub fmin: f64
+    pub fmax: f64
+    pub sr: f64 = 22050.0
+    /// At least one period of `fmin` has to fit; estimates are only reliable from two on.
+    pub frame_length: u64 = 2048
+    /// `frame_length / 4` by default.
+    pub hop_length: Option<u64> = .None
+    /// How many trough thresholds share the probability.
+    pub n_thresholds: u64 = 100
+    /// The shape of the beta distribution of the thresholds.
+    pub beta_parameters: [f64; 2] = [2.0, 18.0]
+    /// The larger, the more short periods are preferred.
+    pub boltzmann_parameter: f64 = 2.0
+    /// The distance of the pitches told apart, in semitones.
+    pub resolution: f64 = 0.1
+    /// How fast the pitch may change, in octaves per second.
+    pub max_transition_rate: f64 = 35.92
+    /// The probability of going from a voiced to an unvoiced frame or back.
+    pub switch_prob: f64 = 0.01
+    /// The probability given to the deepest trough for thresholds below all troughs.
+    pub no_trough_prob: f64 = 0.01
+    /// The frequency reported for unvoiced frames; `.None` reports a best guess.
+    pub fill_na: Option<f64> = .Some(std.f64.NAN)
+    /// Centre frame `t` on sample `t * hop_length`, padding the signal, instead of starting it there.
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+    /// Less likely transitions are ignored, which is much faster; `.None` considers all of them.
+    pub transition_min_prob: Option<f64> = .Some(1e-4)
+}
+
+/// What `pyin` finds, all of shape `(.., n_frames)`.
+pub struct Pyin {
+    /// The fundamental frequency in Hz.
+    pub f0: Array
+    /// 1 for voiced frames, 0 for others.
+    pub voiced_flag: Array
+    /// The probability of each frame being voiced, before decoding.
+    pub voiced_prob: Array
+}
+
+/// More pitches than this would make the transition matrix larger than 16 GB.
+priv const PITCH_MAX_BINS: f64 = 22000.0
+
+/// The probabilities by which `pyin` weighs the troughs of a frame.
+priv struct PitchPrior {
+    /// The upper end of each threshold interval.
+    thresholds: Vec<f64>
+    /// The probability of each interval.
+    weights: Vec<f64>
+    /// Running totals of `weights`, starting with 0.
+    totals: Vec<f64>
+    /// The Boltzmann distribution over `n` troughs gives trough `k` the probability `decay[k] * scale[n]`.
+    decay: Vec<f64>
+    scale: Vec<f64>
+    no_trough_prob: f64
+}
+
+priv fn pitch_prior(o: PyinOptions, periods: u64) -> PitchPrior fails { Error } {
+    let (a, b) = (o.beta_parameters[0], o.beta_parameters[1])
+    let lambda = o.boltzmann_parameter
+    if o.n_thresholds == 0 || o.n_thresholds > 1_000_000 {
+        fail pitch_bad("n_thresholds=${o.n_thresholds} must be positive and at most a million")
+    }
+    if !(a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
+        fail pitch_bad("beta_parameters=($a, $b) must be positive")
+    }
+    if !(lambda > 0.0 && lambda.is_finite()) { fail pitch_bad("boltzmann_parameter=$lambda must be positive") }
+    if !(o.no_trough_prob >= 0.0 && o.no_trough_prob <= 1.0) {
+        fail pitch_bad("no_trough_prob=${o.no_trough_prob} must be between 0 and 1")
+    }
+    let edges = librosa.util.linspace(0.0, 1.0, o.n_thresholds + 1)
+    let weights = librosa.util.diff([librosa.util.beta_cdf(x, a, b) for x in edges])
+    let totals: Vec<f64> = [0.0]
+    for w in librosa.util.cumsum(weights) { totals.push(w) }
+    // Hardly more than every other period is a trough.
+    let most = periods / 2 + 2
+    let one = (0.0 - lambda).expm1()
+    PitchPrior {
+        thresholds: edges.view_of()[1..].to_vec()
+        weights: move weights
+        totals: move totals
+        decay: [(0.0 - lambda * k.to_f64()).exp() for k in 0..most]
+        scale: [if n == 0 { 0.0 } else { one / (0.0 - lambda * n.to_f64()).expm1() } for n in 0..most]
+        no_trough_prob: o.no_trough_prob
+    }
+}
+
+/// The probability of each of the `troughs` of the difference function `d` being the period.
+priv fn pitch_trough_probabilities(d: [f64], troughs: [u64], p: PitchPrior, mut first: Vec<u64>, mut probs: Vec<f64>) {
+    // Trough `i` is below threshold `first[i]` and all later ones.
+    first.clear()
+    probs.clear()
+    let deepest: u64 = 0
+    for i in 0..troughs.len() {
+        let h = d[troughs[i]]
+        first.push(std.slice.partition_point(p.thresholds, { t => !(h < t) }))
+        probs.push(0.0)
+        if h < d[troughs[deepest]] { deepest = i }
+    }
+    for j in 0..p.weights.len() {
+        let below: u64 = 0
+        for f in first { if f <= j { below += 1 } }
+        if below == 0 { continue }
+        let w = p.scale[below] * p.weights[j]
+        let rank: u64 = 0
+        for i in 0..first.len() {
+            if first[i] <= j {
+                probs[i] += p.decay[rank] * w
+                rank += 1
+            }
+        }
+    }
+    probs[deepest] += p.no_trough_prob * p.totals[first[deepest]]
+}
+
+/// The probability of moving between the pitches of voiced (first half) and unvoiced frames.
+priv fn pitch_transition(o: PyinOptions, hop: u64, bins: u64, per_semitone: f64) -> Array fails { Error } {
+    let reach = (o.max_transition_rate * 12.0 * hop.to_f64() / o.sr).round_ties_even()
+    let width = reach * per_semitone + 1.0
+    if !(width >= 1.0 && width <= bins.to_f64()) {
+        fail pitch_bad("max_transition_rate=${o.max_transition_rate} spans $width of the $bins pitches")
+    }
+    if !(o.switch_prob >= 0.0 && o.switch_prob <= 1.0) {
+        fail pitch_bad("switch_prob=${o.switch_prob} must be between 0 and 1")
+    }
+    let local = librosa.sequence.transition_local(bins, .All(width.to_u64()))?
+    let switch = librosa.sequence.transition_loop(2, .All(1.0 - o.switch_prob))?
+    let out: Vec<f64> = Vec.with_capacity(4 * bins * bins)
+    for i in 0..2 {
+        for r in 0..bins { for j in 0..2 { for v in local.row(r) { out.push(switch.at(i, j) * v) } } }
+    }
+    Array.new([2 * bins, 2 * bins], move out)
+}
+
+/// The fundamental frequency of each frame of `y` by the probabilistic YIN algorithm: the YIN candidates of
+/// all frames, weighted by probability, are decoded into the most likely sequence of pitches. Channels are
+/// independent.
+pub fn pyin(y: Array, options: PyinOptions) -> Pyin fails { Error } {
+    let o = options
+    let e = pitch_frames(y, .{
+        fmin: o.fmin, fmax: o.fmax, sr: o.sr, frame_length: o.frame_length, hop_length: o.hop_length,
+        center: o.center, pad_mode: o.pad_mode,
+    })?
+    let per_semitone = (1.0 / o.resolution).ceil()
+    let span = (12.0 * per_semitone * (o.fmax / o.fmin).log2()).floor() + 1.0
+    if !(o.resolution > 0.0 && per_semitone >= 1.0 && span <= PITCH_MAX_BINS) {
+        fail pitch_bad("resolution=${o.resolution} must be between 0 and 1, and not too small")
+    }
+    let bins = span.to_u64()
+    let periods = pitch_periods(e)
+    let prior = pitch_prior(o, periods)?
+    let transition = pitch_transition(o, e.hop, bins, per_semitone)?
+
+    let shape = pitch_shape(e)
+    let frames = e.count
+    let batches = shape_size(shape.view_of()[..shape.len() - 1])
+    let lead = shape.view_of()[..shape.len() - 1].to_vec()
+    lead.push(2 * bins)
+    lead.push(frames)
+    let observed = Array.zeros(move lead)
+    let voiced_prob: Vec<f64> = Vec.with_capacity(batches * frames)
+    let (troughs, first, probs): (Vec<u64>, Vec<u64>, Vec<f64>) = ([], [], [])
+    let row = Vec.filled<f64>(bins + 1, 0.0)
+    for b in 0..batches {
+        let x = pitch_channel(e, b)
+        for t in 0..frames {
+            if t % 4 == 0 { pitch_differences(mut e, x, t, std.num.min(frames - t, 4)) }
+            let d = e.diff.view_of()[t % 4 * periods..(t % 4 + 1) * periods]
+            troughs.clear()
+            for k in 0..periods { if pitch_is_trough(d, k) { troughs.push(k) } }
+            for v in mut row { v = 0.0 }
+            if !troughs.is_empty() {
+                pitch_trough_probabilities(d, troughs, prior, mut first, mut probs)
+                // Candidates that share a pitch do not add up; the longest period counts.
+                for i in 0..troughs.len() {
+                    if probs[i] == 0.0 { continue }
+                    let f = pitch_frequency(d, troughs[i], e.min_period, o.sr)
+                    let at = (12.0 * per_semitone * (f / o.fmin).log2()).round_ties_even()
+                    // Rounding may put a probability just outside its range.
+                    row[std.num.min(at.to_u64(), bins)] = std.num.clamp(probs[i], 0.0, 1.0)
+                }
+            }
+            let sum = 0.0
+            for k in 0..bins { sum += row[k] }
+            let voiced = std.num.min(sum, 1.0)
+            voiced_prob.push(voiced)
+            let rest = (1.0 - voiced) / bins.to_f64()
+            for k in 0..bins {
+                observed.data[(b * 2 * bins + k) * frames + t] = row[k]
+                observed.data[((b * 2 + 1) * bins + k) * frames + t] = rest
+            }
+        }
+    }
+    let path = librosa.sequence.viterbi(observed, transition, .{
+        p_init: .Some(Vec.filled<f64>(2 * bins, 1.0 / (2 * bins).to_f64()))
+        transition_min_prob: o.transition_min_prob
+    })?
+    let f0: Vec<f64> = Vec.with_capacity(batches * frames)
+    let flag: Vec<f64> = Vec.with_capacity(batches * frames)
+    for s in path.states.data {
+        let voiced = s < bins.to_f64()
+        let k = s.to_u64() % bins
+        let f = o.fmin * (k.to_f64() / (12.0 * per_semitone)).exp2()
+        f0.push(if voiced { f } else { o.fill_na ?? f })
+        flag.push(if voiced { 1.0 } else { 0.0 })
+    }
+    Pyin {
+        f0: Array.new(shape.clone(), move f0)
+        voiced_flag: Array.new(shape.clone(), move flag)
+        voiced_prob: Array.new(move shape, move voiced_prob)
+    }
+}
