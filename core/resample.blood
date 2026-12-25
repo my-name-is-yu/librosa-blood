@@ -255,13 +255,22 @@ priv fn ResampleSinc.at(f: ResampleSinc, t: f64) -> f64 {
     f.cutoff * librosa.signal.sinc(f.cutoff * t) * resample_kaiser(t / f.half, f.beta, f.inv)
 }
 
-/// Rejection in dB, and the passband edge as a fraction of the lower Nyquist frequency, of one of the windowed-sinc modes.
-priv fn resample_recipe(kind: ResampleType) -> (f64, f64) {
-    match kind { .SoxrVhq => (187.0, 0.9115), .SoxrLq => (121.0, 0.6763), .SoxrMq => (112.0, 0.9151), _ => (128.0, 0.9136) }
+/// Rejection in dB, and the passband edge as a fraction of the lower Nyquist frequency, of one of the windowed-sinc modes
+/// that changes the rate by `ratio`.
+priv fn resample_recipe(kind: ResampleType, ratio: f64) -> (f64, f64) {
+    // soxr goes down by large factors in several steps, whose filters together suppress up to 199 dB in `SoxrVhq` and 128 dB in
+    // `SoxrLq`, and it reproduces tones up to -118 dB in `SoxrMq`.
+    let far = ratio < 0.25
+    match kind {
+        .SoxrVhq => (if far { 200.0 } else { 187.0 }, 0.9115)
+        .SoxrLq => (if far { 127.0 } else { 121.0 }, 0.6763)
+        .SoxrMq => (if far { 117.0 } else { 112.0 }, 0.9151)
+        _ => (128.0, 0.9136)
+    }
 }
 /// The filter of one of these modes.
 priv fn resample_soxr_design(kind: ResampleType, from: f64, to: f64) -> ResampleSinc {
-    let (rejection, edge) = resample_recipe(kind)
+    let (rejection, edge) = resample_recipe(kind, to / from)
     // The transition band ends at the lower Nyquist frequency.
     let nyquist = 0.5 * std.num.min(1.0, to / from)
     resample_sinc_design(rejection, nyquist * edge, nyquist)
@@ -336,7 +345,7 @@ priv fn resample_plan(f: ResampleSinc, rejection: f64, edge: f64, up: u64, down:
     let extra = if exact { 0.0 } else { taps.to_f64() + rejection * more * more }
     let lead = ((f.half + extra / rate) / (4.0 * d)).ceil()
     let useful = (librosa.resampling.ROWS.to_f64() - 2.0 * lead) * 4.0 * d
-    if useful < 256.0 * d { return .None }
+    if useful < 144.0 * d { return .None }
     let blocks = librosa.resampling.ROWS.to_f64() * (25.0 * (u + d) + 16.0 * u * d) / (2.0 * useful)
     .Some(ResamplePlan { up, down, taps, band, cost: blocks + if exact { 0.0 } else { ratio * (taps.to_f64() + 8.0) } })
 }
@@ -345,7 +354,7 @@ priv fn resample_plan(f: ResampleSinc, rejection: f64, edge: f64, up: u64, down:
 priv fn resample_fast(kind: ResampleType, from: f64, to: f64, n: u64) -> Option<ResampleFast> {
     if kind is .SoxrQq | .Fft | .Polyphase | .Linear | .ZeroOrderHold { return .None }
     let f = resample_soxr_design(kind, from, to)
-    let (rejection, edge) = resample_recipe(kind)
+    let (rejection, edge) = resample_recipe(kind, to / from)
     let (ratio, fraction) = (to / from, resample_fraction(from, to))
     let best: Option<ResamplePlan> = .None
     let tries: Vec<(u64, u64)> = [(2, 1), (1, 1)]
@@ -520,7 +529,7 @@ priv fn resample_fine_level(taps: u64, beta: f64, turn: f64) -> f64 {
 /// many. The filter before has let everything up to `pass` through and less and less from there on.
 priv fn resample_fine_taps(rejection: f64, pass: f64, band: f64) -> u64 {
     if band > 0.401 { return 0 }
-    for taps in [8u64, 12, 16, 20] {
+    for taps in [8u64, 12, 16, 20, 24] {
         let turn = std.f64.PI * taps.to_f64()
         // The response has its first zero just above `1 - band`. It is `sinh(s) / s` before and `sin(x) / x` after that.
         let s = turn * (1.0 - 2.0 * band).sqrt()

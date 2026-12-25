@@ -164,7 +164,7 @@ test "long tones are as exact as each mode promises" {
         for (orig_sr, target_sr) in rates {
             let nyquist = 0.5 * std.num.min(1.0, target_sr / orig_sr)
             for (share, keep) in [(0.05f64, true), (0.52, true), (0.93, true), (0.999, true), (1.001, false), (1.04, false), (1.7, false)] {
-                let f = nyquist * share * if keep { resample_recipe(kind).1 } else { 1.0 }
+                let f = nyquist * share * if keep { resample_recipe(kind, target_sr / orig_sr).1 } else { 1.0 }
                 if f >= 0.5 || (!keep && target_sr > orig_sr) { continue }
                 let y = Array.from_vec([(0.3 + std.f64.TAU * f * i.to_f64()).cos() for i in 0..n])
                 let got = resample(y, .{ orig_sr, target_sr, res_type: kind })?
@@ -180,14 +180,34 @@ test "long tones are as exact as each mode promises" {
     }
 }
 
+test "going down by large factors leaves no more of other tones than soxr does" {
+    // Measured like the limits above, soxr leaves -199 and -128 dB at best.
+    for (kind, limit) in [(ResampleType.SoxrVhq, -198.0f64), (.SoxrLq, -127.0)] {
+        for orig_sr in [4.1f64, 10.0, 40.0] {
+            // Both long signals and those too short for blocks.
+            for n in [(2500.0 * orig_sr).to_u64(), 200000] {
+                for share in [1.001f64, 1.04, 1.7, 3.1] {
+                    let f = 0.5 * share / orig_sr
+                    let got = resample(Array.from_vec([(0.3 + std.f64.TAU * f * i.to_f64()).cos() for i in 0..n]), .{ orig_sr, target_sr: 1.0, res_type: kind })?
+                    let (count, worst) = (got.len(), 0.0f64)
+                    for i in count / 5..count - count / 5 { worst = worst.maximum(got.data[i].abs()) }
+                    let level = 20.0 * worst.log10()
+                    assert level < limit || "$kind, $orig_sr to 1, $n samples, $f: $level dB" == ""
+                }
+            }
+        }
+    }
+}
+
 test "every ratio down to a sixtieth has a plan for long signals" {
+    let without: Vec<str> = []
     for kind in [ResampleType.SoxrVhq, .SoxrHq, .SoxrMq, .SoxrLq] {
         let ratio: f64 = 0.0167
         while ratio < 9.0 {
-            let plan = resample_fast(kind, 1.0, ratio, 100_000_000)
-            assert plan.is_some() || "$kind $ratio" == ""
-            if plan is .Some(p) { assert p.blocks.lead <= 110 || "$kind $ratio: ${p.blocks.lead}" == "" }
+            let lead = match resample_fast(kind, 1.0, ratio, 100_000_000) { .Some(p) => p.blocks.lead, .None => std.u64.MAX }
+            if lead > 110 { without.push("$kind $ratio: $lead") }
             ratio *= 1.083
         }
     }
+    assert without.is_empty() || std.text.join(without, ", ") == ""
 }

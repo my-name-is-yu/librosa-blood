@@ -275,6 +275,7 @@ priv fn factor(wr: [f64], wi: [f64], i: u64) -> V { V { re: std.simd.f64x4.splat
 @inline(always)
 priv fn take(xr: [Four], xi: [Four], i: u64) -> V { V { re: xr[i].get(), im: xi[i].get() } }
 @inline(always)
+@overflow(wrap)
 priv fn take_plain(xr: [f64], xi: [f64], i: u64) -> V {
     V { re: std.simd.f64x4.load_slice(xr, 4 * i), im: std.simd.f64x4.load_slice(xi, 4 * i) }
 }

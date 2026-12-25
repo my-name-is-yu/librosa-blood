@@ -18,8 +18,9 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 # How much of the band below the lower Nyquist frequency soxr promises to keep.
 EDGES = {"soxr_hq": 0.9136, "soxr_vhq": 0.9115, "soxr_mq": 0.9151, "soxr_lq": 0.6763}
 RATES = [(22050, 11025), (22050, 44100), (22050, 16000), (22050, 20811.3), (48000, 44100), (44100, 48000), (44100, 8000),
-         (16000, 24000), (48000, 16000), (44100, 11111.1), (44100, 35000), (22050, 8820.7), (8000, 40000)]
-LENGTH, TONES = 30000, 48
+         (16000, 24000), (48000, 16000), (44100, 11111.1), (44100, 35000), (22050, 8820.7), (8000, 40000),
+         (44100, 2205), (44100, 1323.7), (192000, 4000), (1, 2**0.5)]
+TONES = 48
 
 PACKAGE = """/// Resamples files for resample_quality.py.
 Package {
@@ -69,13 +70,15 @@ def main():
         for mode in modes:
             for a, b in RATES:
                 nyquist = 0.5 * min(1, b / a)
+                # Long enough for the filters, which grow with the ratio.
+                length = int(max(30000, 1500 * a / b))
                 line = []
                 for low, high, gain in ((0.001, 0.999 * nyquist * EDGES[mode], 1), (1.0005 * nyquist, 0.499, 0)):
                     if low >= high:
                         continue
                     f = np.linspace(low, high, TONES)
                     for way in ways:
-                        y = way(tone(f, np.arange(LENGTH)), a, b, mode)
+                        y = way(tone(f, np.arange(length)), a, b, mode)
                         # The ends ring, since the tone starts and stops there.
                         cut = slice(y.shape[1] // 5, -(y.shape[1] // 5))
                         rest = y - gain * tone(f, np.arange(y.shape[1]) * a / b)
