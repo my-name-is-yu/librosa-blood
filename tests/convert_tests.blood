@@ -69,6 +69,10 @@ test "time units match Python" {
         assert convert_diff(librosa.blocks_to_time_all(ints, 16, 333, 8000.5), "blocks_to_time")? == ""
     }
     assert librosa.samples_to_frames(10, .{ hop_length: 0 }) == 0
+    // Indices at the ends of the range wrap instead of trapping.
+    assert librosa.time_to_frames(-std.f64.INFINITY, .{ hop_length: 1, n_fft: .Some(2) }) == std.i64.MAX
+    assert librosa.frames_to_samples(std.i64.MAX, .{ hop_length: 2 }) == -2
+    assert librosa.blocks_to_samples(std.i64.MAX, 2, 3) == -6
 }
 
 test "pitch units match Python" {
@@ -240,6 +244,16 @@ test "thaats and melas match Python" {
     assert (try librosa.mela_to_degrees(.Number(73))) is .Err(librosa.Error.Parameter { .. })
 }
 
+test "melas give Python's svaras at every degree" {
+    provide { std.sys.Host } {
+        assert convert_check_table("svara_c_melas", { a =>
+            let o = librosa.SvaraOptions { abbr: a[1] == "1", unicode: a[1] == "1" }
+            let midi = [49.5 + i.to_f64() for i in 0..12]
+            librosa.midi_to_svara_c_all(midi, 61.2, .Number(std.num.parse_i64(a[0]) ?? -1), o) ?? [CONVERT_RAISED]
+        })? == ""
+    }
+}
+
 test "svaras match Python" {
     let few: [str; 5] = ["C4", "D#5", "Eb3+40", "", "B2"]
     provide { std.sys.Host } {
@@ -347,6 +361,10 @@ test "interval sets match Python" {
                 .Equal, .Pythagorean, .Ji3, .Ji5, .Ji7, .Ratios([1.0, 4.0 / 3.0, 1.5, 1.25]),
             ]
             let o = librosa.IntervalOptions { bins_per_octave: 15, tuning: 0.25, sort }
+            let coarse = librosa.IntervalOptions { bins_per_octave: 31, tuning: -0.4, sort }
+            for i in 0..5 {
+                assert convert_diff(librosa.interval_frequencies(70, 32.7, sets[i], coarse)?, "interval_frequencies_31_${i}_$s")? == ""
+            }
             for i in 0..6 {
                 assert convert_diff(librosa.interval_frequencies(40, 55.0, sets[i], o)?, "interval_frequencies_${i}_$s")? == ""
             }

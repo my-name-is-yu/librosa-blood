@@ -155,6 +155,9 @@ table("svara_c", [([w, m, *f], lambda w=w, m=m, k=k: {
     "note": lambda: librosa.note_to_svara_c(few, Sa="C4+20", mela=m, **k),
 }[w]()) for w in ("midi", "hz", "note") for m in (1, 36, 72) for f, k in zip(flags, kw)])
 
+table("svara_c_melas", [([m, a], lambda m=m, a=a: librosa.midi_to_svara_c(
+    np.arange(49.5, 61), Sa=61.2, mela=m, abbr=a, unicode=a)) for m in range(1, 73) for a in BOOLS])
+
 # Functional Just System
 table("fifths", [([n, f, u], lambda n=n, f=f, u=u: librosa.fifths_to_note(unison=n, fifths=f, unicode=u))
                  for n in ("C", "F#", "bb4+3", "Dn𝄫", "x", "") for f in range(-22, 23) for u in BOOLS])
@@ -184,3 +187,6 @@ for sort in BOOLS:
     for i, kind in enumerate(["equal", "pythagorean", "ji3", "ji5", "ji7", [1, 4 / 3, 3 / 2, 5 / 4]]):
         num(f"interval_frequencies_{i}_{s}", librosa.interval_frequencies(
             40, fmin="A1", intervals=kind, bins_per_octave=15, tuning=0.25, sort=sort))
+    for i, kind in enumerate(("equal", "pythagorean", "ji3", "ji5", "ji7")):
+        num(f"interval_frequencies_31_{i}_{s}", librosa.interval_frequencies(
+            70, fmin=32.7, intervals=kind, bins_per_octave=31, tuning=-0.4, sort=sort))

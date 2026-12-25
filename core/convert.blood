@@ -30,7 +30,8 @@ pub struct FrameTimeOptions {
 priv fn convert_hop(o: FrameTimeOptions) -> HopOptions { HopOptions { hop_length: o.hop_length, n_fft: o.n_fft } }
 priv fn convert_offset(n_fft: Option<u64>) -> i64 { if n_fft is .Some(n) { (n / 2).to_i64() } else { 0 } }
 
-/// The sample index where a frame starts.
+/// The sample index where a frame starts. Like NumPy, conversions between indices wrap on overflow.
+@overflow(wrap)
 pub fn frames_to_samples(frames: i64, options: HopOptions = HopOptions {}) -> i64 {
     frames * options.hop_length.to_i64() + convert_offset(options.n_fft)
 }
@@ -39,6 +40,7 @@ pub fn frames_to_samples_all(frames: [i64], options: HopOptions = HopOptions {})
 }
 
 /// The frame that holds a sample, rounding down. Zero when `hop_length` is zero, as in NumPy.
+@overflow(wrap)
 pub fn samples_to_frames(samples: i64, options: HopOptions = HopOptions {}) -> i64 {
     if options.hop_length == 0 { return 0 }
     (samples - convert_offset(options.n_fft)).div_floor(options.hop_length.to_i64())
@@ -73,12 +75,14 @@ pub fn samples_to_time_all(samples: [i64], sr: f64 = 22050.0) -> Vec<f64> {
 }
 
 /// The first frame of a block of `block_length` frames.
+@overflow(wrap)
 pub fn blocks_to_frames(blocks: i64, block_length: u64) -> i64 { block_length.to_i64() * blocks }
 pub fn blocks_to_frames_all(blocks: [i64], block_length: u64) -> Vec<i64> {
     [blocks_to_frames(x, block_length) for x in blocks]
 }
 
 /// The first sample of a block of `block_length` frames.
+@overflow(wrap)
 pub fn blocks_to_samples(blocks: i64, block_length: u64, hop_length: u64) -> i64 {
     blocks_to_frames(blocks, block_length) * hop_length.to_i64()
 }
