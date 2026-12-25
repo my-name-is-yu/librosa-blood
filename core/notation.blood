@@ -1,0 +1,425 @@
+namespace librosa
+
+/// A melakarta raga, by name (any case) or by its number from 1 to 72.
+@derive(Eq, Show)
+pub enum Mela {
+    Name { name: str }
+    Number { number: i64 }
+}
+
+/// How `key_to_notes` spells notes.
+@derive(Copy, Eq)
+pub struct KeyOptions {
+    /// Use `♯ 𝄪 ♭ 𝄫 ♮` instead of `# ## b bb n`.
+    pub unicode: bool = true
+    /// Mark unaltered notes outside the key with a natural sign.
+    pub natural: bool = false
+}
+
+/// The default of `FjsOptions.tolerance`.
+pub const FJS_TOLERANCE: f64 = 65.0 / 63.0
+
+/// How `interval_to_fjs` names an interval.
+pub struct FjsOptions {
+    /// The note name of the unison.
+    pub unison: str = "C"
+    /// The largest ratio by which an interval may miss its chain of fifths.
+    pub tolerance: f64 = FJS_TOLERANCE
+    pub unicode: bool = true
+}
+
+priv const NOTATION_THAATS: [(str, [u64; 7]); 10] = [
+    ("bilaval", [0, 2, 4, 5, 7, 9, 11]),
+    ("khamaj", [0, 2, 4, 5, 7, 9, 10]),
+    ("kafi", [0, 2, 3, 5, 7, 9, 10]),
+    ("asavari", [0, 2, 3, 5, 7, 8, 10]),
+    ("bhairavi", [0, 1, 3, 5, 7, 8, 10]),
+    ("kalyan", [0, 2, 4, 6, 7, 9, 11]),
+    ("marva", [0, 1, 4, 6, 7, 9, 11]),
+    ("poorvi", [0, 1, 4, 6, 7, 8, 11]),
+    ("todi", [0, 1, 3, 6, 7, 8, 11]),
+    ("bhairav", [0, 1, 4, 5, 7, 8, 11]),
+]
+
+priv const NOTATION_MELAS: [str; 72] = [
+    "kanakangi", "ratnangi", "ganamurthi", "vanaspathi", "manavathi", "tanarupi", "senavathi",
+    "hanumathodi", "dhenuka", "natakapriya", "kokilapriya", "rupavathi", "gayakapriya", "vakulabharanam",
+    "mayamalavagaula", "chakravakom", "suryakantham", "hatakambari", "jhankaradhwani", "natabhairavi",
+    "keeravani", "kharaharapriya", "gaurimanohari", "varunapriya", "mararanjini", "charukesi",
+    "sarasangi", "harikambhoji", "dheerasankarabharanam", "naganandini", "yagapriya", "ragavardhini",
+    "gangeyabhushani", "vagadheeswari", "sulini", "chalanatta", "salagam", "jalarnavam", "jhalavarali",
+    "navaneetham", "pavani", "raghupriya", "gavambodhi", "bhavapriya", "subhapanthuvarali",
+    "shadvidhamargini", "suvarnangi", "divyamani", "dhavalambari", "namanarayani", "kamavardhini",
+    "ramapriya", "gamanasrama", "viswambhari", "syamalangi", "shanmukhapriya", "simhendramadhyamam",
+    "hemavathi", "dharmavathi", "neethimathi", "kanthamani", "rishabhapriya", "latangi", "vachaspathi",
+    "mechakalyani", "chitrambari", "sucharitra", "jyotisvarupini", "dhatuvardhini", "nasikabhushani",
+    "kosalam", "rasikapriya",
+]
+
+/// Natural notes in circle-of-fifths order; `NOTATION_PITCHES` holds their pitch classes.
+priv const NOTATION_LETTERS: [str; 7] = ["F", "C", "G", "D", "A", "E", "B"]
+priv const NOTATION_PITCHES: [i64; 7] = [5, 0, 7, 2, 9, 4, 11]
+
+/// Mode names, with the steps from tonic to relative major on the circle of fifths and in the scale.
+priv const NOTATION_MODES: [(str, i64, u64); 7] = [
+    ("ion", 0, 0),
+    ("dor", 2, 1),
+    ("phr", 4, 2),
+    ("lyd", -1, 3),
+    ("mix", 1, 4),
+    ("aeo", 3, 5),
+    ("loc", 5, 6),
+]
+/// The spellings a key accepts besides the three-letter names above.
+priv const NOTATION_MODE_STEMS: [str; 7] = ["ion", "dor", "phryg", "lyd", "mixolyd", "aeol", "locr"]
+
+/// A parsed note name. `letter` indexes `NOTATION_LETTERS`; `offset` counts semitones of accidentals.
+@derive(Copy)
+priv struct NotationNote {
+    priv letter: i64
+    priv offset: i64
+    /// Whether the ASCII natural sign `n` occurs.
+    priv ascii_natural: bool
+    priv octave: f64
+    priv cents: f64
+}
+
+/// A parsed key. `mode` is an index into `NOTATION_MODES` for keys such as `C:dor`.
+@derive(Copy)
+priv struct NotationKey {
+    priv letter: i64
+    priv offset: i64
+    priv minor: bool
+    priv mode: Option<u64>
+}
+
+priv fn notation_fail(move message: str) -> Error { Error.Parameter { message: move message } }
+
+/// The semitones a code point stands for as an accidental.
+priv fn notation_accidental(c: u32) -> Option<i64> {
+    match c {
+        0x23 | 0x266f => .Some(1)
+        0x62 | 0x21 | 0x266d => .Some(-1)
+        0x6e | 0x266e => .Some(0)
+        0x1d12a => .Some(2)
+        0x1d12b => .Some(-2)
+        _ => .None
+    }
+}
+
+/// The circle-of-fifths index of an ASCII letter of either case.
+priv fn notation_letter(c: u32) -> Option<i64> {
+    match c {
+        'F' | 'f' => .Some(0)
+        'C' | 'c' => .Some(1)
+        'G' | 'g' => .Some(2)
+        'D' | 'd' => .Some(3)
+        'A' | 'a' => .Some(4)
+        'E' | 'e' => .Some(5)
+        'B' | 'b' => .Some(6)
+        _ => .None
+    }
+}
+
+/// Reads `[+-]?digits` at `at`, or `[+-]digits` when `signed`. Returns the value and where it ends.
+priv fn notation_number(cs: [u32], at: u64, signed: bool) -> Option<(f64, u64)> {
+    let i = at
+    let sign: f64 = 1.0
+    if i < cs.len() && (cs[i] == '+' || cs[i] == '-') {
+        if cs[i] == '-' { sign = -1.0 }
+        i += 1
+    } else if signed {
+        return .None
+    }
+    let start = i
+    let value: f64 = 0.0
+    while i < cs.len() && cs[i] >= '0' && cs[i] <= '9' {
+        value = value * 10.0 + (cs[i] - '0').to_f64()
+        i += 1
+    }
+    if i == start { .None } else { .Some((sign * value, i)) }
+}
+
+/// Parses `letter accidental* octave? cents?`.
+priv fn notation_parse_note(note: str) -> Option<NotationNote> {
+    let cs: Vec<u32> = []
+    for c in note.chars() {
+        let code: u32 = c
+        cs.push(code)
+    }
+    if cs.is_empty() { return .None }
+    let .Some(letter) = notation_letter(cs[0]) else { return .None }
+    let out = NotationNote { letter, offset: 0, ascii_natural: false, octave: 0.0, cents: 0.0 }
+    let i: u64 = 1
+    while i < cs.len() {
+        let .Some(step) = notation_accidental(cs[i]) else { break }
+        out.offset += step
+        if cs[i] == 'n' { out.ascii_natural = true }
+        i += 1
+    }
+    if notation_number(cs, i, false) is .Some(r) {
+        out.octave = r.0
+        i = r.1
+    }
+    if notation_number(cs, i, true) is .Some(r) {
+        out.cents = r.0
+        i = r.1
+    }
+    if i == cs.len() { .Some(out) } else { .None }
+}
+
+priv fn notation_parse_key(key: str) -> NotationKey fails { Error } {
+    let bad = "Improper key format: $key"
+    let colon = key.find(":") catch { _ => fail notation_fail(bad) }
+    let .Some(tonic) = notation_parse_note(key[..colon]) else { fail notation_fail(bad) }
+    // A tonic has no octave, so its last character is a letter or an accidental.
+    let last = key.byte(colon - 1)
+    if last >= '0' && last <= '9' { fail notation_fail(bad) }
+    let scale = key[colon + 1..].clone()
+    let out = NotationKey { letter: tonic.letter, offset: tonic.offset, minor: false, mode: .None }
+    if scale == "maj" || scale == "major" { return out }
+    if scale == "min" || scale == "minor" { return NotationKey { minor: true, ..out } }
+    for i in 0..NOTATION_MODES.len() {
+        let stem = NOTATION_MODE_STEMS[i]
+        if scale == NOTATION_MODES[i].0 || scale == stem || scale == "${stem}ian" {
+            return NotationKey { mode: .Some(i), ..out }
+        }
+    }
+    fail notation_fail(bad)
+}
+
+/// The major key with the same notes as a mode; other keys come back unchanged.
+priv fn notation_relative_major(k: NotationKey) -> NotationKey {
+    let .Some(m) = k.mode else { return k }
+    let at = k.letter - NOTATION_MODES[m].1
+    NotationKey { letter: at.rem_floor(7), offset: k.offset + at.div_floor(7), minor: false, mode: .None }
+}
+
+priv fn notation_repeat(mut out: str, sign: str, times: i64) {
+    for _ in 0..times { out.push(sign) }
+}
+
+/// Spells a letter with `offset` semitones of accidentals, single accidentals first.
+priv fn notation_spell(letter: i64, offset: i64, unicode: bool) -> str {
+    let out = NOTATION_LETTERS[letter.to_u64()].clone()
+    let n = offset.abs()
+    if !unicode {
+        notation_repeat(mut out, if offset < 0 { "b" } else { "#" }, n)
+    } else {
+        notation_repeat(mut out, if offset < 0 { "♭" } else { "♯" }, n % 2)
+        notation_repeat(mut out, if offset < 0 { "𝄫" } else { "𝄪" }, n / 2)
+    }
+    out
+}
+
+/// The spelling, as `(letter, offset)`, of each pitch class in a major or minor key whose tonic has at
+/// most one accidental.
+priv fn notation_near_key(letter: i64, offset: i64, minor: bool) -> Vec<(i64, i64)> {
+    let turn: i64 = if minor { 9 } else { 0 }
+    let tonic = ((NOTATION_PITCHES[letter.to_u64()] + offset) * 7 + turn).rem_floor(12)
+    let sharps = offset > 0 || (offset == 0 && tonic < 6)
+    let out: Vec<(i64, i64)> = Vec.filled<(i64, i64)>(12, (0, 0))
+    // Twelve steps along the circle of fifths: F..B plain, then the altered notes. A key with many
+    // accidentals moves further along, respelling the plain notes one at a time.
+    let count = if sharps { if tonic == 0 && letter == 6 { 12 } else { tonic } } else { (12 - tonic) % 12 }
+    let shift = std.num.max(count - 5, 0)
+    let first = if sharps { shift } else { -5 - shift }
+    for at in first..first + 12 {
+        let l = at.rem_floor(7)
+        let o = at.div_floor(7)
+        out[(NOTATION_PITCHES[l.to_u64()] + o).rem_floor(12).to_u64()] = (l, o)
+    }
+    out
+}
+
+/// The twelve note names of the chromatic scale as spelled in `key`, such as `"C:maj"`, `"Eb:min"` or
+/// `"D:dorian"`. They start at pitch class 0. As in Python, `natural` has no effect on keys whose tonic
+/// has two or more accidentals.
+pub fn key_to_notes(key: str, options: KeyOptions = KeyOptions {}) -> Vec<str> fails { Error } {
+    let k = notation_relative_major(notation_parse_key(key)?)
+    let extra: i64 = if k.offset > 1 { k.offset - 1 } else if k.offset < -1 { k.offset + 1 } else { 0 }
+    let near = notation_near_key(k.letter, k.offset - extra, k.minor)
+    let degrees: Vec<u64> = if options.natural && extra == 0 { notation_degrees(k) } else { [] }
+    let out: Vec<str> = Vec.with_capacity(12)
+    for i in 0..12 {
+        let (letter, offset) = near[(i.to_i64() - extra).rem_floor(12).to_u64()]
+        let name = notation_spell(letter, offset + extra, options.unicode)
+        if offset == 0 && !degrees.is_empty() && !degrees.contains(i) {
+            name.push(if options.unicode { "♮" } else { "n" })
+        }
+        out.push(move name)
+    }
+    out
+}
+
+priv fn notation_degrees(k: NotationKey) -> Vec<u64> {
+    let steps: [i64; 7] = if k.minor { [0, 2, 3, 5, 7, 8, 10] } else { [0, 2, 4, 5, 7, 9, 11] }
+    let tonic = NOTATION_PITCHES[k.letter.to_u64()] + k.offset
+    [(s + tonic).rem_floor(12).to_u64() for s in steps]
+}
+
+/// The seven pitch classes of `key`, starting at its tonic.
+pub fn key_to_degrees(key: str) -> Vec<u64> fails { Error } {
+    let k = notation_parse_key(key)?
+    let major = notation_degrees(notation_relative_major(k))
+    let .Some(m) = k.mode else { return major }
+    let turn = NOTATION_MODES[m].2
+    [major[(i + turn) % 7] for i in 0..7]
+}
+
+/// The pitch classes of a thaat, given by name in any case.
+pub fn thaat_to_degrees(thaat: str) -> Vec<u64> fails { Error } {
+    let name = std.text.lower(thaat)
+    for t in NOTATION_THAATS {
+        if t.0 == name { return t.1.to_vec() }
+    }
+    fail notation_fail("Unknown thaat '$thaat'")
+}
+
+/// The names of all thaats.
+pub fn list_thaat() -> Vec<str> { [t.0.clone() for t in NOTATION_THAATS] }
+
+/// Every melakarta raga name with its number, in order.
+pub fn list_mela() -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..NOTATION_MELAS.len() { out.insert(NOTATION_MELAS[i].clone(), i + 1) }
+    out
+}
+
+/// The zero-based index of a raga.
+priv fn notation_mela_index(mela: Mela) -> u64 fails { Error } {
+    match mela {
+        .Name(name) => {
+            let lower = std.text.lower(name)
+            for i in 0..NOTATION_MELAS.len() {
+                if NOTATION_MELAS[i] == lower { return i }
+            }
+            fail notation_fail("Unknown melakarta raga '$name'")
+        }
+        .Number(n) => {
+            if n < 1 || n > 72 { fail notation_fail("mela=$n must be in range [1, 72]") }
+            n.to_u64() - 1
+        }
+    }
+}
+
+/// The seven pitch classes of a melakarta raga, starting at Sa.
+pub fn mela_to_degrees(mela: Mela) -> Vec<u64> fails { Error } {
+    let index = notation_mela_index(mela)?
+    let pairs: [(u64, u64); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+    let low = pairs[index % 36 / 6]
+    let high = pairs[index % 6]
+    [0, low.0 + 1, low.1 + 1, if index < 36 { 5 } else { 6 }, 7, high.0 + 8, high.1 + 8]
+}
+
+/// How `mela_to_svara` spells svaras.
+@derive(Copy, Eq)
+pub struct MelaOptions {
+    /// Keep only the initial and the subscript.
+    pub abbr: bool = true
+    /// Write subscripts as `₁₂₃` rather than `123`.
+    pub unicode: bool = true
+}
+
+/// The twelve svara names of a melakarta raga.
+pub fn mela_to_svara(mela: Mela, options: MelaOptions = MelaOptions {}) -> Vec<str> fails { Error } {
+    let index = notation_mela_index(mela)?
+    let low = index % 36
+    let high = index % 6
+    let names: [(str, u64); 12] = [
+        ("Sa", 0),
+        ("Ri", 1),
+        if low < 6 { ("Ga", 1) } else { ("Ri", 2) },
+        if low < 30 { ("Ga", 2) } else { ("Ri", 3) },
+        ("Ga", 3),
+        ("Ma", 1),
+        ("Ma", 2),
+        ("Pa", 0),
+        ("Dha", 1),
+        if high == 0 { ("Ni", 1) } else { ("Dha", 2) },
+        if high == 5 { ("Dha", 3) } else { ("Ni", 2) },
+        ("Ni", 3),
+    ]
+    let marks: [str; 4] = if options.unicode { ["", "₁", "₂", "₃"] } else { ["", "1", "2", "3"] }
+    let out: Vec<str> = Vec.with_capacity(12)
+    for n in names {
+        let name = if options.abbr { n.0[..1].clone() } else { n.0.clone() }
+        name.push(marks[n.1])
+        out.push(move name)
+    }
+    out
+}
+
+/// The note `fifths` perfect fifths above `unison` (below it when negative). Octaves and cents in
+/// `unison` are ignored.
+pub fn fifths_to_note(unison: str, fifths: i64, unicode: bool = true) -> str fails { Error } {
+    let .Some(n) = notation_parse_note(unison) else { fail notation_fail("Improper note format: $unison") }
+    let at = n.letter + fifths
+    let offset = n.offset + at.div_floor(7)
+    let out = NOTATION_LETTERS[at.rem_floor(7).to_u64()].clone()
+    let k = offset.abs()
+    if !unicode {
+        notation_repeat(mut out, if offset < 0 { "b" } else { "#" }, k)
+    } else {
+        // Double accidentals come first here, unlike in `key_to_notes`.
+        notation_repeat(mut out, if offset < 0 { "𝄫" } else { "𝄪" }, k / 2)
+        notation_repeat(mut out, if offset < 0 { "♭" } else { "♯" }, k % 2)
+    }
+    out
+}
+
+/// The shortest chain of fifths, up or down, that is within a ratio of `tolerance` of `interval` once
+/// octaves are folded away; 32 when there is none.
+priv fn notation_fifth_search(interval: f64, tolerance: f64) -> i64 {
+    let limit = tolerance.log2().abs()
+    for power in 0..32i64 {
+        for signed in [power, -power] {
+            let r = interval / (3.0f64).pow(signed.to_f64())
+            let folded = r * (-r.log2().round_ties_even()).exp2()
+            if folded.log2().abs() <= limit { return signed }
+        }
+    }
+    32
+}
+
+priv fn notation_script(mut out: str, n: u64, digits: [str]) {
+    let text = "$n"
+    for i in 0..text.len() { out.push(digits[(text.byte(i) - '0').to_u64()]) }
+}
+
+/// Names a frequency ratio in the Functional Just System, such as `"E⁵"` for 5/4 over C. Fails for
+/// ratios that are not positive or are missing from the interval table.
+pub fn interval_to_fjs(interval: f64, options: FjsOptions = FjsOptions {}) -> str fails { Error } {
+    if interval <= 0.0 { fail notation_fail("Interval=$interval must be strictly positive") }
+    let fifths = notation_fifth_search(interval, options.tolerance)
+    let out = fifths_to_note(options.unison, fifths, options.unicode)?
+    let .Some(factors) = interval_factors(interval) else { fail notation_fail("Unknown interval=$interval") }
+    let otonal: u64 = 1
+    let utonal: u64 = 1
+    for f in factors {
+        if f.0 <= 3 { continue }
+        for _ in 0..f.1 { otonal *= f.0 }
+        for _ in 0..-f.1 { utonal *= f.0 }
+    }
+    if otonal > 1 {
+        if options.unicode {
+            notation_script(mut out, otonal, ["⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"])
+        } else {
+            out.push("^$otonal")
+        }
+    }
+    if utonal > 1 {
+        if options.unicode {
+            notation_script(mut out, utonal, ["₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉"])
+        } else {
+            out.push("_$utonal")
+        }
+    }
+    out
+}
+
+pub fn interval_to_fjs_all(intervals: [f64], options: FjsOptions = FjsOptions {}) -> Vec<str> fails { Error } {
+    let out: Vec<str> = Vec.with_capacity(intervals.len())
+    for x in intervals { out.push(interval_to_fjs(x, options)?) }
+    out
+}

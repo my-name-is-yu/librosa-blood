@@ -1,0 +1,359 @@
+/// Tests for core/convert, core/notation and core/intervals. `tools/fixtures_convert.py` describes the files.
+namespace librosa.tests
+
+/// The arguments and expected result of each line of `fixtures/convert/<name>.txt`.
+priv fn convert_table(name: str) -> Vec<(Vec<str>, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<(Vec<str>, str)> = []
+    let text = std.sys.Fs.read_text("fixtures/convert/$name.txt")?
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let args = line.split("\t")
+        let want = args[args.len() - 1].clone()
+        args.truncate(args.len() - 1)
+        out.push((move args, move want))
+    }
+    out
+}
+
+/// `""` when `run` gives the expected text for every line of a table.
+priv fn convert_check_table(name: str, run: Vec<str> -> Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rows = convert_table(name)?
+    if rows.is_empty() { return "$name is empty" }
+    for row in rows {
+        let got = std.text.join(run(row.0), "|")
+        if got != row.1 { return "$name ${std.text.join(row.0, " ")}: got $got, want ${row.1}" }
+    }
+    ""
+}
+
+/// How a table writes a call that fails.
+priv const CONVERT_RAISED: str = "!"
+
+/// Compares a one-dimensional result with fixture `convert/<name>`.
+priv fn convert_diff(got: [f64], name: str, atol: f64 = 1e-12) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let bad = librosa.testkit.diff(librosa.Array.from_slice(got), librosa.testkit.real("convert/$name")?, 1e-12, atol)
+    if bad.is_empty() { "" } else { "$name: $bad" }
+}
+priv fn convert_diff_ints(got: [i64], name: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    convert_diff([x.to_f64() for x in got], name, 0.0)?
+}
+priv fn convert_input(name: str) -> Vec<f64> needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.testkit.real("convert/$name")?.data.clone()
+}
+/// Numbers as text; none stand for a failed call.
+priv fn convert_words(xs: [u64]) -> Vec<str> { if xs.is_empty() { [CONVERT_RAISED] } else { ["$x" for x in xs] } }
+
+test "time units match Python" {
+    provide { std.sys.Host } {
+        let ints = [x.to_i64() for x in convert_input("ints")?]
+        let times = convert_input("times")?
+        let options: [librosa.FrameTimeOptions; 3] = [
+            librosa.FrameTimeOptions {},
+            librosa.FrameTimeOptions { sr: 44100.0, hop_length: 256, n_fft: .Some(2048) },
+            librosa.FrameTimeOptions { sr: 8000.5, hop_length: 333, n_fft: .Some(1025) },
+        ]
+        for i in 0..3 {
+            let o = options[i]
+            let hop = librosa.HopOptions { hop_length: o.hop_length, n_fft: o.n_fft }
+            assert convert_diff_ints(librosa.frames_to_samples_all(ints, hop), "frames_to_samples_$i")? == ""
+            assert convert_diff_ints(librosa.samples_to_frames_all(ints, hop), "samples_to_frames_$i")? == ""
+            assert convert_diff(librosa.frames_to_time_all(ints, o), "frames_to_time_$i")? == ""
+            assert convert_diff_ints(librosa.time_to_frames_all(times, o), "time_to_frames_$i")? == ""
+            assert convert_diff_ints(librosa.time_to_samples_all(times, o.sr), "time_to_samples_$i")? == ""
+            assert convert_diff(librosa.samples_to_time_all(ints, o.sr), "samples_to_time_$i")? == ""
+            assert convert_diff_ints(librosa.samples_like(17, hop), "samples_like_$i")? == ""
+            assert convert_diff(librosa.times_like(17, o), "times_like_$i")? == ""
+        }
+        assert convert_diff_ints(librosa.blocks_to_frames_all(ints, 16), "blocks_to_frames")? == ""
+        assert convert_diff_ints(librosa.blocks_to_samples_all(ints, 16, 333), "blocks_to_samples")? == ""
+        assert convert_diff(librosa.blocks_to_time_all(ints, 16, 333, 8000.5), "blocks_to_time")? == ""
+    }
+    assert librosa.samples_to_frames(10, .{ hop_length: 0 }) == 0
+}
+
+test "pitch units match Python" {
+    provide { std.sys.Host } {
+        let freqs = convert_input("freqs")?
+        let pitch = convert_input("pitch")?
+        let small = [x / 12.0 for x in pitch]
+        assert convert_diff(librosa.hz_to_midi_all(freqs), "hz_to_midi")? == ""
+        assert convert_diff(librosa.midi_to_hz_all(pitch), "midi_to_hz")? == ""
+        for i in 0..2 {
+            assert convert_diff(librosa.hz_to_mel_all(freqs, i == 1), "hz_to_mel_$i")? == ""
+            assert convert_diff(librosa.mel_to_hz_all(pitch, i == 1), "mel_to_hz_$i")? == ""
+            let o = if i == 0 { librosa.OctaveOptions {} } else { librosa.OctaveOptions { tuning: -0.3, bins_per_octave: 36 } }
+            assert convert_diff(librosa.hz_to_octs_all(freqs, o), "hz_to_octs_$i")? == ""
+            assert convert_diff(librosa.octs_to_hz_all(small, o), "octs_to_hz_$i")? == ""
+            assert convert_diff(librosa.A4_to_tuning_all(freqs, o.bins_per_octave), "A4_to_tuning_$i")? == ""
+            assert convert_diff(librosa.tuning_to_A4_all(small, o.bins_per_octave), "tuning_to_A4_$i")? == ""
+            let fmin = librosa.note_to_hz("C#1+20")?
+            assert convert_diff(librosa.cqt_frequencies(40, fmin, o), "cqt_frequencies_$i")? == ""
+        }
+    }
+    assert librosa.hz_to_midi(-1.0).is_nan()
+}
+
+test "weightings match Python" {
+    provide { std.sys.Host } {
+        let f = convert_input("freqs")?
+        let kinds: [(librosa.Weighting, str); 5] = [(.A, "A"), (.B, "B"), (.C, "C"), (.D, "D"), (.Z, "Z")]
+        for k in kinds {
+            let kind = k.0
+            let base = "weighting_${k.1}"
+            let usual = librosa.frequency_weighting_all(f, .{ kind })
+            assert convert_diff(usual, base)? == ""
+            assert convert_diff(librosa.frequency_weighting_all(f, .{ kind, min_db: .Off }), "${base}_none")? == ""
+            assert convert_diff(librosa.frequency_weighting_all(f, .{ kind, min_db: .At(10.0) }), "${base}_10")? == ""
+            let direct = match kind {
+                .A => librosa.A_weighting_all(f)
+                .B => librosa.B_weighting_all(f)
+                .C => librosa.C_weighting_all(f)
+                .D => librosa.D_weighting_all(f)
+                .Z => librosa.Z_weighting_all(f)
+            }
+            assert direct == usual
+        }
+        let multi = librosa.multi_frequency_weighting(f)
+        assert librosa.testkit.diff(multi, librosa.testkit.real("convert/weighting_multi")?, 1e-12, 1e-12) == ""
+        let bd = librosa.multi_frequency_weighting(f, [.B, .D, .Z], .At(-20.0))
+        assert librosa.testkit.diff(bd, librosa.testkit.real("convert/weighting_multi_bd")?, 1e-12, 1e-12) == ""
+    }
+}
+
+test "frequency grids match Python" {
+    provide { std.sys.Host } {
+        assert convert_diff(librosa.fft_frequencies(), "fft_frequencies_0")? == ""
+        assert convert_diff(librosa.fft_frequencies(.{ sr: 16000.0, n_fft: 513 }), "fft_frequencies_1")? == ""
+        assert convert_diff(librosa.mel_frequencies(), "mel_frequencies_0")? == ""
+        let fmin = librosa.note_to_hz("A2")?
+        assert convert_diff(librosa.mel_frequencies(40, .{ fmin, fmax: 8000.0, htk: true }), "mel_frequencies_1")? == ""
+        assert convert_diff(librosa.mel_frequencies(1, .{ fmin: 300.0 }), "mel_frequencies_2")? == ""
+        assert librosa.mel_frequencies(0).is_empty()
+        assert convert_diff(librosa.tempo_frequencies(50), "tempo_frequencies_0")? == ""
+        assert convert_diff(librosa.tempo_frequencies(1, .{ hop_length: 256, sr: 44100.0 }), "tempo_frequencies_1")? == ""
+        assert librosa.tempo_frequencies(0).is_empty()
+        assert convert_diff(librosa.fourier_tempo_frequencies(), "fourier_tempo_0")? == ""
+        let other = librosa.fourier_tempo_frequencies(.{ sr: 44100.0, win_length: 101, hop_length: 256 })
+        assert convert_diff(other, "fourier_tempo_1")? == ""
+    }
+}
+
+/// The columns of `notes.txt`.
+priv fn convert_note_values(note: str) -> [f64; 4] fails { librosa.Error } {
+    [
+        librosa.note_to_midi(note)?,
+        librosa.note_to_midi(note, false)?,
+        librosa.note_to_hz(note)?,
+        librosa.note_to_hz(note, true)?,
+    ]
+}
+
+test "notes parse as in Python" {
+    provide { std.sys.Host } {
+        for row in convert_table("notes")? {
+            let note = row.0[0].clone()
+            let got = try convert_note_values(note)
+            if row.1 == "!" {
+                assert got is .Err(librosa.Error.Parameter { .. })
+                continue
+            }
+            let .Ok(values) = got else {
+                assert note == "should parse"
+                continue
+            }
+            let want = row.1.split("|")
+            for i in 0..4 {
+                if want[i] == "nan" {
+                    assert values[i].is_nan()
+                } else {
+                    let w = std.num.parse_f64(want[i])?
+                    assert (values[i] - w).abs() <= 1e-12 * w.abs()
+                }
+            }
+        }
+        assert librosa.note_to_midi_all(["C4", "A4+30"])? == [60.0, 69.0]
+        assert librosa.note_to_hz_all(["A4", "A5"])? == [440.0, 880.0]
+        assert (try librosa.note_to_midi_all(["C4", "x"])) is .Err(_)
+    }
+}
+
+/// `midi_to_note_all` by way of the scalar function.
+priv fn convert_name_each(midi: [f64], o: librosa.NoteOptions) -> Vec<str> fails { librosa.Error } {
+    let out: Vec<str> = []
+    for m in midi { out.push(librosa.midi_to_note(m, o)?) }
+    out
+}
+
+test "pitches are named as in Python" {
+    provide { std.sys.Host } {
+        let midi = convert_input("midi")?
+        let freqs = convert_input("freqs")?
+        assert convert_check_table("midi_to_note", { a =>
+            let o = librosa.NoteOptions { octave: a[0] == "1", cents: a[1] == "1", unicode: a[2] == "1", key: a[3].clone() }
+            librosa.midi_to_note_all(midi, o) ?? [CONVERT_RAISED]
+        })? == ""
+        assert convert_check_table("midi_to_note", { a =>
+            let o = librosa.NoteOptions { octave: a[0] == "1", cents: a[1] == "1", unicode: a[2] == "1", key: a[3].clone() }
+            convert_name_each(midi, o) ?? [CONVERT_RAISED]
+        })? == ""
+        assert convert_check_table("hz_to_note", { a =>
+            librosa.hz_to_note_all(freqs, librosa.NoteOptions { cents: a[0] == "1", key: a[1].clone() }) ?? [CONVERT_RAISED]
+        })? == ""
+    }
+    assert librosa.hz_to_note(440.0)? == "A4"
+    assert (try librosa.midi_to_note(60.0, .{ cents: true, octave: false })) is .Err(librosa.Error.Parameter { .. })
+}
+
+test "keys match Python" {
+    provide { std.sys.Host } {
+        assert convert_check_table("key_to_degrees", { a => convert_words(librosa.key_to_degrees(a[0]) ?? []) })? == ""
+        for table in ["key_to_notes", "key_to_notes_more"] {
+            assert convert_check_table(table, { a =>
+                librosa.key_to_notes(a[0], .{ unicode: a[1] == "1", natural: a[2] == "1" }) ?? [CONVERT_RAISED]
+            })? == ""
+        }
+    }
+}
+
+test "thaats and melas match Python" {
+    provide { std.sys.Host } {
+        assert convert_check_table("thaat", { a => convert_words(librosa.thaat_to_degrees(a[0]) ?? []) })? == ""
+        assert librosa.list_thaat().len() == 10
+        let melas = librosa.list_mela()
+        assert melas.len() == 72
+        let rows = convert_table("mela")?
+        assert rows.len() == 72
+        for row in rows {
+            let number = std.num.parse_i64(row.0[1])?
+            assert melas.get(row.0[0])?.to_i64() == number
+            let degrees = std.text.join(convert_words(librosa.mela_to_degrees(.Name(row.0[0].clone()))?), "|")
+            assert degrees == row.1
+            assert librosa.mela_to_degrees(.Number(number))? == librosa.mela_to_degrees(.Name(row.0[0].clone()))?
+        }
+        assert convert_check_table("mela_to_svara", { a =>
+            let mela = librosa.Mela.Number(std.num.parse_i64(a[0]) ?? -1)
+            librosa.mela_to_svara(mela, .{ abbr: a[1] == "1", unicode: a[2] == "1" }) ?? [CONVERT_RAISED]
+        })? == ""
+    }
+    assert librosa.mela_to_svara(.Name("KanakAngi"))? == librosa.mela_to_svara(.Number(1))?
+    assert (try librosa.mela_to_degrees(.Name("nope"))) is .Err(librosa.Error.Parameter { .. })
+    assert (try librosa.mela_to_degrees(.Number(73))) is .Err(librosa.Error.Parameter { .. })
+}
+
+test "svaras match Python" {
+    let few: [str; 5] = ["C4", "D#5", "Eb3+40", "", "B2"]
+    provide { std.sys.Host } {
+        let midi = convert_input("svara_midi")?
+        let freqs = convert_input("freqs")?
+        assert convert_check_table("svara_h", { a =>
+            let o = librosa.SvaraOptions { abbr: a[1] == "1", octave: a[2] == "1", unicode: a[3] == "1" }
+            if a[0] == "midi" { librosa.midi_to_svara_h_all(midi, 60.0, o) }
+            else if a[0] == "hz" { librosa.hz_to_svara_h_all(freqs, 440.0, o) }
+            else { librosa.note_to_svara_h_all(few, "C4+20", o) ?? [CONVERT_RAISED] }
+        })? == ""
+        assert convert_check_table("svara_c", { a =>
+            let o = librosa.SvaraOptions { abbr: a[2] == "1", octave: a[3] == "1", unicode: a[4] == "1" }
+            let mela = librosa.Mela.Number(std.num.parse_i64(a[1]) ?? -1)
+            if a[0] == "midi" { librosa.midi_to_svara_c_all(midi, 60.0, mela, o) ?? [CONVERT_RAISED] }
+            else if a[0] == "hz" { librosa.hz_to_svara_c_all(freqs, 440.0, mela, o) ?? [CONVERT_RAISED] }
+            else { librosa.note_to_svara_c_all(few, "C4+20", mela, o) ?? [CONVERT_RAISED] }
+        })? == ""
+    }
+    assert librosa.hz_to_svara_h(440.0, 440.0) == "S"
+    assert librosa.note_to_svara_h("C5", "C4", .{ unicode: false, abbr: false })? == "Sa'"
+    assert librosa.hz_to_svara_c(440.0, 440.0, .Number(1))? == "S"
+    assert librosa.note_to_svara_c("D4", "C4", .Name("kanakangi"))? == "G₁"
+    assert librosa.midi_to_svara_c(std.f64.NAN, 60.0, .Number(99))? == ""
+    assert (try librosa.midi_to_svara_c(60.0, 60.0, .Number(99))) is .Err(librosa.Error.Parameter { .. })
+}
+
+test "fifths and FJS names match Python" {
+    provide { std.sys.Host } {
+        assert convert_check_table("fifths", { a =>
+            [librosa.fifths_to_note(a[0], std.num.parse_i64(a[1]) ?? 999, a[2] == "1") ?? CONVERT_RAISED]
+        })? == ""
+        let ratios = convert_input("ratios")?
+        assert convert_check_table("fjs", { a =>
+            let scale = std.num.parse_f64(a[1]) ?? 0.0
+            let o = librosa.FjsOptions { unison: a[0].clone(), unicode: a[2] == "1" }
+            librosa.interval_to_fjs_all([r * scale for r in ratios], o) ?? [CONVERT_RAISED]
+        })? == ""
+        assert convert_check_table("fjs_bad", { a => [librosa.interval_to_fjs(std.num.parse_f64(a[0]) ?? 1.0) ?? CONVERT_RAISED] })? == ""
+        assert convert_check_table("fjs_tight", { a =>
+            librosa.interval_to_fjs_all(ratios.view_of()[..40], .{ tolerance: std.num.parse_f64(a[0]) ?? 0.0 }) ?? [CONVERT_RAISED]
+        })? == ""
+        let freqs: [f64; 5] = [82.5, 66.0, 99.0, 115.5, 198.0]
+        assert convert_check_table("hz_to_fjs", { a =>
+            let unicode = a[1] == "1"
+            let o = if a[0] == "0" { librosa.HzToFjsOptions { unicode } }
+                else if a[0] == "1" { librosa.HzToFjsOptions { unicode, fmin: .Some(66.0) } }
+                else if a[0] == "2" { librosa.HzToFjsOptions { unicode, fmin: .Some(33.0), unison: .Some("Ab") } }
+                else if a[0] == "3" { librosa.HzToFjsOptions { unicode, unison: .Some("F♯") } }
+                else { librosa.HzToFjsOptions { unicode, fmin: .Some(50.0) } }
+            librosa.hz_to_fjs_all(freqs, o) ?? [CONVERT_RAISED]
+        })? == ""
+    }
+    assert librosa.hz_to_fjs(82.5, .{ fmin: .Some(66.0) })? == "E^5"
+    assert (try librosa.interval_to_fjs(std.f64.NAN)) is .Err(_)
+    assert (try librosa.interval_to_fjs(std.f64.INFINITY)) is .Err(_)
+}
+
+/// Lays `(prime, exponent)` lists out as one row per interval and one column per prime.
+priv fn convert_grid(factors: [Vec<(u64, i64)>], primes: [u64]) -> librosa.Array {
+    let out = librosa.Array.zeros([factors.len(), primes.len()])
+    for r in 0..factors.len() {
+        for f in factors[r] {
+            for c in 0..primes.len() { if primes[c] == f.0 { out.set(r, c, f.1.to_f64()) } }
+        }
+    }
+    out
+}
+
+test "interval factors match Python's table" {
+    provide { std.sys.Host } {
+        let rows: Vec<Vec<(u64, i64)>> = []
+        for r in convert_input("ratios")? {
+            let .Some(f) = librosa.interval_factors(r) else { fail librosa.Error.Parameter { message: "$r" } }
+            rows.push(move f)
+        }
+        let got = convert_grid(rows, [2, 3, 5, 7, 11, 13, 17, 19, 23])
+        assert librosa.testkit.diff(got, librosa.testkit.real("convert/factors")?, 0.0, 0.0) == ""
+    }
+    assert librosa.interval_factors(1.0001) is .None
+    assert librosa.interval_factors(0.0) is .None
+}
+
+test "interval sets match Python" {
+    let primes: [Vec<u64>; 4] = [[3], [3, 5], [3, 5, 7], [5, 11, 13, 23]]
+    provide { std.sys.Host } {
+        for s in 0..2 {
+            let sort = s == 1
+            for n in [1u64, 7, 12, 53] {
+                assert convert_diff(librosa.pythagorean_intervals(n, sort), "pythagorean_${n}_$s")? == ""
+                let grid = convert_grid(librosa.pythagorean_factors(n, sort), [2, 3])
+                let want = librosa.testkit.real("convert/pythagorean_factors_${n}_$s")?
+                assert librosa.testkit.diff(grid, want, 0.0, 0.0) == ""
+                for i in 0..4 {
+                    let p = primes[i].clone()
+                    assert convert_diff(librosa.plimit_intervals(p, n, sort)?, "plimit_${i}_${n}_$s")? == ""
+                    let columns: Vec<u64> = [2]
+                    for x in p { columns.push(x) }
+                    let factors = convert_grid(librosa.plimit_factors(p, n, sort)?, columns)
+                    let table = librosa.testkit.real("convert/plimit_factors_${i}_${n}_$s")?
+                    assert librosa.testkit.diff(factors, table, 0.0, 0.0) == ""
+                }
+            }
+            let sets: [librosa.IntervalSet; 6] = [
+                .Equal, .Pythagorean, .Ji3, .Ji5, .Ji7, .Ratios([1.0, 4.0 / 3.0, 1.5, 1.25]),
+            ]
+            let o = librosa.IntervalOptions { bins_per_octave: 15, tuning: 0.25, sort }
+            for i in 0..6 {
+                assert convert_diff(librosa.interval_frequencies(40, 55.0, sets[i], o)?, "interval_frequencies_${i}_$s")? == ""
+            }
+        }
+    }
+    assert librosa.interval_frequencies(2, 55.0, .Ratios([1.0]), .{ bins_per_octave: 0 })? == [55.0, 110.0]
+    assert (try librosa.interval_frequencies(4, 55.0, .Ratios([]))) is .Err(librosa.Error.Parameter { .. })
+    assert (try librosa.interval_frequencies(4, 55.0, .Equal, .{ bins_per_octave: 0 })) is .Err(librosa.Error.Parameter { .. })
+    assert (try librosa.plimit_intervals([])) is .Err(librosa.Error.Parameter { .. })
+}

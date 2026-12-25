@@ -1,0 +1,558 @@
+/// Unit conversion between time, frequency, pitch and note names.
+///
+/// Conventions of `core/convert.blood`, `core/notation.blood` and `core/intervals.blood`:
+///
+/// - `f(x, ..)` converts one value and `f_all([x], ..)` a slice, giving a `Vec`. For an array of any shape
+///   write `a.map { x => librosa.hz_to_mel(x) }`.
+/// - Frame, sample and block counts are `i64`, because an offset can make them negative.
+/// - Frequencies and pitches are `f64`. Where Python also takes a note name (`fmin="C2"`), pass
+///   `librosa.note_to_hz("C2")?`.
+/// - Where Python answers `""` for a pitch that is not finite, so do these functions.
+namespace librosa
+
+/// The frame grid used by conversions between frames and samples.
+@derive(Copy, Eq)
+pub struct HopOptions {
+    pub hop_length: u64 = 512
+    /// Adds an offset of `n_fft / 2` samples, for frames that are not centered.
+    pub n_fft: Option<u64> = .None
+}
+
+/// The frame grid used by conversions between frames and seconds.
+@derive(Copy, Eq)
+pub struct FrameTimeOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// Adds an offset of `n_fft / 2` samples, for frames that are not centered.
+    pub n_fft: Option<u64> = .None
+}
+
+priv fn convert_hop(o: FrameTimeOptions) -> HopOptions { HopOptions { hop_length: o.hop_length, n_fft: o.n_fft } }
+priv fn convert_offset(n_fft: Option<u64>) -> i64 { if n_fft is .Some(n) { (n / 2).to_i64() } else { 0 } }
+
+/// The sample index where a frame starts.
+pub fn frames_to_samples(frames: i64, options: HopOptions = HopOptions {}) -> i64 {
+    frames * options.hop_length.to_i64() + convert_offset(options.n_fft)
+}
+pub fn frames_to_samples_all(frames: [i64], options: HopOptions = HopOptions {}) -> Vec<i64> {
+    [frames_to_samples(x, options) for x in frames]
+}
+
+/// The frame that holds a sample, rounding down. Zero when `hop_length` is zero, as in NumPy.
+pub fn samples_to_frames(samples: i64, options: HopOptions = HopOptions {}) -> i64 {
+    if options.hop_length == 0 { return 0 }
+    (samples - convert_offset(options.n_fft)).div_floor(options.hop_length.to_i64())
+}
+pub fn samples_to_frames_all(samples: [i64], options: HopOptions = HopOptions {}) -> Vec<i64> {
+    [samples_to_frames(x, options) for x in samples]
+}
+
+/// The time in seconds where a frame starts.
+pub fn frames_to_time(frames: i64, options: FrameTimeOptions = FrameTimeOptions {}) -> f64 {
+    samples_to_time(frames_to_samples(frames, convert_hop(options)), options.sr)
+}
+pub fn frames_to_time_all(frames: [i64], options: FrameTimeOptions = FrameTimeOptions {}) -> Vec<f64> {
+    [frames_to_time(x, options) for x in frames]
+}
+
+/// The frame that holds a time in seconds.
+pub fn time_to_frames(times: f64, options: FrameTimeOptions = FrameTimeOptions {}) -> i64 {
+    samples_to_frames(time_to_samples(times, options.sr), convert_hop(options))
+}
+pub fn time_to_frames_all(times: [f64], options: FrameTimeOptions = FrameTimeOptions {}) -> Vec<i64> {
+    [time_to_frames(x, options) for x in times]
+}
+
+/// The sample index of a time in seconds, truncated toward zero. NaN gives 0.
+pub fn time_to_samples(times: f64, sr: f64 = 22050.0) -> i64 { (times * sr).to_i64() }
+pub fn time_to_samples_all(times: [f64], sr: f64 = 22050.0) -> Vec<i64> { [time_to_samples(x, sr) for x in times] }
+
+pub fn samples_to_time(samples: i64, sr: f64 = 22050.0) -> f64 { samples.to_f64() / sr }
+pub fn samples_to_time_all(samples: [i64], sr: f64 = 22050.0) -> Vec<f64> {
+    [samples_to_time(x, sr) for x in samples]
+}
+
+/// The first frame of a block of `block_length` frames.
+pub fn blocks_to_frames(blocks: i64, block_length: u64) -> i64 { block_length.to_i64() * blocks }
+pub fn blocks_to_frames_all(blocks: [i64], block_length: u64) -> Vec<i64> {
+    [blocks_to_frames(x, block_length) for x in blocks]
+}
+
+/// The first sample of a block of `block_length` frames.
+pub fn blocks_to_samples(blocks: i64, block_length: u64, hop_length: u64) -> i64 {
+    blocks_to_frames(blocks, block_length) * hop_length.to_i64()
+}
+pub fn blocks_to_samples_all(blocks: [i64], block_length: u64, hop_length: u64) -> Vec<i64> {
+    [blocks_to_samples(x, block_length, hop_length) for x in blocks]
+}
+
+/// The time in seconds where a block of `block_length` frames starts.
+pub fn blocks_to_time(blocks: i64, block_length: u64, hop_length: u64, sr: f64) -> f64 {
+    samples_to_time(blocks_to_samples(blocks, block_length, hop_length), sr)
+}
+pub fn blocks_to_time_all(blocks: [i64], block_length: u64, hop_length: u64, sr: f64) -> Vec<f64> {
+    [blocks_to_time(x, block_length, hop_length, sr) for x in blocks]
+}
+
+/// The sample index of each of `frames` frames. Python also takes the feature array itself: pass its
+/// frame count, usually `x.cols()`.
+pub fn samples_like(frames: u64, options: HopOptions = HopOptions {}) -> Vec<i64> {
+    [frames_to_samples(i.to_i64(), options) for i in 0..frames]
+}
+/// The time in seconds of each of `frames` frames; see `samples_like`.
+pub fn times_like(frames: u64, options: FrameTimeOptions = FrameTimeOptions {}) -> Vec<f64> {
+    [frames_to_time(i.to_i64(), options) for i in 0..frames]
+}
+
+/// The MIDI number of a note such as `"C#4"`, `"Bb-1"` or `"A4+25"` (with cents). The octave defaults
+/// to 0. NaN for `""`. `round_midi` rounds cents away.
+pub fn note_to_midi(note: str, round_midi: bool = true) -> f64 fails { Error } {
+    if note.is_empty() { return std.f64.NAN }
+    let .Some(n) = notation_parse_note(note) else {
+        fail Error.Parameter { message: "Improper note format: $note" }
+    }
+    // Python's table lacks the ASCII natural sign, so it raises `KeyError` here.
+    if n.ascii_natural { fail Error.Parameter { message: "Unsupported accidental 'n': $note" } }
+    let semitones = (NOTATION_PITCHES[n.letter.to_u64()] + n.offset).to_f64()
+    let midi = 12.0 * (n.octave + 1.0) + semitones + n.cents * 0.01
+    if round_midi { midi.round_ties_even() } else { midi }
+}
+pub fn note_to_midi_all(notes: [str], round_midi: bool = true) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = Vec.with_capacity(notes.len())
+    for n in notes { out.push(note_to_midi(n, round_midi)?) }
+    out
+}
+
+/// The frequency in Hz of a note; see `note_to_midi`, except that cents count by default.
+pub fn note_to_hz(note: str, round_midi: bool = false) -> f64 fails { Error } {
+    midi_to_hz(note_to_midi(note, round_midi)?)
+}
+pub fn note_to_hz_all(notes: [str], round_midi: bool = false) -> Vec<f64> fails { Error } {
+    midi_to_hz_all(note_to_midi_all(notes, round_midi)?)
+}
+
+/// How `midi_to_note` and `hz_to_note` spell a pitch.
+pub struct NoteOptions {
+    /// Append the octave number.
+    pub octave: bool = true
+    /// Append the deviation in cents, such as `+25`; needs `octave`.
+    pub cents: bool = false
+    /// The key whose spelling to use; see `key_to_notes`.
+    pub key: str = "C:maj"
+    /// Use `♯ 𝄪 ♭ 𝄫` instead of `# ## b bb`.
+    pub unicode: bool = true
+}
+
+/// The name of the note nearest to a MIDI number; `""` when it is not finite.
+///
+/// As in Python, cents are truncated after rounding (28.999.. gives `+28`), and MIDI numbers -11 to -1
+/// get octave -1, the same as 0 to 11.
+pub fn midi_to_note(midi: f64, options: NoteOptions = NoteOptions {}) -> str fails { Error } {
+    convert_check_cents(options)?
+    if !midi.is_finite() { return "" }
+    convert_name(midi, key_to_notes(options.key, KeyOptions { unicode: options.unicode })?, options)
+}
+/// Fails on a bad key even when no pitch is finite.
+pub fn midi_to_note_all(midi: [f64], options: NoteOptions = NoteOptions {}) -> Vec<str> fails { Error } {
+    convert_check_cents(options)?
+    let names = key_to_notes(options.key, KeyOptions { unicode: options.unicode })?
+    [convert_name(m, names, options) for m in midi]
+}
+
+priv fn convert_check_cents(options: NoteOptions) fails { Error } {
+    if options.cents && !options.octave {
+        fail Error.Parameter { message: "Cannot encode cents without octave information." }
+    }
+}
+
+/// The name of `midi` given the names of the twelve pitch classes.
+priv fn convert_name(midi: f64, names: [str], options: NoteOptions) -> str {
+    if !midi.is_finite() { return "" }
+    let nearest = midi.round_ties_even()
+    let number = nearest.to_i64()
+    let out = names[number.rem_floor(12).to_u64()].clone()
+    if options.octave { out.push_i64(number / 12 - 1) }
+    if options.cents {
+        let hundredths = ((midi - nearest) * 100.0).round_ties_even() / 100.0
+        let cents = (100.0 * hundredths).to_i64()
+        if cents >= 0 { out.push("+") }
+        out.push_i64(cents)
+    }
+    out
+}
+
+/// The frequency in Hz of a MIDI number.
+pub fn midi_to_hz(notes: f64) -> f64 { 440.0 * ((notes - 69.0) / 12.0).exp2() }
+pub fn midi_to_hz_all(notes: [f64]) -> Vec<f64> { [midi_to_hz(x) for x in notes] }
+
+/// The fractional MIDI number of a frequency in Hz.
+pub fn hz_to_midi(frequencies: f64) -> f64 { 12.0 * (frequencies.log2() - (440.0f64).log2()) + 69.0 }
+pub fn hz_to_midi_all(frequencies: [f64]) -> Vec<f64> { [hz_to_midi(x) for x in frequencies] }
+
+/// The name of the note nearest to a frequency in Hz; see `midi_to_note`.
+pub fn hz_to_note(frequencies: f64, options: NoteOptions = NoteOptions {}) -> str fails { Error } {
+    midi_to_note(hz_to_midi(frequencies), options)?
+}
+pub fn hz_to_note_all(frequencies: [f64], options: NoteOptions = NoteOptions {}) -> Vec<str> fails { Error } {
+    midi_to_note_all(hz_to_midi_all(frequencies), options)?
+}
+
+// Slaney's mel scale: linear below 1 kHz and logarithmic above.
+priv const CONVERT_MEL_HZ: f64 = 200.0 / 3.0
+priv const CONVERT_MEL_LOG_HZ: f64 = 1000.0
+priv const CONVERT_MEL_LOG: f64 = CONVERT_MEL_LOG_HZ / CONVERT_MEL_HZ
+priv fn convert_mel_step() -> f64 { (6.4f64).ln() / 27.0 }
+
+/// The mel value of a frequency in Hz, on Slaney's scale or, with `htk`, on HTK's.
+pub fn hz_to_mel(frequencies: f64, htk: bool = false) -> f64 {
+    if htk { return 2595.0 * (1.0 + frequencies / 700.0).log10() }
+    if frequencies >= CONVERT_MEL_LOG_HZ {
+        CONVERT_MEL_LOG + (frequencies / CONVERT_MEL_LOG_HZ).ln() / convert_mel_step()
+    } else {
+        frequencies / CONVERT_MEL_HZ
+    }
+}
+pub fn hz_to_mel_all(frequencies: [f64], htk: bool = false) -> Vec<f64> { [hz_to_mel(x, htk) for x in frequencies] }
+
+/// The inverse of `hz_to_mel`.
+pub fn mel_to_hz(mels: f64, htk: bool = false) -> f64 {
+    if htk { return 700.0 * ((10.0f64).pow(mels / 2595.0) - 1.0) }
+    if mels >= CONVERT_MEL_LOG {
+        CONVERT_MEL_LOG_HZ * (convert_mel_step() * (mels - CONVERT_MEL_LOG)).exp()
+    } else {
+        CONVERT_MEL_HZ * mels
+    }
+}
+pub fn mel_to_hz_all(mels: [f64], htk: bool = false) -> Vec<f64> { [mel_to_hz(x, htk) for x in mels] }
+
+/// A division of the octave and a deviation from A440 in fractions of one of its bins.
+@derive(Copy, Eq)
+pub struct OctaveOptions {
+    pub tuning: f64 = 0.0
+    pub bins_per_octave: u64 = 12
+}
+
+/// The octave number of a frequency in Hz, counted from A0 (27.5 Hz when untuned).
+pub fn hz_to_octs(frequencies: f64, options: OctaveOptions = OctaveOptions {}) -> f64 {
+    (frequencies / (tuning_to_A4(options.tuning, options.bins_per_octave) / 16.0)).log2()
+}
+pub fn hz_to_octs_all(frequencies: [f64], options: OctaveOptions = OctaveOptions {}) -> Vec<f64> {
+    [hz_to_octs(x, options) for x in frequencies]
+}
+
+/// The inverse of `hz_to_octs`.
+pub fn octs_to_hz(octs: f64, options: OctaveOptions = OctaveOptions {}) -> f64 {
+    tuning_to_A4(options.tuning, options.bins_per_octave) / 16.0 * octs.exp2()
+}
+pub fn octs_to_hz_all(octs: [f64], options: OctaveOptions = OctaveOptions {}) -> Vec<f64> {
+    [octs_to_hz(x, options) for x in octs]
+}
+
+/// The tuning, in fractions of a bin from A440, of a reference frequency for A4.
+pub fn A4_to_tuning(A4: f64, bins_per_octave: u64 = 12) -> f64 {
+    bins_per_octave.to_f64() * (A4.log2() - (440.0f64).log2())
+}
+pub fn A4_to_tuning_all(A4: [f64], bins_per_octave: u64 = 12) -> Vec<f64> {
+    [A4_to_tuning(x, bins_per_octave) for x in A4]
+}
+
+/// The inverse of `A4_to_tuning`.
+pub fn tuning_to_A4(tuning: f64, bins_per_octave: u64 = 12) -> f64 {
+    440.0 * (tuning / bins_per_octave.to_f64()).exp2()
+}
+pub fn tuning_to_A4_all(tuning: [f64], bins_per_octave: u64 = 12) -> Vec<f64> {
+    [tuning_to_A4(x, bins_per_octave) for x in tuning]
+}
+
+@derive(Copy, Eq)
+pub struct FftFrequenciesOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+}
+
+/// The center frequency in Hz of each of the `1 + n_fft / 2` bins of a real FFT.
+pub fn fft_frequencies(options: FftFrequenciesOptions = FftFrequenciesOptions {}) -> Vec<f64> {
+    let step = options.sr / options.n_fft.to_f64()
+    [i.to_f64() * step for i in 0..1 + options.n_fft / 2]
+}
+
+/// The center frequencies of `n_bins` geometrically spaced bins, starting at `fmin` Hz.
+pub fn cqt_frequencies(n_bins: u64, fmin: f64, options: OctaveOptions = OctaveOptions {}) -> Vec<f64> {
+    let bins = options.bins_per_octave.to_f64()
+    let base = (options.tuning / bins).exp2() * fmin
+    [base * (i.to_f64() / bins).exp2() for i in 0..n_bins]
+}
+
+@derive(Copy, Eq)
+pub struct MelFrequenciesOptions {
+    pub fmin: f64 = 0.0
+    pub fmax: f64 = 11025.0
+    /// Use HTK's scale instead of Slaney's.
+    pub htk: bool = false
+}
+
+/// `n_mels` frequencies in Hz, evenly spaced on the mel scale from `fmin` to `fmax`.
+pub fn mel_frequencies(n_mels: u64 = 128, options: MelFrequenciesOptions = MelFrequenciesOptions {}) -> Vec<f64> {
+    let low = hz_to_mel(options.fmin, options.htk)
+    let high = hz_to_mel(options.fmax, options.htk)
+    let step = if n_mels > 1 { (high - low) / (n_mels - 1).to_f64() } else { 0.0 }
+    [mel_to_hz(if i > 0 && i + 1 == n_mels { high } else { i.to_f64() * step + low }, options.htk) for i in 0..n_mels]
+}
+
+@derive(Copy, Eq)
+pub struct TempoFrequenciesOptions {
+    pub hop_length: u64 = 512
+    pub sr: f64 = 22050.0
+}
+
+/// The tempo in beats per minute of each lag of an autocorrelation tempogram; infinite at lag 0. Empty
+/// for zero bins, where Python raises `IndexError`.
+pub fn tempo_frequencies(n_bins: u64, options: TempoFrequenciesOptions = TempoFrequenciesOptions {}) -> Vec<f64> {
+    let hop = options.hop_length.to_f64()
+    [if i == 0 { std.f64.INFINITY } else { 60.0 * options.sr / (hop * i.to_f64()) } for i in 0..n_bins]
+}
+
+@derive(Copy, Eq)
+pub struct FourierTempoFrequenciesOptions {
+    pub sr: f64 = 22050.0
+    pub win_length: u64 = 384
+    pub hop_length: u64 = 512
+}
+
+/// The tempo in beats per minute of each bin of a Fourier tempogram.
+pub fn fourier_tempo_frequencies(options: FourierTempoFrequenciesOptions = FourierTempoFrequenciesOptions {}) -> Vec<f64> {
+    let sr = options.sr * 60.0 / options.hop_length.to_f64()
+    fft_frequencies(FftFrequenciesOptions { sr, n_fft: options.win_length })
+}
+
+/// A frequency weighting curve. Python's `kind=None` is `Z`.
+@derive(Copy, Eq, Show)
+pub enum Weighting {
+    A
+    B
+    C
+    D
+    /// Flat.
+    Z
+}
+
+/// The lower bound on a weighting in dB.
+@derive(Copy, Eq)
+pub enum WeightingFloor {
+    /// The curve's own default: none for `Z`, -80 dB for the others.
+    Default
+    /// No bound (Python's `min_db=None`): 0 Hz can give negative infinity.
+    Off
+    At { db: f64 }
+}
+
+@derive(Copy, Eq)
+pub struct FrequencyWeightingOptions {
+    pub kind: Weighting = .A
+    pub min_db: WeightingFloor = .Default
+}
+
+priv fn convert_floor(weight: f64, min_db: Option<f64>) -> f64 {
+    if min_db is .Some(db) { db.maximum(weight) } else { weight }
+}
+priv fn convert_square_log(x: f64) -> f64 { (x * x).log10() }
+/// `log10(f_sq + c * c)`
+priv fn convert_pole(f_sq: f64, c: f64) -> f64 { (f_sq + c * c).log10() }
+
+/// The A-weighting in dB of a frequency in Hz, no less than `min_db`.
+pub fn A_weighting(frequencies: f64, min_db: Option<f64> = .Some(-80.0)) -> f64 {
+    let f_sq = frequencies * frequencies
+    let w = 2.0 + 20.0 * (convert_square_log(12194.217) + 2.0 * f_sq.log10()
+        - convert_pole(f_sq, 12194.217) - convert_pole(f_sq, 20.598997)
+        - 0.5 * convert_pole(f_sq, 107.65265) - 0.5 * convert_pole(f_sq, 737.86223))
+    convert_floor(w, min_db)
+}
+pub fn A_weighting_all(frequencies: [f64], min_db: Option<f64> = .Some(-80.0)) -> Vec<f64> {
+    [A_weighting(x, min_db) for x in frequencies]
+}
+
+/// The B-weighting in dB of a frequency in Hz, no less than `min_db`.
+pub fn B_weighting(frequencies: f64, min_db: Option<f64> = .Some(-80.0)) -> f64 {
+    let f_sq = frequencies * frequencies
+    let w = 0.17 + 20.0 * (convert_square_log(12194.217) + 1.5 * f_sq.log10()
+        - convert_pole(f_sq, 12194.217) - convert_pole(f_sq, 20.598997) - 0.5 * convert_pole(f_sq, 158.48932))
+    convert_floor(w, min_db)
+}
+pub fn B_weighting_all(frequencies: [f64], min_db: Option<f64> = .Some(-80.0)) -> Vec<f64> {
+    [B_weighting(x, min_db) for x in frequencies]
+}
+
+/// The C-weighting in dB of a frequency in Hz, no less than `min_db`.
+pub fn C_weighting(frequencies: f64, min_db: Option<f64> = .Some(-80.0)) -> f64 {
+    let f_sq = frequencies * frequencies
+    let w = 0.062 + 20.0 * (convert_square_log(12194.217) + f_sq.log10()
+        - convert_pole(f_sq, 12194.217) - convert_pole(f_sq, 20.598997))
+    convert_floor(w, min_db)
+}
+pub fn C_weighting_all(frequencies: [f64], min_db: Option<f64> = .Some(-80.0)) -> Vec<f64> {
+    [C_weighting(x, min_db) for x in frequencies]
+}
+
+/// The D-weighting in dB of a frequency in Hz, no less than `min_db`.
+pub fn D_weighting(frequencies: f64, min_db: Option<f64> = .Some(-80.0)) -> f64 {
+    let f_sq = frequencies * frequencies
+    let top = convert_resonance(f_sq, 1018.7, 1039.6)
+    let bottom = convert_resonance(f_sq, 3136.5, 3424.0)
+    let w = 20.0 * (0.5 * f_sq.log10() - convert_square_log(0.0083046305)
+        + 0.5 * (top - bottom - convert_pole(f_sq, 282.7) - convert_pole(f_sq, 1160.0)))
+    convert_floor(w, min_db)
+}
+pub fn D_weighting_all(frequencies: [f64], min_db: Option<f64> = .Some(-80.0)) -> Vec<f64> {
+    [D_weighting(x, min_db) for x in frequencies]
+}
+priv fn convert_resonance(f_sq: f64, center: f64, width: f64) -> f64 {
+    let d = center * center - f_sq
+    (d * d + width * width * f_sq).log10()
+}
+
+/// The flat weighting: 0 dB, or `min_db` when that is higher.
+pub fn Z_weighting(frequencies: f64, min_db: Option<f64> = .None) -> f64 {
+    let _ = frequencies
+    convert_floor(0.0, min_db)
+}
+pub fn Z_weighting_all(frequencies: [f64], min_db: Option<f64> = .None) -> Vec<f64> {
+    Vec.filled<f64>(frequencies.len(), Z_weighting(0.0, min_db))
+}
+
+/// The weighting `kind` in dB of a frequency in Hz.
+pub fn frequency_weighting(frequencies: f64, options: FrequencyWeightingOptions = FrequencyWeightingOptions {}) -> f64 {
+    let floor: Option<f64> = match options.min_db {
+        .Default => if options.kind == .Z { .None } else { .Some(-80.0) }
+        .Off => .None
+        .At(db) => .Some(db)
+    }
+    match options.kind {
+        .A => A_weighting(frequencies, floor)
+        .B => B_weighting(frequencies, floor)
+        .C => C_weighting(frequencies, floor)
+        .D => D_weighting(frequencies, floor)
+        .Z => Z_weighting(frequencies, floor)
+    }
+}
+pub fn frequency_weighting_all(frequencies: [f64], options: FrequencyWeightingOptions = FrequencyWeightingOptions {}) -> Vec<f64> {
+    [frequency_weighting(x, options) for x in frequencies]
+}
+
+pub const DEFAULT_WEIGHTINGS: [Weighting; 3] = [.Z, .A, .C]
+
+/// Several weightings of the same frequencies, one row per element of `kinds`.
+pub fn multi_frequency_weighting(frequencies: [f64], kinds: [Weighting] = DEFAULT_WEIGHTINGS, min_db: WeightingFloor = .Default) -> Array {
+    let data: Vec<f64> = Vec.with_capacity(kinds.len() * frequencies.len())
+    for kind in kinds {
+        for x in frequencies { data.push(frequency_weighting(x, FrequencyWeightingOptions { kind, min_db })) }
+    }
+    Array.new([kinds.len(), frequencies.len()], move data)
+}
+
+/// How the svara functions spell a pitch.
+@derive(Copy, Eq)
+pub struct SvaraOptions {
+    /// Abbreviate names, such as `S` for `Sa`.
+    pub abbr: bool = true
+    /// Mark the octaves just above and below the middle one with a dot, or `'` and `,` without `unicode`.
+    pub octave: bool = true
+    pub unicode: bool = true
+}
+
+priv const CONVERT_SVARA: [str; 12] = ["Sa", "re", "Re", "ga", "Ga", "ma", "Ma", "Pa", "dha", "Dha", "ni", "Ni"]
+
+/// Adds the octave mark for a svara `number` semitones from Sa.
+priv fn convert_mark_octave(name: str, number: i64, options: SvaraOptions) -> str {
+    let above = number >= 12 && number < 24
+    let below = number >= -12 && number < 0
+    if !options.octave || !(above || below) { return name.clone() }
+    if !options.unicode { return if above { "$name'" } else { "$name," } }
+    let out = name[..1].clone()
+    out.push(if above { "\u{307}" } else { "\u{323}" })
+    out.push(name[1..])
+    out
+}
+
+/// The Hindustani svara nearest to a MIDI number, given the MIDI number of Sa; `""` when it is not finite.
+pub fn midi_to_svara_h(midi: f64, Sa: f64, options: SvaraOptions = SvaraOptions {}) -> str {
+    if !midi.is_finite() { return "" }
+    let number = (midi - Sa).round_ties_even().to_i64()
+    let full = CONVERT_SVARA[number.rem_floor(12).to_u64()]
+    convert_mark_octave(if options.abbr { full[..1].clone() } else { full.clone() }, number, options)
+}
+pub fn midi_to_svara_h_all(midi: [f64], Sa: f64, options: SvaraOptions = SvaraOptions {}) -> Vec<str> {
+    [midi_to_svara_h(x, Sa, options) for x in midi]
+}
+
+/// The Hindustani svara nearest to a frequency, with Sa also in Hz.
+pub fn hz_to_svara_h(frequencies: f64, Sa: f64, options: SvaraOptions = SvaraOptions {}) -> str {
+    midi_to_svara_h(hz_to_midi(frequencies), hz_to_midi(Sa), options)
+}
+pub fn hz_to_svara_h_all(frequencies: [f64], Sa: f64, options: SvaraOptions = SvaraOptions {}) -> Vec<str> {
+    midi_to_svara_h_all(hz_to_midi_all(frequencies), hz_to_midi(Sa), options)
+}
+
+/// The Hindustani svara of a note, with Sa also given as a note (its cents are rounded away).
+pub fn note_to_svara_h(notes: str, Sa: str, options: SvaraOptions = SvaraOptions {}) -> str fails { Error } {
+    midi_to_svara_h(note_to_midi(notes, false)?, note_to_midi(Sa)?, options)
+}
+pub fn note_to_svara_h_all(notes: [str], Sa: str, options: SvaraOptions = SvaraOptions {}) -> Vec<str> fails { Error } {
+    midi_to_svara_h_all(note_to_midi_all(notes, false)?, note_to_midi(Sa)?, options)
+}
+
+/// The Carnatic svara nearest to a MIDI number within `mela`, given the MIDI number of Sa; `""` when it
+/// is not finite.
+pub fn midi_to_svara_c(midi: f64, Sa: f64, mela: Mela, options: SvaraOptions = SvaraOptions {}) -> str fails { Error } {
+    if !midi.is_finite() { return "" }
+    convert_svara_c(midi, Sa, mela_to_svara(mela, MelaOptions { abbr: options.abbr, unicode: options.unicode })?, options)
+}
+/// Fails on a bad `mela` even when no pitch is finite.
+pub fn midi_to_svara_c_all(midi: [f64], Sa: f64, mela: Mela, options: SvaraOptions = SvaraOptions {}) -> Vec<str> fails { Error } {
+    let names = mela_to_svara(mela, MelaOptions { abbr: options.abbr, unicode: options.unicode })?
+    [convert_svara_c(x, Sa, names, options) for x in midi]
+}
+priv fn convert_svara_c(midi: f64, Sa: f64, names: [str], options: SvaraOptions) -> str {
+    if !midi.is_finite() { return "" }
+    let number = (midi - Sa).round_ties_even().to_i64()
+    convert_mark_octave(names[number.rem_floor(12).to_u64()], number, options)
+}
+
+/// The Carnatic svara nearest to a frequency, with Sa also in Hz.
+pub fn hz_to_svara_c(frequencies: f64, Sa: f64, mela: Mela, options: SvaraOptions = SvaraOptions {}) -> str fails { Error } {
+    midi_to_svara_c(hz_to_midi(frequencies), hz_to_midi(Sa), mela, options)?
+}
+pub fn hz_to_svara_c_all(frequencies: [f64], Sa: f64, mela: Mela, options: SvaraOptions = SvaraOptions {}) -> Vec<str> fails { Error } {
+    midi_to_svara_c_all(hz_to_midi_all(frequencies), hz_to_midi(Sa), mela, options)?
+}
+
+/// The Carnatic svara of a note, with Sa also given as a note (its cents are rounded away).
+pub fn note_to_svara_c(notes: str, Sa: str, mela: Mela, options: SvaraOptions = SvaraOptions {}) -> str fails { Error } {
+    midi_to_svara_c(note_to_midi(notes, false)?, note_to_midi(Sa)?, mela, options)?
+}
+pub fn note_to_svara_c_all(notes: [str], Sa: str, mela: Mela, options: SvaraOptions = SvaraOptions {}) -> Vec<str> fails { Error } {
+    midi_to_svara_c_all(note_to_midi_all(notes, false)?, note_to_midi(Sa)?, mela, options)?
+}
+
+pub struct HzToFjsOptions {
+    /// The frequency in Hz of the unison; the lowest input when `None`.
+    pub fmin: Option<f64> = .None
+    /// The note name of the unison; the note nearest to `fmin` when `None`.
+    pub unison: Option<str> = .None
+    pub unicode: bool = false
+}
+
+/// The Functional Just System name of a frequency; see `interval_to_fjs`.
+pub fn hz_to_fjs(frequencies: f64, options: HzToFjsOptions = HzToFjsOptions {}) -> str fails { Error } {
+    let names = hz_to_fjs_all([frequencies], options)?
+    names[0].clone()
+}
+pub fn hz_to_fjs_all(frequencies: [f64], options: HzToFjsOptions = HzToFjsOptions {}) -> Vec<str> fails { Error } {
+    if frequencies.is_empty() { return [] }
+    let fmin = frequencies[0]
+    if options.fmin is .Some(f) { fmin = f } else { for f in frequencies { fmin = fmin.minimum(f) } }
+    let unison = if options.unison is .Some(u) { u.clone() } else {
+        hz_to_note(fmin, NoteOptions { octave: false, unicode: false })?
+    }
+    let intervals = [f / fmin for f in frequencies]
+    interval_to_fjs_all(intervals, FjsOptions { unison: move unison, unicode: options.unicode })?
+}

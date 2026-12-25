@@ -1,0 +1,571 @@
+namespace librosa
+
+/// The ratios `interval_frequencies` repeats in each octave.
+@derive(Eq)
+pub enum IntervalSet {
+    /// Equal temperament.
+    Equal
+    /// Stacked fifths; see `pythagorean_intervals`.
+    Pythagorean
+    /// 3-limit just intonation; see `plimit_intervals`.
+    Ji3
+    /// 5-limit just intonation.
+    Ji5
+    /// 7-limit just intonation.
+    Ji7
+    /// Explicit ratios in [1, 2).
+    Ratios { ratios: Vec<f64> }
+}
+
+@derive(Copy, Eq)
+pub struct IntervalOptions {
+    /// Intervals per octave; ignored for `IntervalSet.Ratios`.
+    pub bins_per_octave: u64 = 12
+    /// Deviation from A440 in fractions of a bin; used only by `IntervalSet.Equal`.
+    pub tuning: f64 = 0.0
+    /// Return frequencies in ascending order.
+    pub sort: bool = true
+}
+
+/// `n_bins` frequencies in Hz: the ratios of `intervals` above `fmin`, repeated in each octave.
+pub fn interval_frequencies(n_bins: u64, fmin: f64, intervals: IntervalSet, options: IntervalOptions = IntervalOptions {}) -> Vec<f64> fails { Error } {
+    let bins = options.bins_per_octave
+    let ratios: Vec<f64> = match intervals {
+        .Equal => [((options.tuning + i.to_f64()) / bins.to_f64()).exp2() for i in 0..bins]
+        .Pythagorean => pythagorean_intervals(bins, options.sort)
+        .Ji3 => plimit_intervals([3], bins, options.sort)?
+        .Ji5 => plimit_intervals([3, 5], bins, options.sort)?
+        .Ji7 => plimit_intervals([3, 5, 7], bins, options.sort)?
+        .Ratios(r) => r.clone()
+    }
+    if ratios.is_empty() || (bins == 0 && !(intervals is .Ratios(_))) {
+        fail Error.Parameter { message: "interval_frequencies needs at least one interval per octave" }
+    }
+    let n = ratios.len()
+    let out = [(k / n).to_f64().exp2() * ratios[k % n] for k in 0..n_bins]
+    if options.sort { intervals_sort(mut out) }
+    for x in mut out { x *= fmin }
+    out
+}
+
+priv fn intervals_sort(mut xs: Vec<f64>) { xs.sort_by { a, b => a.cmp(b) } }
+
+/// An interval in [1, 2) as the base-2 logarithm of its ratio and the power of two that folds it there.
+@derive(Copy)
+priv struct IntervalsFold {
+    priv index: u64
+    priv log: f64
+    priv pow2: i64
+}
+
+/// Folds logarithms into [0, 1), in ascending order if `sort`.
+priv fn intervals_fold(logs: [f64], sort: bool) -> Vec<IntervalsFold> {
+    let out: Vec<IntervalsFold> = Vec.with_capacity(logs.len())
+    for i in 0..logs.len() {
+        let whole = logs[i].trunc()
+        let part = logs[i] - whole
+        if part < 0.0 {
+            part += 1.0
+            whole -= 1.0
+        }
+        out.push(IntervalsFold { index: i, log: part, pow2: -whole.to_i64() })
+    }
+    if sort { out.sort_by { a, b => a.log.cmp(b.log) } }
+    out
+}
+
+priv fn intervals_pythagorean(bins_per_octave: u64, sort: bool) -> Vec<IntervalsFold> {
+    let log3 = (3.0f64).log2()
+    let logs = [i.to_f64() * log3 for i in 0..bins_per_octave]
+    intervals_fold(logs, sort)
+}
+
+/// Ratios in [1, 2) made by stacking `bins_per_octave` ascending fifths, in ascending order or, without
+/// `sort`, in circle-of-fifths order.
+pub fn pythagorean_intervals(bins_per_octave: u64 = 12, sort: bool = true) -> Vec<f64> {
+    [f.log.exp2() for f in intervals_pythagorean(bins_per_octave, sort)]
+}
+
+/// The intervals of `pythagorean_intervals` as `(prime, exponent)` pairs for the primes 2 and 3 (Python's
+/// `return_factors=True`).
+pub fn pythagorean_factors(bins_per_octave: u64 = 12, sort: bool = true) -> Vec<Vec<(u64, i64)>> {
+    let out: Vec<Vec<(u64, i64)>> = Vec.with_capacity(bins_per_octave)
+    for f in intervals_pythagorean(bins_per_octave, sort) { out.push([(2, f.pow2), (3, f.index.to_i64())]) }
+    out
+}
+
+/// Tenney's harmonic distance between two intervals given as prime exponents.
+priv fn intervals_distance(logs: [f64], a: [i64], b: [i64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..logs.len() {
+        let numerator = std.num.min(std.num.max(a[i], 0), std.num.max(b[i], 0))
+        let denominator = std.num.max(std.num.max(-a[i], 0), std.num.max(-b[i], 0))
+        let gcd = numerator - denominator
+        sum += logs[i] * (a[i] + b[i] - 2 * gcd).to_f64()
+    }
+    // Rounded to 6 decimals so that ties compare equal.
+    (sum * 1e6).round_ties_even() / 1e6
+}
+
+priv fn intervals_size(logs: [f64], a: [i64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..logs.len() { sum += logs[i] * a[i].abs().to_f64() }
+    sum
+}
+
+/// Grows the harmonic crystal: starting from the unison, repeatedly adds the neighbouring interval with
+/// the least total harmonic distance to those chosen. Returns prime exponents in growth order.
+priv fn intervals_crystal(logs: [f64], count: u64) -> Vec<Vec<i64>> {
+    let n = logs.len()
+    let seeds: Vec<Vec<i64>> = []
+    for i in 0..n {
+        for step in [1i64, -1] {
+            let seed = Vec.filled<i64>(n, 0)
+            seed[i] = step
+            seeds.push(move seed)
+        }
+    }
+    let chosen: Vec<Vec<i64>> = [Vec.filled<i64>(n, 0)]
+    let frontier = seeds.clone()
+    // The total distance of each frontier point to the chosen intervals.
+    let scores = [intervals_distance(logs, p, chosen[0]) for p in frontier]
+    while chosen.len() < count {
+        let best: u64 = 0
+        let score = std.f64.INFINITY
+        for i in 0..frontier.len() {
+            let d = scores[i]
+            let close = (d - score).abs() <= 1e-8 + 1e-5 * score.abs() && score.is_finite()
+            if d < score || (close && intervals_size(logs, frontier[i]) < intervals_size(logs, frontier[best])) {
+                score = d
+                best = i
+            }
+        }
+        let point = frontier[best].clone()
+        // Keep the order of the rest: it decides ties.
+        let kept: Vec<Vec<i64>> = Vec.with_capacity(frontier.len() + seeds.len())
+        let kept_scores: Vec<f64> = Vec.with_capacity(frontier.len() + seeds.len())
+        for i in 0..frontier.len() {
+            if i == best { continue }
+            kept_scores.push(scores[i] + intervals_distance(logs, frontier[i], point))
+            kept.push(frontier[i].clone())
+        }
+        chosen.push(point.clone())
+        for seed in seeds {
+            let next = [point[k] + seed[k] for k in 0..n]
+            if chosen.contains(next) || kept.contains(next) { continue }
+            let total: f64 = 0.0
+            for c in chosen { total += intervals_distance(logs, next, c) }
+            kept_scores.push(total)
+            kept.push(move next)
+        }
+        frontier = move kept
+        scores = move kept_scores
+    }
+    chosen
+}
+
+priv fn intervals_logs(primes: [u64], bins_per_octave: u64) -> Vec<f64> fails { Error } {
+    if primes.is_empty() && bins_per_octave > 1 {
+        fail Error.Parameter { message: "plimit_intervals needs at least one prime" }
+    }
+    for p in primes {
+        if p < 2 { fail Error.Parameter { message: "$p is not a prime" } }
+    }
+    [p.to_f64().log2() for p in primes]
+}
+
+priv fn intervals_plimit(logs: [f64], points: [Vec<i64>], sort: bool) -> Vec<IntervalsFold> {
+    let sums: Vec<f64> = Vec.with_capacity(points.len())
+    for p in points {
+        let sum: f64 = 0.0
+        for i in 0..logs.len() { sum += p[i].to_f64() * logs[i] }
+        sums.push(sum)
+    }
+    intervals_fold(sums, sort)
+}
+
+/// Just-intonation ratios in [1, 2) built from the odd `primes` by harmonic crystal growth, in ascending
+/// order or, without `sort`, in growth order.
+pub fn plimit_intervals(primes: [u64], bins_per_octave: u64 = 12, sort: bool = true) -> Vec<f64> fails { Error } {
+    let logs = intervals_logs(primes, bins_per_octave)?
+    let points = intervals_crystal(logs, bins_per_octave)
+    [f.log.exp2() for f in intervals_plimit(logs, points, sort)]
+}
+
+/// The intervals of `plimit_intervals` as `(prime, exponent)` pairs, 2 first and zero exponents left out
+/// (Python's `return_factors=True`).
+pub fn plimit_factors(primes: [u64], bins_per_octave: u64 = 12, sort: bool = true) -> Vec<Vec<(u64, i64)>> fails { Error } {
+    let logs = intervals_logs(primes, bins_per_octave)?
+    let points = intervals_crystal(logs, bins_per_octave)
+    let out: Vec<Vec<(u64, i64)>> = Vec.with_capacity(points.len())
+    for f in intervals_plimit(logs, points, sort) {
+        let factors: Vec<(u64, i64)> = []
+        if f.pow2 != 0 { factors.push((2, f.pow2)) }
+        for i in 0..primes.len() {
+            let e = points[f.index][i]
+            if e != 0 { factors.push((primes[i], e)) }
+        }
+        out.push(move factors)
+    }
+    out
+}
+
+/// The prime factorization, as `(prime, exponent)` pairs, of the just interval equal to `ratio` once
+/// folded into [1, 2) and rounded to 6 decimals. `None` when librosa's interval table lacks it.
+pub fn interval_factors(ratio: f64) -> Option<Vec<(u64, i64)>> {
+    let folded = ratio * (-ratio.log2().floor()).exp2()
+    if !folded.is_finite() { return .None }
+    let key = (folded * 1e6).round_ties_even().to_i64()
+    let lo: u64 = 0
+    let hi: u64 = INTERVALS_TABLE.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if INTERVALS_TABLE[mid][0].to_i64() < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == INTERVALS_TABLE.len() || INTERVALS_TABLE[lo][0].to_i64() != key { return .None }
+    let out: Vec<(u64, i64)> = []
+    for i in 0..INTERVALS_PRIMES.len() {
+        let e = INTERVALS_TABLE[lo][i + 1]
+        if e != 0 { out.push((INTERVALS_PRIMES[i], e.to_i64())) }
+    }
+    .Some(out)
+}
+
+priv const INTERVALS_PRIMES: [u64; 9] = [2, 3, 5, 7, 11, 13, 17, 19, 23]
+
+/// librosa's `intervals.msgpack`: a ratio in millionths, then its exponents of `INTERVALS_PRIMES`.
+priv const INTERVALS_TABLE: [[i32; 10]; 333] = [
+    [1000000, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1002090, -84, 53, 0, 0, 0, 0, 0, 0, 0],
+    [1003922, 8, -1, -1, 0, 0, 0, -1, 0, 0],
+    [1012500, -4, 4, -1, 0, 0, 0, 0, 0, 0],
+    [1013643, -19, 12, 0, 0, 0, 0, 0, 0, 0],
+    [1015625, -6, 0, 1, 0, 0, 1, 0, 0, 0],
+    [1015762, -103, 65, 0, 0, 0, 0, 0, 0, 0],
+    [1015873, 6, -2, 0, -1, 0, 0, 0, 0, 0],
+    [1020833, -4, -1, 0, 2, 0, 0, 0, 0, 0],
+    [1024000, 7, 0, -3, 0, 0, 0, 0, 0, 0],
+    [1025329, 46, -29, 0, 0, 0, 0, 0, 0, 0],
+    [1025391, -9, 1, 2, 1, 0, 0, 0, 0, 0],
+    [1025641, 3, -1, 1, 0, 0, -1, 0, 0, 0],
+    [1027473, -38, 24, 0, 0, 0, 0, 0, 0, 0],
+    [1028571, 2, 2, -1, -1, 0, 0, 0, 0, 0],
+    [1031250, -5, 1, 0, 0, 1, 0, 0, 0, 0],
+    [1037037, 2, -3, 0, 1, 0, 0, 0, 0, 0],
+    [1039318, 27, -17, 0, 0, 0, 0, 0, 0, 0],
+    [1041491, -57, 36, 0, 0, 0, 0, 0, 0, 0],
+    [1041667, -3, -1, 2, 0, 0, 0, 0, 0, 0],
+    [1043478, 3, 1, 0, 0, 0, 0, 0, 0, -1],
+    [1047619, 1, -1, 0, -1, 1, 0, 0, 0, 0],
+    [1050000, -2, 1, -1, 1, 0, 0, 0, 0, 0],
+    [1052632, 2, 0, 1, 0, 0, 0, 0, -1, 0],
+    [1053498, 8, -5, 0, 0, 0, 0, 0, 0, 0],
+    [1054687, -7, 3, 1, 0, 0, 0, 0, 0, 0],
+    [1054945, 5, 1, 0, -1, 0, -1, 0, 0, 0],
+    [1055700, -76, 48, 0, 0, 0, 0, 0, 0, 0],
+    [1058824, 1, 2, 0, 0, 0, 0, -1, 0, 0],
+    [1062500, -4, 0, 0, 0, 0, 0, 1, 0, 0],
+    [1066406, -8, 1, 0, 1, 0, 1, 0, 0, 0],
+    [1066667, 4, -1, -1, 0, 0, 0, 0, 0, 0],
+    [1067871, -11, 7, 0, 0, 0, 0, 0, 0, 0],
+    [1070103, -95, 60, 0, 0, 0, 0, 0, 0, 0],
+    [1071429, -1, 1, 1, -1, 0, 0, 0, 0, 0],
+    [1075630, 7, 0, 0, -1, 0, 0, -1, 0, 0],
+    [1076923, 1, 0, 0, 1, 0, -1, 0, 0, 0],
+    [1078125, -6, 1, 0, 0, 0, 0, 0, 0, 1],
+    [1080000, 0, 3, -2, 0, 0, 0, 0, 0, 0],
+    [1082440, -30, 19, 0, 0, 0, 0, 0, 0, 0],
+    [1083333, -2, -1, 0, 0, 0, 1, 0, 0, 0],
+    [1090909, 2, 1, 0, 0, -1, 0, 0, 0, 0],
+    [1093750, -5, 0, 1, 1, 0, 0, 0, 0, 0],
+    [1094017, 7, -2, 0, 0, 0, -1, 0, 0, 0],
+    [1094920, 35, -22, 0, 0, 0, 0, 0, 0, 0],
+    [1097208, -49, 31, 0, 0, 0, 0, 0, 0, 0],
+    [1098633, -10, 2, 3, 0, 0, 0, 0, 0, 0],
+    [1100000, -1, 0, -1, 0, 1, 0, 0, 0, 0],
+    [1108225, 8, -1, 0, -1, -1, 0, 0, 0, 0],
+    [1109858, 16, -10, 0, 0, 0, 0, 0, 0, 0],
+    [1111111, 1, -2, 1, 0, 0, 0, 0, 0, 0],
+    [1112178, -68, 43, 0, 0, 0, 0, 0, 0, 0],
+    [1112366, -14, 6, 2, 0, 0, 0, 0, 0, 0],
+    [1120000, 2, 0, -2, 1, 0, 0, 0, 0, 0],
+    [1122807, 6, -1, 0, 0, 0, 0, 0, -1, 0],
+    [1125000, -3, 2, 0, 0, 0, 0, 0, 0, 0],
+    [1127352, -87, 55, 0, 0, 0, 0, 0, 0, 0],
+    [1129412, 5, 1, -1, 0, 0, 0, -1, 0, 0],
+    [1133333, 0, -1, -1, 0, 0, 0, 1, 0, 0],
+    [1137778, 8, -2, -2, 0, 0, 0, 0, 0, 0],
+    [1139062, -7, 6, -1, 0, 0, 0, 0, 0, 0],
+    [1140349, -22, 14, 0, 0, 0, 0, 0, 0, 0],
+    [1142732, -106, 67, 0, 0, 0, 0, 0, 0, 0],
+    [1142857, 3, 0, 0, -1, 0, 0, 0, 0, 0],
+    [1145833, -4, -1, 1, 0, 1, 0, 0, 0, 0],
+    [1148438, -7, 1, 0, 2, 0, 0, 0, 0, 0],
+    [1152000, 4, 2, -3, 0, 0, 0, 0, 0, 0],
+    [1153496, 43, -27, 0, 0, 0, 0, 0, 0, 0],
+    [1153846, 0, 1, 1, 0, 0, -1, 0, 0, 0],
+    [1155907, -41, 26, 0, 0, 0, 0, 0, 0, 0],
+    [1157407, -2, -3, 3, 0, 0, 0, 0, 0, 0],
+    [1163636, 6, 0, -1, 0, -1, 0, 0, 0, 0],
+    [1166667, -1, -1, 0, 1, 0, 0, 0, 0, 0],
+    [1169233, 24, -15, 0, 0, 0, 0, 0, 0, 0],
+    [1171677, -60, 38, 0, 0, 0, 0, 0, 0, 0],
+    [1171875, -6, 1, 2, 0, 0, 0, 0, 0, 0],
+    [1176471, 2, 0, 1, 0, 0, 0, -1, 0, 0],
+    [1178571, -2, 1, 0, -1, 1, 0, 0, 0, 0],
+    [1185185, 5, -3, 0, 0, 0, 0, 0, 0, 0],
+    [1186523, -10, 5, 1, 0, 0, 0, 0, 0, 0],
+    [1187500, -4, 0, 0, 0, 0, 0, 0, 1, 0],
+    [1187663, -79, 50, 0, 0, 0, 0, 0, 0, 0],
+    [1190476, 0, -1, 2, -1, 0, 0, 0, 0, 0],
+    [1195312, -7, 2, 0, 0, 0, 0, 1, 0, 0],
+    [1200000, 1, 1, -1, 0, 0, 0, 0, 0, 0],
+    [1201355, -14, 9, 0, 0, 0, 0, 0, 0, 0],
+    [1203125, -6, 0, 0, 1, 1, 0, 0, 0, 0],
+    [1203866, -98, 62, 0, 0, 0, 0, 0, 0, 0],
+    [1212121, 3, -1, 1, 0, -1, 0, 0, 0, 0],
+    [1214286, -1, 0, 0, -1, 0, 0, 1, 0, 0],
+    [1215000, -3, 5, -2, 0, 0, 0, 0, 0, 0],
+    [1215205, 51, -32, 0, 0, 0, 0, 0, 0, 0],
+    [1217745, -33, 21, 0, 0, 0, 0, 0, 0, 0],
+    [1218750, -5, 1, 0, 0, 0, 1, 0, 0, 0],
+    [1219048, 7, -1, -1, -1, 0, 0, 0, 0, 0],
+    [1220703, -9, 0, 4, 0, 0, 0, 0, 0, 0],
+    [1222222, 0, -2, 0, 0, 1, 0, 0, 0, 0],
+    [1225000, -3, 0, -1, 2, 0, 0, 0, 0, 0],
+    [1230469, -8, 2, 1, 1, 0, 0, 0, 0, 0],
+    [1230769, 4, 0, 0, 0, 0, -1, 0, 0, 0],
+    [1231785, 32, -20, 0, 0, 0, 0, 0, 0, 0],
+    [1234359, -52, 33, 0, 0, 0, 0, 0, 0, 0],
+    [1234568, 2, -4, 2, 0, 0, 0, 0, 0, 0],
+    [1235962, -13, 4, 3, 0, 0, 0, 0, 0, 0],
+    [1238095, 1, -1, 0, -1, 0, 1, 0, 0, 0],
+    [1244444, 3, -2, -1, 1, 0, 0, 0, 0, 0],
+    [1246753, 5, 1, 0, -1, -1, 0, 0, 0, 0],
+    [1248590, 13, -8, 0, 0, 0, 0, 0, 0, 0],
+    [1250000, -2, 0, 1, 0, 0, 0, 0, 0, 0],
+    [1251200, -71, 45, 0, 0, 0, 0, 0, 0, 0],
+    [1254902, 6, -1, 0, 0, 0, 0, -1, 0, 0],
+    [1263158, 3, 1, 0, 0, 0, 0, 0, -1, 0],
+    [1264198, 9, -4, -1, 0, 0, 0, 0, 0, 0],
+    [1265625, -6, 4, 0, 0, 0, 0, 0, 0, 0],
+    [1268271, -90, 57, 0, 0, 0, 0, 0, 0, 0],
+    [1269841, 4, -2, 1, -1, 0, 0, 0, 0, 0],
+    [1272727, 1, 0, 0, 1, -1, 0, 0, 0, 0],
+    [1275000, -3, 1, -1, 0, 0, 0, 1, 0, 0],
+    [1276042, -6, -1, 1, 2, 0, 0, 0, 0, 0],
+    [1280000, 5, 0, -2, 0, 0, 0, 0, 0, 0],
+    [1282892, -25, 16, 0, 0, 0, 0, 0, 0, 0],
+    [1285574, -109, 69, 0, 0, 0, 0, 0, 0, 0],
+    [1285714, 0, 2, 0, -1, 0, 0, 0, 0, 0],
+    [1289062, -7, 1, 1, 0, 1, 0, 0, 0, 0],
+    [1292929, 7, -2, 0, 0, -1, 0, 0, 0, 0],
+    [1296000, 1, 4, -3, 0, 0, 0, 0, 0, 0],
+    [1297683, 40, -25, 0, 0, 0, 0, 0, 0, 0],
+    [1300000, -1, 0, -1, 0, 0, 1, 0, 0, 0],
+    [1300395, -44, 28, 0, 0, 0, 0, 0, 0, 0],
+    [1302083, -5, -1, 3, 0, 0, 0, 0, 0, 0],
+    [1306122, 6, 0, 0, -2, 0, 0, 0, 0, 0],
+    [1312500, -4, 1, 0, 1, 0, 0, 0, 0, 0],
+    [1312821, 8, -1, -1, 0, 0, -1, 0, 0, 0],
+    [1315387, 21, -13, 0, 0, 0, 0, 0, 0, 0],
+    [1318137, -63, 40, 0, 0, 0, 0, 0, 0, 0],
+    [1318359, -9, 3, 2, 0, 0, 0, 0, 0, 0],
+    [1328125, -6, 0, 1, 0, 0, 0, 1, 0, 0],
+    [1333333, 2, -1, 0, 0, 0, 0, 0, 0, 0],
+    [1336120, -82, 52, 0, 0, 0, 0, 0, 0, 0],
+    [1347368, 7, 0, -1, 0, 0, 0, 0, -1, 0],
+    [1350000, -2, 3, -1, 0, 0, 0, 0, 0, 0],
+    [1351524, -17, 11, 0, 0, 0, 0, 0, 0, 0],
+    [1354167, -4, -1, 1, 0, 0, 1, 0, 0, 0],
+    [1354349, -101, 64, 0, 0, 0, 0, 0, 0, 0],
+    [1354497, 8, -3, 0, -1, 0, 0, 0, 0, 0],
+    [1361111, -2, -2, 0, 2, 0, 0, 0, 0, 0],
+    [1363636, 0, 1, 1, 0, -1, 0, 0, 0, 0],
+    [1365333, 9, -1, -3, 0, 0, 0, 0, 0, 0],
+    [1367106, 48, -30, 0, 0, 0, 0, 0, 0, 0],
+    [1367187, -7, 0, 2, 1, 0, 0, 0, 0, 0],
+    [1369964, -36, 23, 0, 0, 0, 0, 0, 0, 0],
+    [1371429, 4, 1, -1, -1, 0, 0, 0, 0, 0],
+    [1373291, -12, 2, 4, 0, 0, 0, 0, 0, 0],
+    [1375000, -3, 0, 0, 0, 1, 0, 0, 0, 0],
+    [1384615, 1, 2, 0, 0, 0, -1, 0, 0, 0],
+    [1385758, 29, -18, 0, 0, 0, 0, 0, 0, 0],
+    [1388654, -55, 35, 0, 0, 0, 0, 0, 0, 0],
+    [1388889, -1, -2, 2, 0, 0, 0, 0, 0, 0],
+    [1391304, 5, 0, 0, 0, 0, 0, 0, 0, -1],
+    [1392857, -2, 1, 0, -1, 0, 1, 0, 0, 0],
+    [1400000, 0, 0, -1, 1, 0, 0, 0, 0, 0],
+    [1404664, 10, -6, 0, 0, 0, 0, 0, 0, 0],
+    [1406250, -5, 2, 1, 0, 0, 0, 0, 0, 0],
+    [1406593, 7, 0, 0, -1, 0, -1, 0, 0, 0],
+    [1407600, -74, 47, 0, 0, 0, 0, 0, 0, 0],
+    [1411765, 3, 1, 0, 0, 0, 0, -1, 0, 0],
+    [1416667, -2, -1, 0, 0, 0, 0, 1, 0, 0],
+    [1421875, -6, 0, 0, 1, 0, 1, 0, 0, 0],
+    [1422222, 6, -2, -1, 0, 0, 0, 0, 0, 0],
+    [1423828, -9, 6, 0, 0, 0, 0, 0, 0, 0],
+    [1426804, -93, 59, 0, 0, 0, 0, 0, 0, 0],
+    [1428571, 1, 0, 1, -1, 0, 0, 0, 0, 0],
+    [1435547, -9, 1, 1, 2, 0, 0, 0, 0, 0],
+    [1435897, 3, -1, 0, 1, 0, -1, 0, 0, 0],
+    [1437500, -4, 0, 0, 0, 0, 0, 0, 0, 1],
+    [1440000, 2, 2, -2, 0, 0, 0, 0, 0, 0],
+    [1443254, -28, 18, 0, 0, 0, 0, 0, 0, 0],
+    [1444444, 0, -2, 0, 0, 0, 1, 0, 0, 0],
+    [1446271, -112, 71, 0, 0, 0, 0, 0, 0, 0],
+    [1454545, 4, 0, 0, 0, -1, 0, 0, 0, 0],
+    [1458333, -3, -1, 1, 1, 0, 0, 0, 0, 0],
+    [1459893, 37, -23, 0, 0, 0, 0, 0, 0, 0],
+    [1462857, 8, 0, -2, -1, 0, 0, 0, 0, 0],
+    [1462944, -47, 30, 0, 0, 0, 0, 0, 0, 0],
+    [1464844, -8, 1, 3, 0, 0, 0, 0, 0, 0],
+    [1466667, 1, -1, -1, 0, 1, 0, 0, 0, 0],
+    [1476562, -7, 3, 0, 1, 0, 0, 0, 0, 0],
+    [1476923, 5, 1, -1, 0, 0, -1, 0, 0, 0],
+    [1479811, 18, -11, 0, 0, 0, 0, 0, 0, 0],
+    [1481481, 3, -3, 1, 0, 0, 0, 0, 0, 0],
+    [1482904, -66, 42, 0, 0, 0, 0, 0, 0, 0],
+    [1483154, -12, 5, 2, 0, 0, 0, 0, 0, 0],
+    [1484375, -6, 0, 1, 0, 0, 0, 0, 1, 0],
+    [1493333, 4, -1, -2, 1, 0, 0, 0, 0, 0],
+    [1500000, -1, 1, 0, 0, 0, 0, 0, 0, 0],
+    [1503135, -85, 54, 0, 0, 0, 0, 0, 0, 0],
+    [1505882, 7, 0, -1, 0, 0, 0, -1, 0, 0],
+    [1517037, 10, -3, -2, 0, 0, 0, 0, 0, 0],
+    [1518750, -5, 5, -1, 0, 0, 0, 0, 0, 0],
+    [1520465, -20, 13, 0, 0, 0, 0, 0, 0, 0],
+    [1523437, -7, 1, 1, 0, 0, 1, 0, 0, 0],
+    [1523643, -104, 66, 0, 0, 0, 0, 0, 0, 0],
+    [1523810, 5, -1, 0, -1, 0, 0, 0, 0, 0],
+    [1531250, -5, 0, 0, 2, 0, 0, 0, 0, 0],
+    [1536000, 6, 1, -3, 0, 0, 0, 0, 0, 0],
+    [1537994, 45, -28, 0, 0, 0, 0, 0, 0, 0],
+    [1538462, 2, 0, 1, 0, 0, -1, 0, 0, 0],
+    [1541209, -39, 25, 0, 0, 0, 0, 0, 0, 0],
+    [1546875, -6, 2, 0, 0, 1, 0, 0, 0, 0],
+    [1551515, 8, -1, -1, 0, -1, 0, 0, 0, 0],
+    [1555556, 1, -2, 0, 1, 0, 0, 0, 0, 0],
+    [1558977, 26, -16, 0, 0, 0, 0, 0, 0, 0],
+    [1562236, -58, 37, 0, 0, 0, 0, 0, 0, 0],
+    [1562500, -4, 0, 2, 0, 0, 0, 0, 0, 0],
+    [1568627, 4, -1, 1, 0, 0, 0, -1, 0, 0],
+    [1571429, 0, 0, 0, -1, 1, 0, 0, 0, 0],
+    [1575000, -3, 2, -1, 1, 0, 0, 0, 0, 0],
+    [1580247, 7, -4, 0, 0, 0, 0, 0, 0, 0],
+    [1582031, -8, 4, 1, 0, 0, 0, 0, 0, 0],
+    [1583333, -2, -1, 0, 0, 0, 0, 0, 1, 0],
+    [1583550, -77, 49, 0, 0, 0, 0, 0, 0, 0],
+    [1593750, -5, 1, 0, 0, 0, 0, 1, 0, 0],
+    [1600000, 3, 0, -1, 0, 0, 0, 0, 0, 0],
+    [1601807, -12, 8, 0, 0, 0, 0, 0, 0, 0],
+    [1604167, -4, -1, 0, 1, 1, 0, 0, 0, 0],
+    [1605155, -96, 61, 0, 0, 0, 0, 0, 0, 0],
+    [1607143, -2, 2, 1, -1, 0, 0, 0, 0, 0],
+    [1615385, 0, 1, 0, 1, 0, -1, 0, 0, 0],
+    [1620000, -1, 4, -2, 0, 0, 0, 0, 0, 0],
+    [1620274, 53, -33, 0, 0, 0, 0, 0, 0, 0],
+    [1623661, -31, 20, 0, 0, 0, 0, 0, 0, 0],
+    [1625000, -3, 0, 0, 0, 0, 1, 0, 0, 0],
+    [1625397, 9, -2, -1, -1, 0, 0, 0, 0, 0],
+    [1627604, -7, -1, 4, 0, 0, 0, 0, 0, 0],
+    [1633333, -1, -1, -1, 2, 0, 0, 0, 0, 0],
+    [1636364, 1, 2, 0, 0, -1, 0, 0, 0, 0],
+    [1640625, -6, 1, 1, 1, 0, 0, 0, 0, 0],
+    [1641026, 6, -1, 0, 0, 0, -1, 0, 0, 0],
+    [1642379, 34, -21, 0, 0, 0, 0, 0, 0, 0],
+    [1645813, -50, 32, 0, 0, 0, 0, 0, 0, 0],
+    [1647059, 2, 0, 0, 1, 0, 0, -1, 0, 0],
+    [1647949, -11, 3, 3, 0, 0, 0, 0, 0, 0],
+    [1650000, -2, 1, -1, 0, 1, 0, 0, 0, 0],
+    [1662338, 7, 0, 0, -1, -1, 0, 0, 0, 0],
+    [1664787, 15, -9, 0, 0, 0, 0, 0, 0, 0],
+    [1666667, 0, -1, 1, 0, 0, 0, 0, 0, 0],
+    [1668267, -69, 44, 0, 0, 0, 0, 0, 0, 0],
+    [1673203, 8, -2, 0, 0, 0, 0, -1, 0, 0],
+    [1680000, 1, 1, -2, 1, 0, 0, 0, 0, 0],
+    [1684211, 5, 0, 0, 0, 0, 0, 0, -1, 0],
+    [1687500, -4, 3, 0, 0, 0, 0, 0, 0, 0],
+    [1691027, -88, 56, 0, 0, 0, 0, 0, 0, 0],
+    [1696970, 3, -1, 0, 1, -1, 0, 0, 0, 0],
+    [1700000, -1, 0, -1, 0, 0, 0, 1, 0, 0],
+    [1706667, 7, -1, -2, 0, 0, 0, 0, 0, 0],
+    [1710523, -23, 15, 0, 0, 0, 0, 0, 0, 0],
+    [1714099, -107, 68, 0, 0, 0, 0, 0, 0, 0],
+    [1714286, 2, 1, 0, -1, 0, 0, 0, 0, 0],
+    [1718750, -5, 0, 1, 0, 1, 0, 0, 0, 0],
+    [1722656, -8, 2, 0, 2, 0, 0, 0, 0, 0],
+    [1728000, 3, 3, -3, 0, 0, 0, 0, 0, 0],
+    [1730243, 42, -26, 0, 0, 0, 0, 0, 0, 0],
+    [1733333, 1, -1, -1, 0, 0, 1, 0, 0, 0],
+    [1733860, -42, 27, 0, 0, 0, 0, 0, 0, 0],
+    [1736111, -3, -2, 3, 0, 0, 0, 0, 0, 0],
+    [1741497, 8, -1, 0, -2, 0, 0, 0, 0, 0],
+    [1745455, 5, 1, -1, 0, -1, 0, 0, 0, 0],
+    [1750000, -2, 0, 0, 1, 0, 0, 0, 0, 0],
+    [1753850, 23, -14, 0, 0, 0, 0, 0, 0, 0],
+    [1757516, -61, 39, 0, 0, 0, 0, 0, 0, 0],
+    [1757812, -7, 2, 2, 0, 0, 0, 0, 0, 0],
+    [1764706, 1, 1, 1, 0, 0, 0, -1, 0, 0],
+    [1770833, -4, -1, 1, 0, 0, 0, 1, 0, 0],
+    [1777778, 4, -2, 0, 0, 0, 0, 0, 0, 0],
+    [1779785, -11, 6, 1, 0, 0, 0, 0, 0, 0],
+    [1781250, -5, 1, 0, 0, 0, 0, 0, 1, 0],
+    [1781494, -80, 51, 0, 0, 0, 0, 0, 0, 0],
+    [1785714, -1, 0, 2, -1, 0, 0, 0, 0, 0],
+    [1800000, 0, 2, -1, 0, 0, 0, 0, 0, 0],
+    [1802032, -15, 10, 0, 0, 0, 0, 0, 0, 0],
+    [1804688, -7, 1, 0, 1, 1, 0, 0, 0, 0],
+    [1805799, -99, 63, 0, 0, 0, 0, 0, 0, 0],
+    [1818182, 2, 0, 1, 0, -1, 0, 0, 0, 0],
+    [1820444, 11, -2, -3, 0, 0, 0, 0, 0, 0],
+    [1822808, 50, -31, 0, 0, 0, 0, 0, 0, 0],
+    [1822917, -5, -1, 2, 1, 0, 0, 0, 0, 0],
+    [1826618, -34, 22, 0, 0, 0, 0, 0, 0, 0],
+    [1828125, -6, 2, 0, 0, 0, 1, 0, 0, 0],
+    [1828571, 6, 0, -1, -1, 0, 0, 0, 0, 0],
+    [1831055, -10, 1, 4, 0, 0, 0, 0, 0, 0],
+    [1833333, -1, -1, 0, 0, 1, 0, 0, 0, 0],
+    [1837500, -4, 1, -1, 2, 0, 0, 0, 0, 0],
+    [1846154, 3, 1, 0, 0, 0, -1, 0, 0, 0],
+    [1847677, 31, -19, 0, 0, 0, 0, 0, 0, 0],
+    [1851539, -53, 34, 0, 0, 0, 0, 0, 0, 0],
+    [1851852, 1, -3, 2, 0, 0, 0, 0, 0, 0],
+    [1855072, 7, -1, 0, 0, 0, 0, 0, 0, -1],
+    [1857143, 0, 0, 0, -1, 0, 1, 0, 0, 0],
+    [1859375, -6, 0, 0, 1, 0, 0, 1, 0, 0],
+    [1866667, 2, -1, -1, 1, 0, 0, 0, 0, 0],
+    [1872885, 12, -7, 0, 0, 0, 0, 0, 0, 0],
+    [1875000, -3, 1, 1, 0, 0, 0, 0, 0, 0],
+    [1875458, 9, -1, 0, -1, 0, -1, 0, 0, 0],
+    [1876800, -72, 46, 0, 0, 0, 0, 0, 0, 0],
+    [1882353, 5, 0, 0, 0, 0, 0, -1, 0, 0],
+    [1888889, 0, -2, 0, 0, 0, 0, 1, 0, 0],
+    [1895833, -4, -1, 0, 1, 0, 1, 0, 0, 0],
+    [1896296, 8, -3, -1, 0, 0, 0, 0, 0, 0],
+    [1898437, -7, 5, 0, 0, 0, 0, 0, 0, 0],
+    [1900000, -1, 0, -1, 0, 0, 0, 0, 1, 0],
+    [1902406, -91, 58, 0, 0, 0, 0, 0, 0, 0],
+    [1904762, 3, -1, 1, -1, 0, 0, 0, 0, 0],
+    [1909091, 0, 1, 0, 1, -1, 0, 0, 0, 0],
+    [1914062, -7, 0, 1, 2, 0, 0, 0, 0, 0],
+    [1916667, -2, -1, 0, 0, 0, 0, 0, 0, 1],
+    [1920000, 4, 1, -2, 0, 0, 0, 0, 0, 0],
+    [1924338, -26, 17, 0, 0, 0, 0, 0, 0, 0],
+    [1928361, -110, 70, 0, 0, 0, 0, 0, 0, 0],
+    [1928571, -1, 3, 0, -1, 0, 0, 0, 0, 0],
+    [1939394, 6, -1, 0, 0, -1, 0, 0, 0, 0],
+    [1944444, -1, -2, 1, 1, 0, 0, 0, 0, 0],
+    [1946524, 39, -24, 0, 0, 0, 0, 0, 0, 0],
+    [1950000, -2, 1, -1, 0, 0, 1, 0, 0, 0],
+    [1950593, -45, 29, 0, 0, 0, 0, 0, 0, 0],
+    [1953125, -6, 0, 3, 0, 0, 0, 0, 0, 0],
+    [1959184, 5, 1, 0, -2, 0, 0, 0, 0, 0],
+    [1968750, -5, 2, 0, 1, 0, 0, 0, 0, 0],
+    [1969231, 7, 0, -1, 0, 0, -1, 0, 0, 0],
+    [1973081, 20, -12, 0, 0, 0, 0, 0, 0, 0],
+    [1975309, 5, -4, 1, 0, 0, 0, 0, 0, 0],
+    [1977205, -64, 41, 0, 0, 0, 0, 0, 0, 0],
+    [1977539, -10, 4, 2, 0, 0, 0, 0, 0, 0],
+    [1992187, -7, 1, 1, 0, 0, 0, 1, 0, 0],
+]
