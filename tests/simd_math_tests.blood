@@ -231,7 +231,8 @@ test "cosine transforms do not depend on how lines are grouped" {
             for r in 0..rows { for c in 0..inner {
                 let line = librosa.Array.from_vec([x.data[(r * 12 + i) * inner + c] for i in 0..12])
                 let one = librosa.signal.dct(line, .{ dct_type: kind, norm: .Ortho, n: .Some(10) })?
-                for i in 0..10 { assert all.data[(r * 10 + i) * inner + c] == one.data[i] }
+                // A line on its own is transformed without vectors, which rounds differently.
+                for i in 0..10 { assert (all.data[(r * 10 + i) * inner + c] - one.data[i]).abs() < 1e-14 }
             } }
         }
     }
