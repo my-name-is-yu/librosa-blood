@@ -191,7 +191,7 @@ priv fn spectrum_to_db(
     // Logarithms keep the order, so the peaks are known before the first one is taken.
     let tops: Vec<f64> = if runs { [c.top(xs[g * size..(g + 1) * size]) for g in 0..count] } else { [] }
     let base = [c.level(v) for v in spectrum_references(s, c, ref, groups, tops)?]
-    let (out, cols): (Vec<f64>, u64) = (Vec.with_capacity(s.len() + 4), s.cols())
+    let (out, cols): (Vec<f64>, u64) = (Vec.with_capacity(s.len() + 8), s.cols())
     if runs {
         let by_row = !weights.is_empty() && s.len() > 0 && size % cols == 0
         for g in 0..count {
