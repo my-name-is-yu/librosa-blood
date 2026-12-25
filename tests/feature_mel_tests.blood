@@ -26,6 +26,8 @@ test "melspectrogram matches librosa" {
             power: 1.0, n_mels: 12, fmin: 100.0, fmax: .Some(3000.0), htk: true, norm: .None
         }
         assert feature_diff(librosa.feature.melspectrogram(.Audio(y), odd)?, "mel_odd")? == ""
+        let padded = librosa.feature.MelspectrogramOptions { hop_length: 500, pad_mode: .Reflect, ..feature_small_mel() }
+        assert feature_diff(librosa.feature.melspectrogram(.Audio(y), padded)?, "mel_pad")? == ""
         let left = librosa.Array.from_slice(y.row(0))
         assert feature_diff(librosa.feature.melspectrogram(.Audio(left))?, "mel_default")? == ""
 
