@@ -1,0 +1,317 @@
+/// Beat tracking.
+namespace librosa.beat
+
+priv fn beat_bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// The tempo that `beat_track` follows.
+pub enum Bpm {
+    /// Estimate one tempo per channel from the onset envelope.
+    Estimate
+    Fixed(f64)
+    /// One value per channel, of shape `(..)` or `(.., 1)`, or one per frame, in the shape of the envelope.
+    /// Axes of size 1 stand for any size.
+    Varying(librosa.Array)
+}
+
+pub struct TrackOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// The most likely tempo a priori.
+    pub start_bpm: f64 = 120.0
+    /// How closely the beats follow the tempo. Rounded to single precision, as in Python.
+    pub tightness: f64 = 100.0
+    /// Drop beats with weak onsets at both ends.
+    pub trim: bool = true
+    pub bpm: Bpm = .Estimate
+    /// A distribution over the tempo that replaces `start_bpm`.
+    pub prior: Option<librosa.feature.TempoPrior> = .None
+    /// The unit of `Beats.beats`.
+    pub units: librosa.onset.Units = .Frames
+}
+
+pub struct Beats {
+    /// Beats per minute: an estimate of shape `(1)` or the given value. Without onsets, 0.
+    pub tempo: librosa.Array
+    /// The frame index of each beat.
+    pub frames: Vec<u64>
+    /// The position of each beat in `TrackOptions.units`.
+    pub beats: Vec<f64>
+}
+
+pub struct DenseBeats {
+    /// Beats per minute: estimates of shape `(.., 1)` or the given values. Without onsets, 0 for each channel.
+    pub tempo: librosa.Array
+    /// 1 at every frame with a beat and 0 elsewhere, in the shape of the envelope.
+    pub beats: librosa.Array
+}
+
+/// The tempo and the beats of a single-channel signal or onset envelope.
+///
+/// Where two sequences of beats score the same up to rounding, as can happen with perfectly regular impulses,
+/// Python may choose the other one.
+///
+/// The envelope must have at least as many frames as two beats, plus one, unless the tempo is given per frame.
+pub fn beat_track(
+    source: librosa.onset.EnvelopeSource, options: TrackOptions = .{}
+) -> Beats fails { librosa.Error } {
+    let env = beat_envelope(source, options.sr, options.hop_length)?
+    if env.ndim() != 1 { fail beat_bad("beat_track does not support ${env.ndim()}-dimensional inputs; use beat_track_dense") }
+    let DenseBeats { tempo, beats } = beat_run(env, options)?
+    let frames: Vec<u64> = [i for i in 0..beats.len() if beats.data[i] != 0.0]
+    let placed = options.units.convert(frames, options.hop_length, options.sr)
+    Beats { tempo: move tempo, frames: move frames, beats: move placed }
+}
+
+/// `beat_track` for any number of channels, with beats marked per frame (Python's `sparse=False`).
+/// `options.units` has no effect.
+pub fn beat_track_dense(
+    source: librosa.onset.EnvelopeSource, options: TrackOptions = .{}
+) -> DenseBeats fails { librosa.Error } {
+    beat_run(beat_envelope(source, options.sr, options.hop_length)?, options)?
+}
+
+priv fn beat_envelope(
+    source: librosa.onset.EnvelopeSource, sr: f64, hop_length: u64
+) -> librosa.Array fails { librosa.Error } {
+    if !(sr > 0.0 && sr.is_finite()) { fail beat_bad("sr=$sr must be positive") }
+    if hop_length == 0 { fail beat_bad("hop_length=0 must be a positive integer") }
+    match source {
+        .Audio(y) => librosa.onset.onset_strength(.Audio(y), .{ sr, hop_length, aggregate: .Some(.Median) })?
+        .Envelope(e) => {
+            if e.ndim() == 0 { fail beat_bad("the onset envelope must have a time axis") }
+            e.to_owned()
+        }
+    }
+}
+
+priv fn beat_run(env: librosa.Array, o: TrackOptions) -> DenseBeats fails { librosa.Error } {
+    let lead = env.shape.view_of()[..env.ndim() - 1].to_vec()
+    if env.data.all({ x => x == 0.0 }) {
+        return DenseBeats { tempo: librosa.Array.zeros(move lead), beats: librosa.Array.zeros(env.shape.clone()) }
+    }
+    let bpm = match o.bpm {
+        .Estimate => librosa.feature.tempo(.Envelope(env), .{
+            sr: o.sr, hop_length: o.hop_length, start_bpm: o.start_bpm, prior: o.prior
+        })?
+        .Fixed(b) => librosa.Array.new([], [b])
+        .Varying(b) => b.clone()
+    }
+    if bpm.ndim() > env.ndim() { fail beat_bad("bpm has more axes than the onset envelope") }
+    if !bpm.data.all({ b => b > 0.0 }) { fail beat_bad("bpm must be strictly positive") }
+    if !(o.tightness > 0.0) { fail beat_bad("tightness must be strictly positive") }
+    // The axes of `bpm` are the first ones of the envelope.
+    let spread = bpm.shape.clone()
+    while spread.len() < env.ndim() { spread.push(1) }
+    let n = env.cols()
+    let each = spread[spread.len() - 1]
+    for k in 0..lead.len() {
+        if spread[k] != 1 && spread[k] != lead[k] { fail beat_bad("the shape of bpm does not match that of the onset envelope") }
+    }
+    if each != 1 && each != n { fail beat_bad("the shape of bpm does not match that of the onset envelope") }
+    let row_of = librosa.util.broadcast_indices(spread.view_of()[..lead.len()], lead)
+
+    // The rounded number of frames from beat to beat.
+    let period = [(o.sr / o.hop_length.to_f64() * 60.0 / b).round_ties_even() for b in bpm.data]
+    let tightness = o.tightness.to_f32().to_f64()
+    let beats = librosa.Array.zeros(env.shape.clone())
+    for r in 0..row_of.len() {
+        let periods = period.view_of()[row_of[r] * each..(row_of[r] + 1) * each]
+        let row = beat_channel(env.row(r), periods, tightness, o.trim)?
+        for i in 0..n { beats.data[r * n + i] = row[i] }
+    }
+    DenseBeats { tempo: move bpm, beats: move beats }
+}
+
+/// The beats of one channel: 1 or 0 for each frame. There is one period, or one for each frame.
+priv fn beat_channel(env: [f64], periods: [f64], tightness: f64, trim: bool) -> Vec<f64> fails { librosa.Error } {
+    let n = env.len()
+    if n == 0 { return [] }
+    let score = beat_local_score(beat_scaled(env), periods)?
+    let (link, total) = beat_dynamic(score, periods, tightness)
+    let beats = Vec.filled<f64>(n, 0.0)
+    let at: Option<u64> = .Some(beat_last(total)?)
+    while at is .Some(i) {
+        beats[i] = 1.0
+        at = link[i]
+    }
+    beat_trim(score, mut beats, trim)
+    beats
+}
+
+/// The envelope divided by its standard deviation.
+priv fn beat_scaled(env: [f64]) -> Vec<f64> {
+    let n = env.len().to_f64()
+    let sum = 0.0
+    for x in env { sum += x }
+    let mean = sum / n
+    let acc = 0.0
+    for x in env { acc += (x - mean) * (x - mean) }
+    let scale = (acc / (n - 1.0)).sqrt() + librosa.util.tiny()
+    [x / scale for x in env]
+}
+
+/// The envelope smoothed by a bell that scales with the period.
+priv fn beat_local_score(env: [f64], periods: [f64]) -> Vec<f64> fails { librosa.Error } {
+    let n = env.len()
+    let out = Vec.filled<f64>(n, 0.0)
+    let fixed = periods.len() == 1
+    let window: Vec<f64> = []
+    if fixed {
+        let p = periods[0]
+        // Python fails here too, in the middle of the computation.
+        if !(2.0 * p + 1.0 <= n.to_f64()) { fail beat_bad("$n frames are too few to track beats that are $p frames apart") }
+        for d in 0..p.to_u64() + 1 { window.push(beat_bell(d.to_f64(), p)) }
+    }
+    for i in 0..n {
+        let p = periods[if fixed { 0 } else { i }]
+        let reach = std.num.min(p.to_u64(), n)
+        // With a period for each frame, Python never looks at the first frame.
+        let from = std.num.max(i.saturating_sub(reach), if fixed { 0 } else { 1 })
+        let to = std.num.min(i + reach, n - 1)
+        let sum = 0.0
+        for back in from..to + 1 {
+            let j = from + to - back
+            let d = if j > i { j - i } else { i - j }
+            sum += env[j] * (if fixed { window[d] } else { beat_bell(d.to_f64(), p) })
+        }
+        out[i] = sum
+    }
+    out
+}
+
+priv fn beat_bell(distance: f64, period: f64) -> f64 {
+    let z = distance * 32.0 / period
+    (-0.5 * (z * z)).exp()
+}
+
+/// For each frame, the beat before it on the best path that ends there, and the score of that path.
+priv fn beat_dynamic(score: [f64], periods: [f64], tightness: f64) -> (Vec<Option<u64>>, Vec<f64>) {
+    let n = score.len()
+    let threshold = 0.01 * librosa.Array.from_slice(score).max()
+    let link = Vec.filled<Option<u64>>(n, .None)
+    let total: Vec<f64> = Vec.with_capacity(n)
+    let logs = [k.to_f64().ln() for k in 0..n + 1]
+    let started = false
+    for i in 0..n {
+        let p = periods[if periods.len() == 1 { 0 } else { i }]
+        let ln_p = p.ln()
+        let best = std.f64.NEG_INFINITY
+        let from: Option<u64> = .None
+        // The current frame itself never wins, so lags start at 1.
+        let first = std.num.max((p / 2.0).round_ties_even().to_u64(), 1)
+        let last = std.num.min((2.0 * p).to_u64(), i)
+        for lag in first..std.num.max(last + 1, first) {
+            let stretch = logs[lag] - ln_p
+            let value = total[i - lag] - tightness * (stretch * stretch)
+            if value > best {
+                best = value
+                from = .Some(i - lag)
+            }
+        }
+        total.push(if from.is_some() { score[i] + best } else { score[i] })
+        // Weak frames before the first beat stay unlinked.
+        if started || !(score[i] < threshold) {
+            link[i] = from
+            started = true
+        }
+    }
+    (move link, move total)
+}
+
+/// The last peak of `total` that is not much lower than most, or the last frame.
+priv fn beat_last(total: [f64]) -> u64 fails { librosa.Error } {
+    let n = total.len()
+    let peak = librosa.util.localmax(librosa.Array.from_slice(total))?
+    let heights = [total[i] for i in 0..n if peak.data[i] != 0.0]
+    if heights.is_empty() { return n - 1 }
+    let threshold = 0.5 * librosa.util.median(heights)
+    for back in 0..n {
+        let i = n - 1 - back
+        if peak.data[i] != 0.0 && total[i] >= threshold { return i }
+    }
+    n - 1
+}
+
+/// Drops the beats at both ends whose score is low, or, without `trim`, not positive. Where every score is
+/// low, no beats are left; Python runs past the ends of its arrays there.
+priv fn beat_trim(score: [f64], mut beats: [f64], trim: bool) {
+    let threshold = 0.0
+    if trim {
+        let at = [score[i] for i in 0..score.len() if beats[i] != 0.0]
+        let shape: [f64; 5] = [0.0, 0.5, 1.0, 0.5, 0.0]
+        // The middle part of the full convolution, as long as the longer input.
+        let count = std.num.max(at.len(), 5)
+        let shorter = std.num.min(at.len(), 5)
+        let skip = shorter - shorter / 2 - 1
+        let acc = 0.0
+        for i in skip..skip + count {
+            let sum = 0.0
+            for k in 0..5 { if k <= i && i - k < at.len() { sum += shape[k] * at[i - k] } }
+            acc += sum * sum
+        }
+        threshold = 0.5 * (acc / count.to_f64()).sqrt()
+    }
+    for i in 0..score.len() {
+        if !(score[i] <= threshold) { break }
+        beats[i] = 0.0
+    }
+    for back in 0..score.len() {
+        let i = score.len() - 1 - back
+        if !(score[i] <= threshold) { break }
+        beats[i] = 0.0
+    }
+}
+
+pub struct PlpOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// The length in frames of the analysis windows.
+    pub win_length: u64 = 384
+    /// `.None` lifts the limit.
+    pub tempo_min: Option<f64> = .Some(30.0)
+    pub tempo_max: Option<f64> = .Some(300.0)
+    /// A distribution over tempo; without one, all tempi between the limits are equally likely.
+    pub prior: Option<librosa.feature.TempoPrior> = .None
+}
+
+/// The predominant local pulse, in the shape of the onset envelope and scaled to a peak of 1. Its local maxima
+/// are estimates of the beats, and may change tempo freely.
+pub fn plp(source: librosa.onset.EnvelopeSource, options: PlpOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let (sr, hop_length, win_length) = (options.sr, options.hop_length, options.win_length)
+    if options.tempo_min is .Some(low) && options.tempo_max is .Some(high) {
+        if !(low < high) { fail beat_bad("tempo_max=$high must be larger than tempo_min=$low") }
+    }
+    let env = beat_envelope(source, sr, hop_length)?
+    if env.cols() == 0 { fail beat_bad("the onset envelope is empty") }
+    let f = librosa.feature.fourier_tempogram(.Envelope(env), .{ sr, hop_length, win_length })?
+    let tempi = librosa.fourier_tempo_frequencies(.{ sr, win_length, hop_length })
+    let weight = if options.prior is .Some(p) { p.logpdf(tempi)? } else { Vec.filled<f64>(tempi.len(), 0.0) }
+    let (low, high) = (options.tempo_min ?? std.f64.NEG_INFINITY, options.tempo_max ?? std.f64.INFINITY)
+    let (rows, cols) = (f.rows(), f.cols())
+    let mag = Vec.filled<f64>(rows, 0.0)
+    for b in 0..f.batches() {
+        for t in 0..cols {
+            let base = b * rows * cols + t
+            let peak = std.f64.NEG_INFINITY
+            for k in 0..rows {
+                let at = base + k * cols
+                if tempi[k] < low || tempi[k] > high { f.data[at] = librosa.COMPLEX_ZERO }
+                mag[k] = (1e6 * f.data[at].abs()).log1p() + weight[k]
+                if mag[k] > peak || mag[k].is_nan() { peak = mag[k] }
+            }
+            // The largest value by real part, then by imaginary part: 0 when the strongest one has a negative
+            // real part, which then ends up far larger than the others. This is what Python does.
+            let top = librosa.Complex.new(std.f64.NEG_INFINITY, 0.0)
+            for k in 0..rows {
+                let at = base + k * cols
+                if mag[k] < peak { f.data[at] = librosa.COMPLEX_ZERO }
+                let z = f.data[at]
+                if z.re > top.re || (z.re == top.re && z.im > top.im) { top = z }
+            }
+            let scale = 1.0 / (librosa.util.tiny().sqrt() + top.abs())
+            for k in 0..rows { f.data[base + k * cols] = f.data[base + k * cols].scale(scale) }
+        }
+    }
+    let pulse = librosa.istft(f, .{ hop_length: .Some(1), n_fft: .Some(win_length), length: .Some(env.cols()) })?
+    librosa.util.normalize(pulse.map({ x => if x < 0.0 { 0.0 } else { x } }), .{ axis: .Some(-1) })?
+}

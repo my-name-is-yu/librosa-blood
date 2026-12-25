@@ -1,0 +1,27 @@
+namespace librosa.tests
+
+/// Three minutes of an onset envelope with a pulse at 120 beats per minute.
+priv fn rhythm_bench_envelope() -> librosa.Array {
+    librosa.Array.from_vec(Vec.from_fn(7752) { i =>
+        (std.f64.PI * i.to_f64() / 21.533203125).cos().abs().pow(20.0) + (i * i % 97).to_f64() / 500.0
+    })
+}
+
+pub fn bench_beat_track(mut b: std.perf.Bencher) -> u64 {
+    let e = rhythm_bench_envelope()
+    let n: u64 = 0
+    while b.step() { if (try librosa.beat.beat_track(.Envelope(e))) is .Ok(r) { n = n.wrapping_add(r.frames.len()) } }
+    n
+}
+pub fn bench_plp(mut b: std.perf.Bencher) -> u64 {
+    let e = rhythm_bench_envelope()
+    let n: u64 = 0
+    while b.step() { if (try librosa.beat.plp(.Envelope(e))) is .Ok(p) { n = n.wrapping_add(p.len()) } }
+    n
+}
+pub fn bench_tempogram_ratio(mut b: std.perf.Bencher) -> u64 {
+    let e = rhythm_bench_envelope()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.tempogram_ratio(.Envelope(e))) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}

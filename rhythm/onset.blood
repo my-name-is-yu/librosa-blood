@@ -1,0 +1,355 @@
+/// Onset strength envelopes and onset detection.
+///
+/// Python's `y=.., S=..` and `y=.., onset_envelope=..` pairs of arguments are the enums `Source` and
+/// `EnvelopeSource`. Its `sparse=False` is a function of its own, whose name ends in `_dense`.
+namespace librosa.onset
+
+priv fn onset_bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// What an onset strength envelope is computed from.
+@derive(Copy)
+pub enum Source {
+    /// A signal of shape `(.., n_samples)`.
+    Audio(view librosa.Array)
+    /// A spectrogram of shape `(.., n_bins, n_frames)`, usually with logarithmic amplitudes.
+    Spectrogram(view librosa.Array)
+    /// A complex spectrogram, such as the output of `librosa.stft` or `librosa.cqt`.
+    Complex(view librosa.CArray)
+}
+
+/// What onsets, beats and tempograms are computed from.
+@derive(Copy)
+pub enum EnvelopeSource {
+    /// A signal of shape `(.., n_samples)`.
+    Audio(view librosa.Array)
+    /// An onset strength envelope of shape `(.., n_frames)`.
+    Envelope(view librosa.Array)
+}
+
+/// The unit of the positions of events.
+@derive(Copy, Eq, Show)
+pub enum Units { Frames, Samples, Time }
+
+/// `frames` in the given unit.
+pub fn Units.convert(u: Units, frames: [u64], hop_length: u64, sr: f64) -> Vec<f64> {
+    match u {
+        .Frames => [f.to_f64() for f in frames]
+        .Samples => [librosa.frames_to_samples(f.to_i64(), .{ hop_length }).to_f64() for f in frames]
+        .Time => [librosa.frames_to_time(f.to_i64(), .{ hop_length, sr }) for f in frames]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// How much the level of each bin rises.
+    Flux
+    /// How far each complex value is from the one predicted by the earlier phase advance, where the
+    /// magnitude does not fall. Rounding decides whether a perfectly steady magnitude counts as falling, so
+    /// such input can give other results than Python.
+    Complex
+}
+
+/// The spectrogram taken of a signal. The fields `sr`, `n_fft` and `hop_length` of the options in here are
+/// overridden by those of `StrengthOptions`.
+///
+/// For other features, use `onset_strength_multi_with`, or pass the result of a complex transform as
+/// `Source.Complex`.
+pub enum Feature {
+    /// A mel spectrogram for `Mode.Flux`, an STFT for `Mode.Complex`.
+    Auto
+    Mel(librosa.feature.MelspectrogramOptions)
+    Stft(librosa.StftOptions)
+}
+
+/// The groups of bins that `onset_strength_multi` aggregates.
+pub enum Channels {
+    /// All bins together.
+    All
+    /// The groups between neighbouring boundaries.
+    Boundaries(Vec<u64>)
+    Slices(Vec<librosa.util.Slice>)
+}
+
+pub struct StrengthOptions {
+    pub sr: f64 = 22050.0
+    /// Also sets the shift that `center` makes, whatever the source.
+    pub n_fft: u64 = 2048
+    pub hop_length: u64 = 512
+    /// The distance in frames of the differences.
+    pub lag: u64 = 1
+    /// The width in bins of a maximum filter over the frequencies of the reference. Must be 1 in complex mode.
+    pub max_size: u64 = 1
+    /// The reference, in the shape of the spectrogram. By default, the filtered spectrogram itself.
+    pub s_ref: Option<librosa.Array> = .None
+    /// Remove the constant component.
+    pub detrend: bool = false
+    /// Shift by `n_fft / (2 * hop_length)` frames, as suits centred frames, and cut to the input's length.
+    pub center: bool = true
+    pub feature: Feature = .Auto
+    /// `.None` keeps every bin (Python's `aggregate=False`).
+    pub aggregate: Option<librosa.util.Aggregate> = .Some(.Mean)
+    /// Ignored by `onset_strength`.
+    pub channels: Channels = .All
+    /// The range in dB kept of a signal's spectrogram in flux mode.
+    pub top_db: Option<f64> = .Some(80.0)
+    /// By default, complex for a complex spectrogram and flux for anything else.
+    pub mode: Option<Mode> = .None
+}
+
+/// Longer lags are refused.
+priv const ONSET_MAX_LAG: u64 = 1 << 32
+
+/// The onset strength envelope, of shape `(.., n_frames)`.
+pub fn onset_strength(source: Source, options: StrengthOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    if options.aggregate.is_none() { fail onset_bad("aggregate cannot be .None when computing full-spectrum onset strength") }
+    let all = onset_strength_multi(source, StrengthOptions { channels: .All, ..options.clone() })?
+    let shape = all.shape.view_of()[..all.ndim() - 2].to_vec()
+    shape.push(all.cols())
+    all.reshape(move shape)
+}
+
+/// The onset strength envelope of each group of bins, of shape `(.., n_channels, n_frames)`.
+pub fn onset_strength_multi(source: Source, options: StrengthOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    onset_check(options)?
+    match source {
+        .Spectrogram(s) => {
+            if options.mode == .Some(.Complex) { fail onset_bad("mode .Complex needs a complex spectrogram") }
+            onset_flux(onset_matrix(s), options)?
+        }
+        .Complex(s) => {
+            if options.mode == .Some(.Flux) { return onset_flux(onset_matrix(s.abs()), options)? }
+            onset_complex(s, options)?
+        }
+        .Audio(y) => {
+            let (sr, n_fft, hop) = (options.sr, options.n_fft, options.hop_length)
+            if !(sr > 0.0 && sr.is_finite()) { fail onset_bad("sr=$sr must be positive") }
+            if options.mode == .Some(.Complex) {
+                let stft = match options.feature {
+                    .Auto => librosa.StftOptions {}
+                    .Stft(o) => o.clone()
+                    .Mel(_) => fail onset_bad("mode .Complex needs a complex feature")
+                }
+                let s = librosa.stft(y, librosa.StftOptions { n_fft, hop_length: .Some(hop), ..stft })?
+                return onset_complex(s, options)?
+            }
+            let s = match options.feature {
+                .Auto => librosa.feature.melspectrogram(.Audio(y), .{ sr, n_fft, hop_length: hop })?
+                .Mel(o) => librosa.feature.melspectrogram(.Audio(y), librosa.feature.MelspectrogramOptions { sr, n_fft, hop_length: hop, ..o.clone() })?
+                .Stft(o) => librosa.stft(y, librosa.StftOptions { n_fft, hop_length: .Some(hop), ..o.clone() })?.abs()
+            }
+            onset_flux(onset_level(s, options.top_db)?, options)?
+        }
+    }
+}
+
+/// `onset_strength_multi` in flux mode of a signal with a caller-supplied spectrogram, given with linear
+/// amplitudes. `options.feature` is ignored.
+pub fn onset_strength_multi_with(
+    y: librosa.Array, options: StrengthOptions, feature: librosa.Array -> librosa.Array from { feature } fails E
+) -> librosa.Array fails { librosa.Error, E } {
+    onset_check(options)?
+    if options.mode == .Some(.Complex) { fail onset_bad("mode .Complex needs a complex feature") }
+    onset_flux(onset_level(feature(y)?, options.top_db)?, options)?
+}
+
+priv fn onset_check(o: StrengthOptions) fails { librosa.Error } {
+    if o.lag == 0 || o.lag > ONSET_MAX_LAG { fail onset_bad("lag=${o.lag} must be a positive integer") }
+    if o.max_size == 0 { fail onset_bad("max_size=0 must be a positive integer") }
+    if o.hop_length == 0 { fail onset_bad("hop_length=0 must be a positive integer") }
+}
+
+priv fn onset_level(s: librosa.Array, top_db: Option<f64>) -> librosa.Array fails { librosa.Error } {
+    librosa.power_to_db(onset_matrix(s.map({ x => x.abs() })), .{ top_db })?
+}
+
+/// `s` with at least two axes.
+priv fn onset_matrix(s: librosa.Array) -> librosa.Array {
+    if s.ndim() >= 2 { return s.clone() }
+    librosa.Array.new([1, s.cols()], s.data.clone())
+}
+
+priv fn onset_flux(s: librosa.Array, o: StrengthOptions) -> librosa.Array fails { librosa.Error } {
+    let (frames, lag) = (s.cols(), o.lag)
+    if o.s_ref is .Some(r) {
+        if r.shape != s.shape { fail onset_bad("the shape of s_ref must match that of the spectrogram") }
+        return onset_finish(onset_rises(s, r, lag), frames, lag, o)?
+    }
+    if o.max_size == 1 { return onset_finish(onset_rises(s, s, lag), frames, lag, o)? }
+    let r = librosa.signal.maximum_filter1d(s, o.max_size, .{ axis: -2 })?
+    onset_finish(onset_rises(s, r, lag), frames, lag, o)?
+}
+
+/// `max(0, s[t + lag] - r[t])`.
+priv fn onset_rises(s: librosa.Array, r: librosa.Array, lag: u64) -> librosa.Array {
+    let cols = s.cols()
+    let left = if cols > lag { cols - lag } else { 0 }
+    let shape = s.shape.clone()
+    shape[shape.len() - 1] = left
+    let out = librosa.Array.zeros(move shape)
+    if left == 0 { return out }
+    for k in 0..out.len() / left {
+        let (now, before) = (s.row(k)[lag..], r.row(k)[..left])
+        let to = out.data.slice_mut(k * left, (k + 1) * left)
+        for t in 0..left {
+            let d = now[t] - before[t]
+            // Written so that NaN stays.
+            to[t] = if d <= 0.0 { 0.0 } else { d }
+        }
+    }
+    out
+}
+
+priv fn onset_complex(s: librosa.CArray, o: StrengthOptions) -> librosa.Array fails { librosa.Error } {
+    if o.max_size > 1 { fail onset_bad("max_size > 1 is not supported for complex-valued spectrograms") }
+    if o.s_ref.is_some() { fail onset_bad("s_ref is not supported for complex-valued spectrograms") }
+    let (cols, lag) = (s.cols(), o.lag)
+    let left = if cols > lag + 1 { cols - lag - 1 } else { 0 }
+    let shape: Vec<u64> = if s.ndim() >= 2 { s.shape.clone() } else { [1, cols] }
+    shape[shape.len() - 1] = left
+    let out = librosa.Array.zeros(move shape)
+    if left > 0 {
+        let (mag, phase) = librosa.magphase(s)
+        for k in 0..out.len() / left {
+            let (z, m, p) = (s.row(k), mag.row(k), phase.row(k))
+            for t in 0..left {
+                let (level, now) = (m[t + 1], t + 1 + lag)
+                if !(m[now] >= level) { continue }
+                let advance = p[t + 1].mul(p[t].conj()).angle()
+                let expected = librosa.Complex.from_polar(level, p[t + 1].angle() + lag.to_f64() * advance)
+                out.data[k * left + t] = z[now].sub(expected).abs()
+            }
+        }
+    }
+    onset_finish(out, cols, lag + 1, o)?
+}
+
+/// Aggregates the bins of `env`, whose first frame belongs to frame `shift` of the `frames` of the input.
+priv fn onset_finish(
+    env: librosa.Array, frames: u64, shift: u64, o: StrengthOptions
+) -> librosa.Array fails { librosa.Error } {
+    let grouped = if o.aggregate is .Some(aggregate) {
+        let how = librosa.util.SyncOptions { aggregate, pad: false, axis: -2 }
+        match o.channels {
+            .All => librosa.util.sync_slices(env, [librosa.util.Slice { start: 0, end: env.rows() }], how)?
+            .Boundaries(b) => librosa.util.sync(env, b, how)?
+            .Slices(s) => librosa.util.sync_slices(env, s, how)?
+        }
+    } else { env.clone() }
+    let pad = if o.center { shift + o.n_fft / 2 / o.hop_length } else { shift }
+    let left = grouped.cols()
+    let width = if o.center { std.num.min(frames, pad.saturating_add(left)) } else { pad + left }
+    let shape = grouped.shape.clone()
+    shape[shape.len() - 1] = width
+    let out = librosa.Array.zeros(move shape)
+    if width > pad && left > 0 {
+        for k in 0..grouped.len() / left {
+            let from = grouped.row(k)
+            let to = out.data.slice_mut(k * width, (k + 1) * width)
+            for t in pad..width { to[t] = from[t - pad] }
+        }
+    }
+    if o.detrend { librosa.signal.lfilter([1.0, -1.0], [1.0, -0.99], out)? } else { out }
+}
+
+/// The window sizes and thresholds default to values, in frames, that suit 22 kHz music.
+pub struct DetectOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// Move each onset back to the nearest preceding minimum of `energy`. Sparse results only.
+    pub backtrack: bool = false
+    /// The (normalised) envelope by default.
+    pub energy: Option<Vec<f64>> = .None
+    pub units: Units = .Frames
+    /// Scale the envelope to the range from 0 to 1 first.
+    pub normalize: bool = true
+    /// The fields of `librosa.util.PeakPickOptions`, in frames. 30 ms.
+    pub pre_max: Option<f64> = .None
+    /// 1 frame.
+    pub post_max: Option<f64> = .None
+    /// 100 ms.
+    pub pre_avg: Option<f64> = .None
+    /// 100 ms and 1 frame.
+    pub post_avg: Option<f64> = .None
+    /// 30 ms.
+    pub wait: Option<f64> = .None
+    pub delta: f64 = 0.07
+    pub method: librosa.util.PeakMethod = .Greedy
+}
+
+/// The positions of the onsets of a single-channel signal or envelope, in `options.units`.
+///
+/// Like Python, this fails when backtracking a sound envelope in which no peak is picked.
+pub fn onset_detect(source: EnvelopeSource, options: DetectOptions = .{}) -> Vec<f64> fails { librosa.Error } {
+    options.units.convert(onset_detect_frames(source, options)?, options.hop_length, options.sr)
+}
+
+/// `onset_detect` as frame indices, whatever `options.units`.
+pub fn onset_detect_frames(source: EnvelopeSource, options: DetectOptions = .{}) -> Vec<u64> fails { librosa.Error } {
+    let env = onset_detect_envelope(source, options)?
+    if !onset_has_peaks(env) { return [] }
+    let how = onset_peak_options(options)
+    if env.ndim() != 1 { fail onset_bad("onset_detect does not support ${env.ndim()}-dimensional inputs; use onset_detect_dense") }
+    let onsets = librosa.util.peak_pick(env.data, how)?
+    if !options.backtrack { return onsets }
+    if options.energy is .Some(e) { return onset_backtrack(onsets, e)? }
+    onset_backtrack(onsets, env.data)?
+}
+
+/// 1 at every frame with an onset and 0 elsewhere, in the shape of the envelope.
+pub fn onset_detect_dense(source: EnvelopeSource, options: DetectOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let env = onset_detect_envelope(source, options)?
+    if !onset_has_peaks(env) { return librosa.Array.zeros(env.shape.clone()) }
+    if options.backtrack { fail onset_bad("onset backtracking is only supported by onset_detect") }
+    librosa.util.peak_pick_dense(env, onset_peak_options(options))?
+}
+
+priv fn onset_detect_envelope(source: EnvelopeSource, o: DetectOptions) -> librosa.Array fails { librosa.Error } {
+    if !(o.sr > 0.0 && o.sr.is_finite()) { fail onset_bad("sr=${o.sr} must be positive") }
+    if o.hop_length == 0 { fail onset_bad("hop_length=0 must be a positive integer") }
+    let env = match source {
+        .Audio(y) => onset_strength(.Audio(y), .{ sr: o.sr, hop_length: o.hop_length })?
+        .Envelope(e) => e.to_owned()
+    }
+    if !o.normalize { return env }
+    if env.ndim() == 0 || env.cols() == 0 { fail onset_bad("cannot normalize an empty onset envelope") }
+    librosa.util.map_axis(env, -1, { v =>
+        let row = librosa.Array.from_slice(v)
+        let low = row.min()
+        let scale = (row.max() - low) + librosa.util.tiny()
+        [(x - low) / scale for x in v]
+    })?
+}
+
+/// Whether the envelope is finite and not all zero.
+priv fn onset_has_peaks(env: librosa.Array) -> bool {
+    env.data.any({ x => x != 0.0 }) && env.data.all({ x => x.is_finite() })
+}
+
+/// Python's `seconds * sr // hop_length`.
+priv fn onset_frames(seconds: f64, o: DetectOptions) -> f64 {
+    let (a, b) = (seconds * o.sr, o.hop_length.to_f64())
+    ((a - a % b) / b).round()
+}
+
+priv fn onset_peak_options(o: DetectOptions) -> librosa.util.PeakPickOptions {
+    librosa.util.PeakPickOptions {
+        pre_max: o.pre_max ?? onset_frames(0.03, o)
+        post_max: o.post_max ?? 1.0
+        pre_avg: o.pre_avg ?? onset_frames(0.1, o)
+        post_avg: o.post_avg ?? onset_frames(0.1, o) + 1.0
+        wait: o.wait ?? onset_frames(0.03, o)
+        delta: o.delta
+        method: o.method
+    }
+}
+
+/// Moves each event (a frame index) back to the nearest local minimum of `energy` at or before it, or to
+/// frame 0. Fails when there are no events.
+pub fn onset_backtrack(events: [u64], energy: [f64]) -> Vec<u64> fails { librosa.Error } {
+    let minima: Vec<u64> = [0]
+    for i in 2..energy.len() {
+        if energy[i - 1] <= energy[i - 2] && energy[i - 1] < energy[i] { minima.push(i - 1) }
+    }
+    let found = librosa.util.match_events([e.to_f64() for e in events], [m.to_f64() for m in minima], .{ right: false })?
+    [minima[k] for k in found]
+}
