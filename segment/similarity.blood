@@ -97,19 +97,18 @@ pub fn cross_similarity_sparse(
     let forward = cross_graph(refs, xs, if everything { n_ref } else { k_data }, options)?
     let pairwise = options.mode == .Affinity
         && options.bandwidth is .MeanK | .GmeanK | .MeanKAvg | .GmeanKAvg | .MeanKAvgAndPair
-    let graph = forward.clone()
-    let reverse: Option<librosa.util.Csr> = .None
-    if options.mutual {
-        let back = cross_graph(xs, refs, if everything { n } else { k_ref }, options)?
-        graph = intersection(forward, back.transpose())
-        reverse = .Some(move back)
+    let reverse: Option<librosa.util.Csr> = if options.mutual {
+        .Some(cross_graph(xs, refs, if everything { n } else { k_ref }, options)?)
     } else if pairwise {
-        reverse = .Some(if everything { forward.transpose() } else { cross_graph(xs, refs, k_ref, options)? })
-    }
-    if options.mode == .Affinity {
-        let back = if reverse is .Some(r) { r.clone() } else { forward.clone() }
-        apply_affinity(mut graph, options.bandwidth, k_data, k_ref, forward, back)?
-    }
+        .Some(if everything { forward.transpose() } else { cross_graph(xs, refs, k_ref, options)? })
+    } else { .None }
+    let scales = if options.mode == .Affinity {
+        // Only the estimates that `pairwise` covers look at the reverse.
+        let back = if reverse is .Some(r) { r } else { forward }
+        affinity_scales(options.bandwidth, k_data, k_ref, forward, back)?
+    } else { Scales.None }
+    let graph = if options.mutual && reverse is .Some(r) { intersection(forward, r.transpose()) } else { move forward }
+    if options.mode == .Affinity { apply_affinity(mut graph, options.bandwidth, scales)? }
     graph.transpose()
 }
 
@@ -134,16 +133,19 @@ pub fn recurrence_matrix_sparse(
     let (k_col, k_row) = resolve_counts(options.k, options.mutual, auto, auto)?
     let everything = options.full && options.mode != .Connectivity
     let most = std.num.min(std.num.max(k_col, k_row), t)
-    let found = nearest(xs, .None, if everything { t - 1 } else { std.num.min(t - 1, most + 2 * width) }, options.metric)?
+    let finder = finder_new(xs, .None, if everything { t - 1 } else { std.num.min(t - 1, most + 2 * width) }, options.metric)?
     let apart = if everything { 0 } else { width }
-    let forward = neighbor_graph(found, t, if everything { t } else { k_col }, options.mode, apart)
-    let graph = forward.clone()
-    let reverse = forward.clone()
-    if options.mutual {
-        if k_row != k_col { reverse = neighbor_graph(found, t, if everything { t } else { k_row }, options.mode, apart) }
-        graph = intersection(forward, reverse.transpose())
-    }
-    if options.mode == .Affinity { apply_affinity(mut graph, options.bandwidth, k_col, k_row, forward, reverse)? }
+    let forward = neighbor_graph(mut finder, if everything { t } else { k_col }, options.mode, apart)?
+    let reverse: Option<librosa.util.Csr> = if options.mutual && k_row != k_col {
+        .Some(neighbor_graph(mut finder, if everything { t } else { k_row }, options.mode, apart)?)
+    } else { .None }
+    let scales = if options.mode == .Affinity {
+        affinity_scales(options.bandwidth, k_col, k_row, forward, if reverse is .Some(r) { r } else { forward })?
+    } else { Scales.None }
+    let graph = if options.mutual {
+        intersection(forward, (if reverse is .Some(r) { r } else { forward }).transpose())
+    } else { move forward }
+    if options.mode == .Affinity { apply_affinity(mut graph, options.bandwidth, scales)? }
     if options.include_self && options.mode != .Distance { graph = with_unit_diagonal(graph) }
     graph.transpose()
 }
@@ -167,33 +169,29 @@ priv fn resolve_counts(k: NeighborCount, mutual: bool, first: u64, second: u64) 
 priv fn cross_graph(
     fit: librosa.Array, query: librosa.Array, k: u64, options: CrossSimilarityOptions
 ) -> librosa.util.Csr fails { librosa.Error } {
-    let found = nearest(fit, .Some(query.clone()), std.num.min(fit.rows(), k), options.metric)?
-    neighbor_graph(found, fit.rows(), k, options.mode, 0)
+    let finder = finder_new(fit, .Some(query), std.num.min(fit.rows(), k), options.metric)?
+    neighbor_graph(mut finder, k, options.mode, 0)?
 }
 
 /// One row per query with its first `limit` neighbours at least `width` positions away. Zero distances are left out.
 priv fn neighbor_graph(
-    found: Neighbors, cols: u64, limit: u64, mode: SimilarityMode, width: u64
-) -> librosa.util.Csr {
-    let rows = found.indices.len() / found.k
-    let out = librosa.util.Csr { rows, cols, indptr: [0], indices: [], data: [] }
-    let row: Vec<Ranked> = []
+    mut finder: Finder, limit: u64, mode: SimilarityMode, width: u64
+) -> librosa.util.Csr fails { librosa.Error } {
+    let (rows, cols) = (finder.queries.rows(), finder.points.rows())
+    let size = rows * std.num.min(limit, cols)
+    let out = librosa.util.Csr {
+        rows, cols, indptr: Vec.with_capacity(rows + 1), indices: Vec.with_capacity(size), data: Vec.with_capacity(size)
+    }
+    out.indptr.push(0)
+    let guess = std.f64.INFINITY
     for i in 0..rows {
-        row.clear()
-        let rank: u64 = 0
-        for e in i * found.k..(i + 1) * found.k {
-            let (j, d) = (found.indices[e], found.distances[e])
-            if (if i > j { i - j } else { j - i }) < width { continue }
-            rank += 1
-            if rank > limit { break }
-            if mode == .Connectivity { row.push(Ranked { value: 1.0, index: j }) } else if d != 0.0 {
-                row.push(Ranked { value: d, index: j })
-            }
-        }
-        row.sort_by { a, b => a.index.cmp(b.index) }
-        for r in row {
-            out.indices.push(r.index)
-            out.data.push(r.value)
+        find_neighbors(mut finder, i, limit, width, mut guess)?
+        for e in 0..finder.found {
+            let v = finder.near[e]
+            let entry = if mode == .Connectivity { 1.0 } else { from_reduced(if v < 0.0 { 0.0 } else { v }, finder.metric) }
+            if entry == 0.0 { continue }
+            out.indices.push(finder.who[e])
+            out.data.push(entry)
         }
         out.indptr.push(out.indices.len())
     }
@@ -244,53 +242,88 @@ priv fn with_unit_diagonal(m: librosa.util.Csr) -> librosa.util.Csr {
     out
 }
 
-/// Turns the distances in `graph` into affinities. The estimates take their statistics from
-/// `forward`, one row per row of `graph`, and `reverse`, one per column.
-priv fn apply_affinity(
-    mut graph: librosa.util.Csr, bandwidth: Bandwidth, k_forward: u64, k_reverse: u64,
-    forward: librosa.util.Csr, reverse: librosa.util.Csr,
-) fails { librosa.Error } {
+/// What `apply_affinity` derives the bandwidth of each pair from.
+priv enum Scales {
+    None
+    /// One bandwidth for all.
+    Shared(f64)
+    /// Statistics for each row and each column.
+    Each { rows: Vec<RowStatistics>, cols: Vec<RowStatistics> }
+}
+
+/// The statistics that the estimates by name need, from `forward` with one row per row of the graph and
+/// `reverse` with one per column.
+priv fn affinity_scales(
+    bandwidth: Bandwidth, k_forward: u64, k_reverse: u64, forward: librosa.util.Csr, reverse: librosa.util.Csr
+) -> Scales fails { librosa.Error } {
     match bandwidth {
-        .Scalar(value) => {
-            if !(value > 0.0) { fail bad("Invalid scalar bandwidth=$value. Must be strictly positive.") }
-            for d in mut graph.data { d = (-d / value).exp() }
-        }
+        .Scalar(_) | .Matrix(_) => .None
         .MedKScalar => {
-            let furthest = [s.furthest for s in row_statistics(forward, k_forward) if !s.furthest.is_nan()]
+            let furthest = [d for d in row_furthest(forward, k_forward) if !d.is_nan()]
             if !furthest.view_of().any({ d => d.is_finite() }) { fail bad("Cannot estimate bandwidth from an empty graph") }
-            let scale = librosa.util.median(furthest)
-            for d in mut graph.data { d = (-d / scale).exp() }
-        }
-        .Matrix(values) => {
-            // The result is the transpose of `graph`.
-            if values.shape != [graph.cols, graph.rows] {
-                fail bad("Invalid matrix bandwidth shape. Should be (${graph.cols}, ${graph.rows}).")
-            }
-            if !values.data.view_of().all({ v => v > 0.0 }) { fail bad("Invalid bandwidth. All entries must be strictly positive.") }
-            for r in 0..graph.rows {
-                for e in graph.indptr[r]..graph.indptr[r + 1] {
-                    graph.data[e] = (-graph.data[e] / values.data[graph.indices[e] * graph.rows + r]).exp()
-                }
-            }
+            .Shared(librosa.util.median(furthest))
         }
         _ => {
             let (rows, cols) = (row_statistics(forward, k_forward), row_statistics(reverse, k_reverse))
             for s in [rows.view_of(), cols.view_of()] {
                 if s.find_index({ v => v.empty }) is .Some(i) { fail bad("The sample at time point $i has no neighbors") }
             }
-            for r in 0..graph.rows {
-                for e in graph.indptr[r]..graph.indptr[r + 1] {
-                    let (a, b, d) = (rows[r], cols[graph.indices[e]], graph.data[e])
-                    let scale = match bandwidth {
-                        .MeanK => (a.furthest + b.furthest) / 2.0
-                        .GmeanK => (a.furthest * b.furthest).sqrt()
-                        .MeanKAvg => (a.average + b.average) / 2.0
-                        .GmeanKAvg => (a.average * b.average).sqrt()
-                        _ => (a.average + b.average + d) / 3.0
-                    }
-                    graph.data[e] = (-d / scale).exp()
-                }
+            .Each { rows: move rows, cols: move cols }
+        }
+    }
+}
+
+/// Turns the distances in `graph` into affinities.
+priv fn apply_affinity(mut graph: librosa.util.Csr, bandwidth: Bandwidth, scales: Scales) fails { librosa.Error } {
+    if scales is .Shared(scale) {
+        for d in mut graph.data { d = (-d / scale).exp() }
+    }
+    if bandwidth is .Scalar(value) {
+        if !(value > 0.0) { fail bad("Invalid scalar bandwidth=$value. Must be strictly positive.") }
+        for d in mut graph.data { d = (-d / value).exp() }
+    }
+    if bandwidth is .Matrix(values) {
+        // The result is the transpose of `graph`.
+        if values.shape != [graph.cols, graph.rows] {
+            fail bad("Invalid matrix bandwidth shape. Should be (${graph.cols}, ${graph.rows}).")
+        }
+        if !values.data.view_of().all({ v => v > 0.0 }) { fail bad("Invalid bandwidth. All entries must be strictly positive.") }
+        for r in 0..graph.rows {
+            for e in graph.indptr[r]..graph.indptr[r + 1] {
+                graph.data[e] = (-graph.data[e] / values.data[graph.indices[e] * graph.rows + r]).exp()
             }
+        }
+    }
+    if scales is .Each { rows, cols } {
+        for r in 0..graph.rows {
+            for e in graph.indptr[r]..graph.indptr[r + 1] {
+                let (a, b, d) = (rows[r], cols[graph.indices[e]], graph.data[e])
+                let scale = match bandwidth {
+                    .MeanK => (a.furthest + b.furthest) / 2.0
+                    .GmeanK => (a.furthest * b.furthest).sqrt()
+                    .MeanKAvg => (a.average + b.average) / 2.0
+                    .GmeanKAvg => (a.average * b.average).sqrt()
+                    _ => (a.average + b.average + d) / 3.0
+                }
+                graph.data[e] = (-d / scale).exp()
+            }
+        }
+    }
+}
+
+/// `RowStatistics.furthest` of each row.
+priv fn row_furthest(m: librosa.util.Csr, k: u64) -> Vec<f64> {
+    Vec.from_fn(m.rows) { r =>
+        let row = m.data.view_of()[m.indptr[r]..m.indptr[r + 1]]
+        if row.is_empty() { std.f64.NAN } else if row.len() > k {
+            let sorted = row.to_vec()
+            std.slice.sort_f64(mut sorted)
+            sorted[k - 1]
+        } else {
+            // NaN comes after everything else.
+            let most = row[0]
+            for d in row { if d > most || d.is_nan() { most = d } }
+            most
         }
     }
 }

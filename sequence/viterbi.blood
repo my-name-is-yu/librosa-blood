@@ -77,17 +77,19 @@ pub fn viterbi_discriminative(
     if prob.ndim() < 2 || prob.len() == 0 { fail bad("prob must have shape (.., n_states, n_steps)") }
     let (n_states, n_steps) = (prob.rows(), prob.cols())
     check_transition(transition, n_states)?
+    let totals = Vec.filled<f64>(n_steps, 0.0)
     for b in 0..prob.batches() {
-        let base = b * n_states * n_steps
-        for t in 0..n_steps {
-            let total: f64 = 0.0
-            for s in 0..n_states {
-                let p = prob.data[base + s * n_steps + t]
-                if p < 0.0 { fail bad("prob must be non-negative") }
-                total += p
+        let negative: u64 = 0
+        for t in mut totals { t = 0.0 }
+        for s in 0..n_states {
+            let row = prob.row(b * n_states + s)
+            for t in 0..n_steps {
+                negative |= if row[t] < 0.0 { 1 } else { 0 }
+                totals[t] += row[t]
             }
-            if !is_one(total) { fail bad("each column of prob must sum to 1") }
         }
+        if negative != 0 { fail bad("prob must be non-negative") }
+        if !totals.view_of().all({ t => is_one(t) }) { fail bad("each column of prob must sum to 1") }
     }
     let p_state = options.p_state.clone() ?? uniform(n_states)
     check_distribution("p_state", p_state, n_states)?
@@ -96,7 +98,11 @@ pub fn viterbi_discriminative(
     // P[obs | state] is proportional to P[state | obs] / P[state].
     let marginal = log_all(p_state)
     let log_prob = log_all(prob.data)
-    for k in 0..log_prob.len() { log_prob[k] -= marginal[k / n_steps % n_states] }
+    for r in 0..log_prob.len() / n_steps {
+        let shift = marginal[r % n_states]
+        let row = log_prob.slice_mut(r * n_steps, (r + 1) * n_steps)
+        for v in mut row { v -= shift }
+    }
     decode(prob, log_prob, transition, p_init, options.transition_min_prob)?
 }
 
@@ -185,7 +191,13 @@ priv fn decode(
         }
         ends.push(from.len())
     }
-    let model = Model { from: move from, weight: move weight, ends: move ends, log_init: log_all(p_init) }
+    // With few states and most transitions possible, a table of all of them is faster than the lists.
+    let table: Vec<f64> = []
+    if n_states <= TABLE_STATES && 4 * from.len() >= n_states * n_states {
+        table = Vec.filled<f64>(n_states * n_states, std.f64.NEG_INFINITY)
+        for j in 0..n_states { for e in ends[j]..ends[j + 1] { table[from[e].to_u64() * n_states + j] = weight[e] } }
+    }
+    let model = Model { from: move from, weight: move weight, ends: move ends, table: move table, log_init: log_all(p_init) }
     let batches = prob.batches()
     let states: Vec<f64> = Vec.with_capacity(batches * n_steps)
     let logp: Vec<f64> = Vec.with_capacity(batches)
@@ -197,8 +209,45 @@ priv fn decode(
     Viterbi { states: librosa.Array.new(move shape, move states), logp: librosa.Array.new(move lead, move logp) }
 }
 
-/// The transitions into state `j` are entries `ends[j]..ends[j + 1]` of `from` and `weight`.
-priv struct Model { from: Vec<u32>, weight: Vec<f64>, ends: Vec<u64>, log_init: Vec<f64> }
+/// The most states for which `Model.table` stays in the first-level cache.
+priv const TABLE_STATES: u64 = 64
+
+/// The transitions into state `j` are entries `ends[j]..ends[j + 1]` of `from` and `weight`. Unless it is empty,
+/// `table` holds the weights of all pairs, with a row per origin and minus infinity for missing transitions.
+priv struct Model { from: Vec<u32>, weight: Vec<f64>, ends: Vec<u64>, table: Vec<f64>, log_init: Vec<f64> }
+
+/// For each state, the best sum of a `value` and the weight of the transition from there, and the first origin that
+/// attains it. `table` is `Model.table`.
+priv fn best_origins(value: [f64], table: [f64], mut best: [f64], mut arg: [u32]) {
+    let n = value.len()
+    assert best.len() == n && arg.len() == n
+    let j: u64 = 0
+    while j + 4 <= n {
+        let top = std.simd.f64x4.splat(std.f64.NEG_INFINITY)
+        let who = std.simd.u32x4.splat(0)
+        for k in 0..n {
+            let v = std.simd.f64x4.splat(value[k]) + std.simd.f64x4.load_slice(table, k * n + j)
+            let better = v > top
+            top = std.simd.f64x4.select(better, v, top)
+            who = std.simd.u32x4.select(better, std.simd.u32x4.splat(k.to_u32()), who)
+        }
+        std.simd.f64x4.store_slice(top, mut best, j)
+        std.simd.u32x4.store_slice(who, mut arg, j)
+        j += 4
+    }
+    while j < n {
+        best[j] = std.f64.NEG_INFINITY
+        arg[j] = 0
+        for k in 0..n {
+            let v = value[k] + table[k * n + j]
+            if v > best[j] {
+                best[j] = v
+                arg[j] = k.to_u32()
+            }
+        }
+        j += 1
+    }
+}
 
 /// Appends the best path to `states` and returns its log probability.
 priv fn decode_one(log_prob: [f64], n_steps: u64, model: Model, mut states: Vec<f64>) -> f64 {
@@ -208,6 +257,12 @@ priv fn decode_one(log_prob: [f64], n_steps: u64, model: Model, mut states: Vec<
     let next = Vec.filled<f64>(n_states, 0.0)
     let back = Vec.filled<u32>(n_states * n_steps, 0)
     for t in 1..n_steps {
+        if !model.table.is_empty() {
+            best_origins(value, model.table, mut next, mut back.slice_mut(t * n_states, (t + 1) * n_states))
+            for j in 0..n_states { next[j] = log_prob[j * n_steps + t] + next[j] }
+            std.mem.swap(mut value, mut next)
+            continue
+        }
         for j in 0..n_states {
             let best = 0.0 - std.f64.INFINITY
             let arg: u32 = 0

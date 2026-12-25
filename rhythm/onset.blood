@@ -114,7 +114,7 @@ pub fn onset_strength_multi(source: Source, options: StrengthOptions = .{}) -> l
     match source {
         .Spectrogram(s) => {
             if options.mode == .Some(.Complex) { fail onset_bad("mode .Complex needs a complex spectrogram") }
-            onset_flux(onset_matrix(s), options)?
+            if s.ndim() >= 2 { onset_flux(s, options)? } else { onset_flux(onset_matrix(s.to_owned()), options)? }
         }
         .Complex(s) => {
             if options.mode == .Some(.Flux) { return onset_flux(onset_matrix(s.abs()), options)? }
@@ -137,7 +137,7 @@ pub fn onset_strength_multi(source: Source, options: StrengthOptions = .{}) -> l
                 .Mel(o) => librosa.feature.melspectrogram(.Audio(y), librosa.feature.MelspectrogramOptions { sr, n_fft, hop_length: hop, ..o.clone() })?
                 .Stft(o) => librosa.stft(y, librosa.StftOptions { n_fft, hop_length: .Some(hop), ..o.clone() })?.abs()
             }
-            onset_flux(onset_level(s, options.top_db)?, options)?
+            onset_flux(onset_level(move s, options.top_db)?, options)?
         }
     }
 }
@@ -158,14 +158,16 @@ priv fn onset_check(o: StrengthOptions) fails { librosa.Error } {
     if o.hop_length == 0 { fail onset_bad("hop_length=0 must be a positive integer") }
 }
 
-priv fn onset_level(s: librosa.Array, top_db: Option<f64>) -> librosa.Array fails { librosa.Error } {
-    librosa.power_to_db(onset_matrix(s.map({ x => x.abs() })), .{ top_db })?
+priv fn onset_level(move s: librosa.Array, top_db: Option<f64>) -> librosa.Array fails { librosa.Error } {
+    for v in mut s.data { v = v.abs() }
+    librosa.power_to_db(onset_matrix(move s), .{ top_db })?
 }
 
 /// `s` with at least two axes.
-priv fn onset_matrix(s: librosa.Array) -> librosa.Array {
-    if s.ndim() >= 2 { return s.clone() }
-    librosa.Array.new([1, s.cols()], s.data.clone())
+priv fn onset_matrix(move s: librosa.Array) -> librosa.Array {
+    if s.ndim() >= 2 { return s }
+    let n = s.cols()
+    s.reshape([1, n])
 }
 
 priv fn onset_flux(s: librosa.Array, o: StrengthOptions) -> librosa.Array fails { librosa.Error } {

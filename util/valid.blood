@@ -1,9 +1,17 @@
 namespace librosa.util
 
+/// Whether `xs` holds neither infinities nor NaN.
+pub fn all_finite(xs: [f64]) -> bool {
+    // Without an early exit, the compiler can check several elements at a time.
+    let odd: u64 = 0
+    for x in xs { odd |= if x.abs() < std.f64.INFINITY { 0 } else { 1 } }
+    odd == 0
+}
+
 /// Fails unless `y` has at least one axis and every sample is finite.
 pub fn valid_audio(y: librosa.Array) fails { librosa.Error } {
     if y.ndim() == 0 { fail util_bad("Audio data must be at least one-dimensional") }
-    for v in y.data { if !v.is_finite() { fail util_bad("Audio buffer is not finite everywhere") } }
+    if !all_finite(y.data) { fail util_bad("Audio buffer is not finite everywhere") }
 }
 
 /// How `valid_int` rounds.

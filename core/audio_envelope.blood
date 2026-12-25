@@ -1,0 +1,86 @@
+// Kernel: audio_block_extremes reduces windows block by block, and each block 16 samples at a time.
+// Reference: tests/audio_tests.blood#envelope_reference
+// Test: tests/audio_tests.blood#envelope extremes match a scan of every window
+namespace librosa
+
+/// Pushes the maximum of `sign * x`, times `sign`, over each window of `size` samples that starts at a multiple of
+/// `hop`. `x` is `row`, or its magnitudes if `absolute`, continued past the ends according to `mode` and starting
+/// `before` samples early.
+priv fn audio_block_extremes(
+    row: [f64], size: u64, hop: u64, before: u64, mode: librosa.signal.Boundary, absolute: bool, sign: f64,
+    mut out: Vec<f64>,
+) {
+    // A window is `whole` blocks of `hop` samples, each shared with other windows, and `rest` more samples.
+    let (whole, rest) = (size / hop, size % hop)
+    let count = (row.len() - 1) / hop + 1
+    let shift = before.to_i64()
+    let blocks: Vec<f64> = []
+    if whole > 0 {
+        for b in 0..count - 1 + whole {
+            blocks.push(audio_range_max(row, (b * hop).to_i64() - shift, hop, mode, absolute, sign))
+        }
+    }
+    // Positions of blocks whose values decrease from `head` on; the largest of the window comes first.
+    let queue: Vec<u64> = Vec.with_capacity(blocks.len())
+    let head: u64 = 0
+    let next: u64 = 0
+    for i in 0..count {
+        let best = std.f64.NEG_INFINITY
+        if whole > 0 {
+            while next < i + whole {
+                while queue.len() > head && blocks[queue[queue.len() - 1]] <= blocks[next] { queue.truncate(queue.len() - 1) }
+                queue.push(next)
+                next += 1
+            }
+            while queue[head] < i { head += 1 }
+            best = blocks[queue[head]]
+        }
+        if rest > 0 {
+            best = best.max(audio_range_max(row, ((i + whole) * hop).to_i64() - shift, rest, mode, absolute, sign))
+        }
+        out.push(best * sign)
+    }
+}
+
+/// The maximum of `sign * x[from..from + len]`, where `x` is `row` continued past its ends.
+priv fn audio_range_max(
+    row: [f64], from: i64, len: u64, mode: librosa.signal.Boundary, absolute: bool, sign: f64
+) -> f64 {
+    let n = row.len().to_i64()
+    let to = from + len.to_i64()
+    let best = std.f64.NEG_INFINITY
+    // The part before the row, the row itself and the part after it.
+    let (inner, outer) = (std.num.clamp(0, from, to), std.num.clamp(n, from, to))
+    for i in from..inner { best = best.max(sign * audio_beyond(row, i, mode, absolute)) }
+    if inner < outer { best = best.max(audio_slice_max(row[inner.to_u64()..outer.to_u64()], absolute, sign)) }
+    for i in std.num.max(inner, outer)..to { best = best.max(sign * audio_beyond(row, i, mode, absolute)) }
+    best
+}
+
+priv fn audio_beyond(row: [f64], i: i64, mode: librosa.signal.Boundary, absolute: bool) -> f64 {
+    let x = if mode.index(i, row.len()) is .Some(at) { row[at] } else { 0.0 }
+    if absolute { x.abs() } else { x }
+}
+
+/// The maximum of `sign * x` over `xs`, or of `sign * |x|`. The elements must be finite.
+priv fn audio_slice_max(xs: [f64], absolute: bool, sign: f64) -> f64 {
+    let low = std.simd.f64x4.splat(std.f64.NEG_INFINITY)
+    let k = std.simd.f64x4.splat(sign)
+    let best = [low, low, low, low]
+    let i: u64 = 0
+    while i + 16 <= xs.len() {
+        let part = xs[i..i + 16]
+        for c in 0..4u64 {
+            let v = std.simd.f64x4.load_slice(part, 4 * c)
+            best[c] = std.simd.f64x4.max((if absolute { std.simd.f64x4.abs(v) } else { v }) * k, best[c])
+        }
+        i += 16
+    }
+    let most = std.simd.f64x4.reduce_max(
+        std.simd.f64x4.max(std.simd.f64x4.max(best[0], best[1]), std.simd.f64x4.max(best[2], best[3])))
+    while i < xs.len() {
+        most = most.max(sign * (if absolute { xs[i].abs() } else { xs[i] }))
+        i += 1
+    }
+    most
+}

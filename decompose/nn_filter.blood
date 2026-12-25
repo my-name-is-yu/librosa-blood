@@ -138,6 +138,18 @@ priv fn linear_filter(
         for t in 0..l.n {
             let (from, to) = (links.indptr[t], links.indptr[t + 1])
             if from == to { continue }
+            if l.inner == 1 {
+                let lane = data[o * l.n..(o + 1) * l.n]
+                let (who, weights) = (links.indices.view_of()[from..to], links.data.view_of()[from..to])
+                let sum = 0.0
+                if options.aggregate == .Average {
+                    for e in 0..who.len() { sum += weights[e] * lane[who[e]] }
+                } else {
+                    for j in who { sum += lane[j] }
+                }
+                out[o * l.n + t] = sum / scale[t]
+                continue
+            }
             let row = out.slice_mut((o * l.n + t) * l.inner, (o * l.n + t + 1) * l.inner)
             for v in mut row { v = 0.0 }
             for e in from..to {

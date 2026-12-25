@@ -123,6 +123,10 @@ priv fn sync_apply<T: std.Copy>(
         for j in 0..slices.len() {
             let s = slices[j]
             let end = std.num.min(s.end, l.n)
+            if l.inner == 1 && s.step == 1 {
+                out[o * slices.len() + j] = f(data[o * l.n + std.num.min(s.start, end)..o * l.n + end])?
+                continue
+            }
             for i in 0..l.inner {
                 segment.clear()
                 let k = s.start

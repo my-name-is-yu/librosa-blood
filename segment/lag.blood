@@ -25,15 +25,38 @@ pub fn recurrence_to_lag(
 ) -> librosa.Array fails { librosa.Error } {
     let axis = time_axis(options.axis)?
     check_recurrence(rec.rows(), rec.cols(), rec.ndim())?
-    let shear = librosa.util.ShearOptions { factor: -1, axis: axis.to_i64() }
-    if !options.pad { return librosa.util.shear(rec, shear)? }
     let t = rec.rows()
-    let padded = librosa.Array.zeros(if axis == 0 { [t, 2 * t] } else { [2 * t, t] })
-    for i in 0..t {
-        for j in 0..t { padded.set(i, j, rec.at(i, j)) }
+    let lags = if options.pad { 2 * t } else { t }
+    let from = rec.data.view_of()
+    if axis == 0 {
+        let out = librosa.Array.zeros([t, lags])
+        for r in 0..t {
+            let row = from[r * t..(r + 1) * t]
+            let to = out.data.slice_mut(r * lags, (r + 1) * lags)
+            for c in r..t { to[c - r] = row[c] }
+            for c in 0..r { to[lags - r + c] = row[c] }
+        }
+        return out
     }
-    librosa.util.shear(padded, shear)?
+    let out = librosa.Array.zeros([lags, t])
+    // A few columns at a time, so that the output rows that a diagonal band touches stay in the cache.
+    let left: u64 = 0
+    while left < t {
+        let right = std.num.min(left + LAG_BLOCK, t)
+        for r in 0..t {
+            let row = from[r * t..(r + 1) * t]
+            for c in left..right {
+                let lag = if r >= c { r - c } else { lags + r - c }
+                out.data[lag * t + c] = row[c]
+            }
+        }
+        left = right
+    }
+    out
 }
+
+/// Columns that are moved together: a cache line of them.
+priv const LAG_BLOCK: u64 = 8
 
 /// `recurrence_to_lag` for a sparse matrix.
 pub fn recurrence_to_lag_sparse(
@@ -61,8 +84,27 @@ priv fn lag_length(rows: u64, cols: u64, ndim: u64, axis: u64) -> u64 fails { li
 pub fn lag_to_recurrence(lag: librosa.Array, axis: i64 = -1) -> librosa.Array fails { librosa.Error } {
     let a = time_axis(axis)?
     let t = lag_length(lag.rows(), lag.cols(), lag.ndim(), a)?
-    let rec = librosa.util.shear(lag, .{ factor: 1, axis: a.to_i64() })?
-    librosa.Array.new([t, t], [rec.at(k / t, k % t) for k in 0..t * t])
+    let (from, lags) = (lag.data.view_of(), if a == 0 { lag.cols() } else { lag.rows() })
+    let out = librosa.Array.zeros([t, t])
+    if a == 0 {
+        for r in 0..t {
+            let row = from[r * lags..(r + 1) * lags]
+            let to = out.data.slice_mut(r * t, (r + 1) * t)
+            for c in r..t { to[c] = row[c - r] }
+            for c in 0..r { to[c] = row[lags - r + c] }
+        }
+        return out
+    }
+    let left: u64 = 0
+    while left < t {
+        let right = std.num.min(left + LAG_BLOCK, t)
+        for r in 0..t {
+            let to = out.data.slice_mut(r * t, (r + 1) * t)
+            for c in left..right { to[c] = from[(if r >= c { r - c } else { lags + r - c }) * t + c] }
+        }
+        left = right
+    }
+    out
 }
 
 /// `lag_to_recurrence` for a sparse matrix.

@@ -119,6 +119,8 @@ pub fn tempogram(
     let plan = librosa.fft.RealPlan.new(librosa.fft.next_pow2(2 * win - 1))
     let work = plan.work(4)
     window.append_move(Vec.filled<f64>(plan.n - win, 0.0))
+    let scaled = options.norm == .Some(.Inf)
+    let finite = true
     for b in 0..out.batches() {
         // Zeros let every frame reach as far as the transform.
         let x = padded.row(b).to_vec()
@@ -134,11 +136,39 @@ pub fn tempogram(
                 work.im[i] = 0.0
             }
             plan.inverse(mut work)
-            for k in 0..win { for q in 0..lanes { to[k * frames + t + q] = plan.signal_at(work, q, k) } }
+            // Columns are not next to each other in memory, so the most common norm is applied before they are stored.
+            let peaks = if scaled { rhythm_peaks(plan, work, win) } else { std.simd.f64x4.splat(1.0) }
+            for q in 0..lanes { finite = finite && std.simd.f64x4.lane(peaks, q).is_finite() }
+            let small = peaks < std.simd.f64x4.splat(librosa.util.tiny())
+            let lengths = std.simd.f64x4.select(small, std.simd.f64x4.splat(1.0), peaks)
+            for k in 0..win {
+                let four = rhythm_lag(plan, work, k) / lengths
+                let at = k * frames + t
+                if lanes == 4 { std.simd.f64x4.store_slice(four, mut to, at) } else {
+                    for q in 0..lanes { to[at + q] = std.simd.f64x4.lane(four, q) }
+                }
+            }
             t += lanes
         }
     }
+    if scaled && finite { return out }
     librosa.util.normalize(out, .{ norm: options.norm, axis: .Some(-2) })?
+}
+
+/// Element `k` of the four signals in `work`, whose plan has an even length.
+@inline
+priv fn rhythm_lag(plan: librosa.fft.RealPlan, work: librosa.fft.Work, k: u64) -> simd<f64, 4> {
+    std.simd.f64x4.load_slice(if k % 2 == 0 { work.re.view_of() } else { work.im.view_of() }, k / 2 * 4)
+}
+
+/// The largest magnitude among the first `win` elements of each of the four signals in `work`; NaN if there is one.
+priv fn rhythm_peaks(plan: librosa.fft.RealPlan, work: librosa.fft.Work, win: u64) -> simd<f64, 4> {
+    let peak = std.simd.f64x4.splat(0.0)
+    for k in 0..win {
+        let v = std.simd.f64x4.abs(rhythm_lag(plan, work, k))
+        peak = std.simd.f64x4.select(peak >= v, peak, std.simd.f64x4.select(peak == peak, v, peak))
+    }
+    peak
 }
 
 pub struct FourierTempogramOptions {

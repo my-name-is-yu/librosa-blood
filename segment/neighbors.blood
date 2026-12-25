@@ -1,8 +1,5 @@
 namespace librosa.segment
 
-/// The nearest observations to each query, closest first, `k` per row.
-priv struct Neighbors { k: u64, distances: Vec<f64>, indices: Vec<u64> }
-
 /// The distances and indices of the closest observations seen so far, as a max-heap.
 priv struct NearestHeap { values: Vec<f64>, indices: Vec<u64> }
 
@@ -155,11 +152,44 @@ priv fn check_observations(x: librosa.Array, metric: Metric) fails { librosa.Err
     if metric == .Precomputed && x.data.view_of().any({ v => v < 0.0 }) { fail bad("precomputed distances must not be negative") }
 }
 
-/// The `k` rows of `fit` nearest to each row of `query`, or to each row of `fit` other than itself.
+/// Which kernel gives `reduced_distance`, for the metrics that have one.
+priv fn kernel_of(metric: Metric) -> Option<librosa.linalg.PairSum> {
+    match metric {
+        .Euclidean | .SqEuclidean | .Mahalanobis => .Some(.Squares)
+        .Cityblock => .Some(.Magnitudes)
+        .Chebyshev => .Some(.Largest)
+        .Cosine | .Correlation => .Some(.Products)
+        _ => .None
+    }
+}
+
+/// Finds neighbours for one query after the other.
+priv struct Finder {
+    metric: Metric
+    points: librosa.Array
+    queries: librosa.Array
+    /// The queries are the points, and none is its own neighbour.
+    among_itself: bool
+    search: Search
+    tiles: Option<librosa.linalg.PointTiles>
+    /// How many observations a search asks for, counting the query itself when it is one of them.
+    wanted: u64
+    heap: NearestHeap
+    block: NearestHeap
+    /// The reduced distance of every point from the current query.
+    all: Vec<f64>
+    /// The result for the current query: `found` neighbours by ascending index and their reduced distances.
+    found: u64
+    near: Vec<f64>
+    who: Vec<u64>
+    ranks: Vec<f64>
+}
+
+/// Prepares to find up to `k` rows of `fit` for each row of `query`, or for each row of `fit` other than itself.
 /// `k` must not exceed the number of candidates.
-priv fn nearest(
-    fit: librosa.Array, query: Option<librosa.Array>, k: u64, metric: Metric
-) -> Neighbors fails { librosa.Error } {
+priv fn finder_new(
+    fit: librosa.Array, query: Option<view librosa.Array>, k: u64, metric: Metric
+) -> Finder fails { librosa.Error } {
     check_observations(fit, metric)?
     let among_itself = query.is_none()
     if query is .Some(q) {
@@ -173,61 +203,213 @@ priv fn nearest(
     let n = fit.rows()
     if metric == .Precomputed { points = librosa.Array.new([n, 1], [i.to_f64() for i in 0..n]) }
     let search = choose_search(points, queries.rows(), k, metric)
-    // Each observation finds itself too, and is dropped afterwards.
+    let tiles: Option<librosa.linalg.PointTiles> = if kernel_of(metric).is_some() && !(search is .Tree(_)) {
+        .Some(librosa.linalg.PointTiles.new(points.data, n, points.cols()))
+    } else { .None }
+    let size = if tiles is .Some(t) { t.padded() } else { n }
     let wanted = if among_itself { k + 1 } else { k }
-    let heap = heap_new(wanted)
-    let block = heap_new(wanted)
-    let out = Neighbors {
-        k, distances: Vec.with_capacity(k * queries.rows()), indices: Vec.with_capacity(k * queries.rows()),
+    // Room for the neighbours and for candidates that turn out to be too far away.
+    let room = n + 4
+    Finder {
+        metric, points: move points, queries: move queries, among_itself, search: move search, tiles: move tiles, wanted
+        heap: heap_new(wanted), block: heap_new(wanted), all: Vec.filled<f64>(size, 0.0)
+        found: 0, near: Vec.filled<f64>(room, 0.0), who: Vec.filled<u64>(room, 0), ranks: Vec.filled<f64>(room, 0.0)
     }
-    for i in 0..queries.rows() {
-        let q = queries.row(i)
-        heap_reset(mut heap)
-        match search {
-            .Tree(t) => tree_search(t, 0, tree_bound(t, 0, q), q, mut heap)
-            .Heap(by_query) => {
-                if by_query {
-                    for j in 0..n { heap_offer(mut heap, reduced_distance(q, points.row(j), metric), j) }
-                } else {
-                    for b in 0..(n + BLOCK - 1) / BLOCK {
-                        heap_reset(mut block)
-                        for j in b * BLOCK..std.num.min((b + 1) * BLOCK, n) {
-                            heap_offer(mut block, reduced_distance(q, points.row(j), metric), j)
-                        }
-                        for j in 0..wanted { heap_offer(mut heap, block.values[j], block.indices[j]) }
-                    }
-                }
+}
+
+/// Finds the first `limit` neighbours of query `i` among those at least `width` positions away. `guess` carries
+/// the distance to look within from one query to the next; it affects the speed only.
+priv fn find_neighbors(mut f: Finder, i: u64, limit: u64, width: u64, mut guess: f64) fails { librosa.Error } {
+    if !(f.search is .Tree(_)) {
+        f.measure(i)
+        // Without equal distances there is only one answer, and no need to reproduce a search. An observation
+        // has to be nearest to itself, or the search may take another one for it.
+        if !(f.metric is .Precomputed | .NanEuclidean) && f.closest(i, limit, width, mut guess) { return }
+    }
+    f.search_heap(i)
+    if f.heap.indices.view_of().any({ j => j == NOBODY }) { fail bad("the distances between observations overflow") }
+    if !(f.search is .Sort) { sort_both(mut f.heap.values, mut f.heap.indices, 2 * floor_log2(f.wanted)) }
+    // Among more duplicates than were asked for, an observation may miss itself: the first goes instead.
+    let skip = if f.among_itself { f.heap.indices.view_of().find_index({ j => j == i }) ?? 0 } else { NOBODY }
+    let row: Vec<Ranked> = []
+    for e in 0..f.wanted {
+        let j = f.heap.indices[e]
+        if e == skip || (if i > j { i - j } else { j - i }) < width { continue }
+        if row.len() == limit { break }
+        row.push(Ranked { value: f.heap.values[e], index: j })
+    }
+    row.sort_by { a, b => a.index.cmp(b.index) }
+    f.found = row.len()
+    for e in 0..row.len() {
+        f.near[e] = row[e].value
+        f.who[e] = row[e].index
+    }
+}
+
+/// Fills `all` for query `i`.
+priv fn Finder.measure(mut f: Finder, i: u64) {
+    let q = f.queries.row(i)
+    let n = f.points.rows()
+    if kernel_of(f.metric) is .Some(how) && f.tiles is .Some(t) {
+        t.sums(q, how, mut f.all)
+        if how == .Products {
+            for v in mut f.all {
+                let d = 1.0 - v
+                v = if d < 0.0 { 0.0 } else if d > 2.0 { 2.0 } else { d }
             }
-            .Sort => {
-                let all = [Ranked {
-                    value: if among_itself && i == j && !(metric is .Precomputed | .NanEuclidean) { 0.0 } else {
-                        reduced_distance(q, points.row(j), metric)
-                    },
-                    index: j,
-                } for j in 0..n]
-                // NaN has no place in the order that the selection uses.
-                if wanted < n && !all.any({ r => r.value.is_nan() }) {
-                    nth_element(mut all, wanted - 1)
-                    all.truncate(wanted)
-                }
-                all.sort_by { a, b => sort_order(a, b) }
-                for j in 0..wanted {
-                    heap.values[j] = all[j].value
-                    heap.indices[j] = all[j].index
+        }
+    } else {
+        for j in 0..n { f.all[j] = reduced_distance(q, f.points.row(j), f.metric) }
+    }
+    if f.search is .Sort && f.among_itself && !(f.metric is .Precomputed | .NanEuclidean) { f.all[i] = 0.0 }
+}
+
+/// Selects the `limit` smallest elements of `all` outside the band around `i`. Returns false when ties make
+/// the choice ambiguous, or when `all` holds an infinity or NaN.
+priv fn Finder.closest(mut f: Finder, i: u64, limit: u64, width: u64, mut guess: f64) -> bool {
+    let n = f.points.rows()
+    let all = f.all.view_of()[..n]
+    let odd: u64 = 0
+    for v in all { odd |= if v < std.f64.INFINITY { 0 } else { 1 } }
+    if odd != 0 { return false }
+    let reach = if f.among_itself { std.num.max(width, 1) } else { 0 }
+    let (low, high) = if reach == 0 { (n, n) } else { (i.saturating_sub(reach - 1), std.num.min(i + reach, n)) }
+    let count = std.num.min(limit, n - (high - low))
+    f.found = 0
+    if count == 0 { return true }
+    let near = f.near.view_of_mut()
+    let who = f.who.view_of_mut()
+    let within = if count == n - (high - low) { std.f64.INFINITY } else { guess }
+    loop {
+        let found = gather(all, 0, low, within, mut near, mut who, 0)
+        found = gather(all, high, n, within, mut near, mut who, found)
+        if found >= count {
+            f.found = found
+            break
+        }
+        within = std.f64.INFINITY
+    }
+    if f.found == count { return true }
+    let ranks = f.ranks.slice_mut(0, f.found)
+    for e in 0..f.found { ranks[e] = near[e] }
+    let furthest = kth_smallest(mut ranks, count - 1)
+    guess = 1.25 * furthest
+    let kept: u64 = 0
+    for e in 0..f.found {
+        let v = near[e]
+        near[kept] = v
+        who[kept] = who[e]
+        kept += if v <= furthest { 1 } else { 0 }
+    }
+    f.found = kept
+    kept == count
+}
+
+/// Appends the elements of `all[from..to]` up to `within`, and their indices, to the first `found` ones of `near`
+/// and `who`. Returns the new count. Both need four more places than that.
+priv fn gather(all: [f64], from: u64, to: u64, within: f64, mut near: [f64], mut who: [u64], found: u64) -> u64 {
+    let limit = std.simd.f64x4.splat(within)
+    let count = found
+    let j = from
+    while j + 4 <= to {
+        let v = std.simd.f64x4.load_slice(all, j)
+        let hits = std.simd.boolx4.bitmask(v <= limit)
+        if hits != 0 {
+            let values = std.simd.f64x4.to_array(v)
+            let at: u64 = 0
+            for l in 0..4u64 {
+                near[count + at] = values[l]
+                who[count + at] = j + l
+                at += (hits >> l.to_u32() & 1).to_u64()
+            }
+            count += at
+        }
+        j += 4
+    }
+    while j < to {
+        if all[j] <= within {
+            near[count] = all[j]
+            who[count] = j
+            count += 1
+        }
+        j += 1
+    }
+    count
+}
+
+/// Element `k` of `xs` in ascending order. Reorders `xs`, which must not contain NaN.
+priv fn kth_smallest(mut xs: [f64], k: u64) -> f64 {
+    let (from, to): (u64, u64) = (0, xs.len())
+    let rounds = 2 * floor_log2(to) + 2
+    while to - from > 12 {
+        if rounds == 0 {
+            std.slice.sort_f64(mut xs[from..to])
+            return xs[k]
+        }
+        rounds -= 1
+        let (a, b, c) = (xs[from], xs[from + (to - from) / 2], xs[to - 1])
+        let pivot = a.min(b).max(a.max(b).min(c))
+        let (i, j) = (from, to - 1)
+        loop {
+            while xs[i] < pivot { i += 1 }
+            while xs[j] > pivot { j -= 1 }
+            if i >= j { break }
+            xs.swap(i, j)
+            i += 1
+            j -= 1
+        }
+        // Everything before `i` is at most the pivot, everything from `i` on at least.
+        if i == from { i += 1 }
+        if k < i { to = i } else { from = i }
+    }
+    for i in from + 1..to {
+        let v = xs[i]
+        let j = i
+        while j > from && xs[j - 1] > v {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = v
+    }
+    xs[k]
+}
+
+/// Puts the `wanted` observations nearest to query `i` into `heap`, as scikit-learn finds them. Except for
+/// a tree, this needs `measure` first.
+priv fn Finder.search_heap(mut f: Finder, i: u64) {
+    let (n, wanted) = (f.points.rows(), f.wanted)
+    let all = f.all.view_of()
+    heap_reset(mut f.heap)
+    match f.search {
+        .Tree(t) => {
+            let q = f.queries.row(i)
+            tree_search(t, 0, tree_bound(t, 0, q), q, mut f.heap)
+        }
+        .Heap(by_query) => {
+            if by_query {
+                for j in 0..n { heap_offer(mut f.heap, all[j], j) }
+            } else {
+                for b in 0..(n + BLOCK - 1) / BLOCK {
+                    heap_reset(mut f.block)
+                    for j in b * BLOCK..std.num.min((b + 1) * BLOCK, n) { heap_offer(mut f.block, all[j], j) }
+                    for j in 0..wanted { heap_offer(mut f.heap, f.block.values[j], f.block.indices[j]) }
                 }
             }
         }
-        if heap.indices.view_of().any({ j => j == NOBODY }) { fail bad("the distances between observations overflow") }
-        if !(search is .Sort) { sort_both(mut heap.values, mut heap.indices, 2 * floor_log2(wanted)) }
-        // Among more duplicates than were asked for, an observation may miss itself: the first goes instead.
-        let skip = if among_itself { heap.indices.view_of().find_index({ j => j == i }) ?? 0 } else { NOBODY }
-        for j in 0..wanted {
-            if j == skip { continue }
-            out.distances.push(from_reduced(if heap.values[j] < 0.0 { 0.0 } else { heap.values[j] }, metric))
-            out.indices.push(heap.indices[j])
+        .Sort => {
+            let ranked = [Ranked { value: all[j], index: j } for j in 0..n]
+            // NaN has no place in the order that the selection uses.
+            if wanted < n && !ranked.any({ r => r.value.is_nan() }) {
+                nth_element(mut ranked, wanted - 1)
+                ranked.truncate(wanted)
+            }
+            ranked.sort_by { a, b => sort_order(a, b) }
+            for j in 0..wanted {
+                f.heap.values[j] = ranked[j].value
+                f.heap.indices[j] = ranked[j].index
+            }
         }
     }
-    out
 }
 
 /// By value with NaN last, then by index.

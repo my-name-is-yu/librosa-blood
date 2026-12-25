@@ -1,0 +1,132 @@
+// Kernel: PointTiles.sums evaluates distances to 16 points at a time, one feature after the other.
+// Reference: tests/linalg_tests.blood#tile_reference
+// Test: tests/linalg_tests.blood#point tiles match scalar sums over the features of each point
+namespace librosa.linalg
+
+/// How many points a tile holds.
+pub const TILE_POINTS: u64 = 16
+
+/// Points laid out for comparing one vector with all of them. In each tile the first feature of all its points
+/// comes first, then the second, and so on. The last tile is filled up with zeros.
+pub struct PointTiles { pub n: u64, pub d: u64, priv data: Vec<f64> }
+
+/// What `PointTiles.sums` computes from the differences `v` between two vectors, or from the vectors themselves.
+@derive(Copy, Eq, Show)
+pub enum PairSum {
+    /// `v * v`, added up.
+    Squares
+    /// `|v|`, added up.
+    Magnitudes
+    /// The largest `|v|`; NaN when any is.
+    Largest
+    /// The inner product.
+    Products
+}
+
+/// The `n` rows of `d` features in `points`.
+pub fn PointTiles.new(points: [f64], n: u64, d: u64) -> PointTiles {
+    assert points.len() == n * d
+    let data = Vec.filled<f64>((n + TILE_POINTS - 1) / TILE_POINTS * TILE_POINTS * d, 0.0)
+    for j in 0..n {
+        let (tile, lane) = (j / TILE_POINTS * TILE_POINTS * d, j % TILE_POINTS)
+        let row = points[j * d..(j + 1) * d]
+        for f in 0..d { data[tile + f * TILE_POINTS + lane] = row[f] }
+    }
+    PointTiles { n, d, data: move data }
+}
+
+/// The length of the results of `sums`: the number of points with those that fill up the last tile.
+pub fn PointTiles.padded(t: PointTiles) -> u64 { (t.n + TILE_POINTS - 1) / TILE_POINTS * TILE_POINTS }
+
+/// Compares `q` with every point. Except for `Products`, the features are added in order, which gives exactly what
+/// a scalar loop gives. What follows the first `n` results is unspecified.
+pub fn PointTiles.sums(t: PointTiles, q: [f64], how: PairSum, mut out: [f64]) {
+    assert q.len() == t.d && out.len() == t.padded()
+    match how {
+        .Squares => tile_each(t, q, mut out) { s, v => s + v * v }
+        .Magnitudes => tile_each(t, q, mut out) { s, v => s + v.abs() }
+        // Both comparisons are false for NaN, in the sum or in the difference.
+        .Largest => tile_each(t, q, mut out) { s, v =>
+            let a = v.abs()
+            std.simd.f64x4.select(s >= a, s, std.simd.f64x4.select(s == s, a, s))
+        }
+        .Products => tile_products(t, q, mut out)
+    }
+}
+
+@inline
+priv fn tile_each(
+    t: PointTiles, q: [f64], mut out: [f64], step: (simd<f64, 4>, simd<f64, 4>) -> simd<f64, 4> from { step }
+) {
+    let size = TILE_POINTS * t.d
+    let all = t.data.view_of()
+    for b in 0..out.len() / TILE_POINTS {
+        let tile = all[b * size..(b + 1) * size]
+        let zero = std.simd.f64x4.splat(0.0)
+        let sums = [zero, zero, zero, zero]
+        for f in 0..q.len() {
+            let p = tile[f * TILE_POINTS..f * TILE_POINTS + TILE_POINTS]
+            let x = std.simd.f64x4.splat(q[f])
+            for c in 0..4u64 { sums[c] = step(sums[c], x - std.simd.f64x4.load_slice(p, 4 * c)) }
+        }
+        tile_store(sums[0], sums[1], sums[2], sums[3], mut out[b * TILE_POINTS..(b + 1) * TILE_POINTS])
+    }
+}
+
+@inline
+priv fn tile_store(
+    s0: simd<f64, 4>, s1: simd<f64, 4>, s2: simd<f64, 4>, s3: simd<f64, 4>, mut to: [f64]
+) {
+    std.simd.f64x4.store_slice(s0, mut to, 0)
+    std.simd.f64x4.store_slice(s1, mut to, 4)
+    std.simd.f64x4.store_slice(s2, mut to, 8)
+    std.simd.f64x4.store_slice(s3, mut to, 12)
+}
+
+/// Pairs of features that `tile_products` adds up before it starts new sums, which limits rounding errors.
+priv const TILE_PAIRS: u64 = 32
+
+priv fn tile_products(t: PointTiles, q: [f64], mut out: [f64]) {
+    let size = TILE_POINTS * t.d
+    let all = t.data.view_of()
+    let zero = std.simd.f64x4.splat(0.0)
+    for b in 0..out.len() / TILE_POINTS {
+        let tile = all[b * size..(b + 1) * size]
+        let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+        let from: u64 = 0
+        while from < t.d {
+            let pairs = std.num.min((t.d - from) / 2, TILE_PAIRS)
+            // Even and odd features have their own sums, so that no addition waits for the one before.
+            let (e0, e1, e2, e3) = (zero, zero, zero, zero)
+            let (o0, o1, o2, o3) = (zero, zero, zero, zero)
+            for k in 0..pairs {
+                let f = from + 2 * k
+                let p = tile[f * TILE_POINTS..f * TILE_POINTS + 2 * TILE_POINTS]
+                let (x, y) = (std.simd.f64x4.splat(q[f]), std.simd.f64x4.splat(q[f + 1]))
+                e0 = std.simd.f64x4.fma(x, std.simd.f64x4.load_slice(p, 0), e0)
+                e1 = std.simd.f64x4.fma(x, std.simd.f64x4.load_slice(p, 4), e1)
+                e2 = std.simd.f64x4.fma(x, std.simd.f64x4.load_slice(p, 8), e2)
+                e3 = std.simd.f64x4.fma(x, std.simd.f64x4.load_slice(p, 12), e3)
+                o0 = std.simd.f64x4.fma(y, std.simd.f64x4.load_slice(p, 16), o0)
+                o1 = std.simd.f64x4.fma(y, std.simd.f64x4.load_slice(p, 20), o1)
+                o2 = std.simd.f64x4.fma(y, std.simd.f64x4.load_slice(p, 24), o2)
+                o3 = std.simd.f64x4.fma(y, std.simd.f64x4.load_slice(p, 28), o3)
+            }
+            from += 2 * pairs
+            if from + 1 == t.d {
+                let p = tile[from * TILE_POINTS..from * TILE_POINTS + TILE_POINTS]
+                let x = std.simd.f64x4.splat(q[from])
+                e0 = std.simd.f64x4.fma(x, std.simd.f64x4.load_slice(p, 0), e0)
+                e1 = std.simd.f64x4.fma(x, std.simd.f64x4.load_slice(p, 4), e1)
+                e2 = std.simd.f64x4.fma(x, std.simd.f64x4.load_slice(p, 8), e2)
+                e3 = std.simd.f64x4.fma(x, std.simd.f64x4.load_slice(p, 12), e3)
+                from += 1
+            }
+            s0 += e0 + o0
+            s1 += e1 + o1
+            s2 += e2 + o2
+            s3 += e3 + o3
+        }
+        tile_store(s0, s1, s2, s3, mut out[b * TILE_POINTS..(b + 1) * TILE_POINTS])
+    }
+}

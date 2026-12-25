@@ -3,7 +3,7 @@ namespace librosa
 /// Fails unless `y` has at least one axis and holds only finite values.
 priv fn audio_validate(y: Array) fails { Error } {
     if y.ndim() == 0 { fail .Parameter { message: "audio data must be at least one-dimensional" } }
-    for x in y.data { if !x.is_finite() { fail .Parameter { message: "audio buffer is not finite everywhere" } } }
+    if !librosa.util.all_finite(y.data) { fail .Parameter { message: "audio buffer is not finite everywhere" } }
 }
 
 /// How many vectors lie along the last axis of `y`.
@@ -318,40 +318,22 @@ pub fn envelope(y: Array, options: EnvelopeOptions) -> Array fails { Error } {
     shape[shape.len() - 1] = if n == 0 { 0 } else { (n - 1) / hop + 1 }
     let out: Vec<f64> = Vec.with_capacity(shape_size(shape))
     if n == 0 { return Array.new(move shape, move out) }
-    let before = if options.center { (size / 2).to_i64() } else { 0 }
+    let before = if options.center { size / 2 } else { 0 }
     for r in 0..audio_rows(y) {
         let row = y.row(r)
+        if rank == 0 || rank == size - 1 {
+            let sign = if rank == size - 1 { 1.0 } else { -1.0 }
+            audio_block_extremes(row, size, hop, before, options.mode, options.kind == .MaxAbs, sign, mut out)
+            continue
+        }
         // Window `i` is `line[i..i + size]`.
         let line: Vec<f64> = Vec.with_capacity(n + size - 1)
         for i in 0..n + size - 1 {
-            let x = if options.mode.index(i.to_i64() - before, n) is .Some(at) { row[at] } else { 0.0 }
-            line.push(if options.kind == .MaxAbs { x.abs() } else { x })
+            line.push(if options.mode.index(i.to_i64() - before.to_i64(), n) is .Some(at) { row[at] } else { 0.0 })
         }
-        if rank == size - 1 {
-            audio_sliding_max(line, size, hop, 1.0, mut out)
-        } else if rank == 0 {
-            audio_sliding_max(line, size, hop, -1.0, mut out)
-        } else {
-            audio_sliding_rank(line, size, hop, rank, mut out)
-        }
+        audio_sliding_rank(line, size, hop, rank, mut out)
     }
     Array.new(move shape, move out)
-}
-
-/// Pushes the maximum of `sign * line[i..i + size]`, times `sign`, for every `hop`-th window.
-priv fn audio_sliding_max(line: [f64], size: u64, hop: u64, sign: f64, mut out: Vec<f64>) {
-    // Indices whose values decrease from `head` on; the window's maximum is first.
-    let queue: Vec<u64> = Vec.with_capacity(line.len())
-    let head: u64 = 0
-    for j in 0..line.len() {
-        let x = line[j] * sign
-        while queue.len() > head && line[queue[queue.len() - 1]] * sign <= x { queue.truncate(queue.len() - 1) }
-        queue.push(j)
-        if j + 1 < size { continue }
-        let i = j + 1 - size
-        while queue[head] < i { head += 1 }
-        if i % hop == 0 { out.push(line[queue[head]]) }
-    }
 }
 
 /// Pushes the `rank`-th smallest value, counting from 0, of every `hop`-th window of `size` elements.
