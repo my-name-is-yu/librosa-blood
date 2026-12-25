@@ -482,6 +482,9 @@ pub fn Plan.rfft(p: Plan, x: [f64]) -> Vec<librosa.Complex> {
     let w = p.work()
     for i in 0..std.num.min(p.n, x.len()) { w.re[i] = x[i] }
     p.forward_work(mut w)
+    // These bins are real, but rounding can leave a trace.
+    w.im[0] = 0.0
+    if p.n % 2 == 0 { w.im[p.n / 2] = 0.0 }
     [librosa.Complex { re: w.re[k], im: w.im[k] } for k in 0..p.n / 2 + 1]
 }
 
@@ -571,8 +574,12 @@ priv fn load4(a: [f64], b: [f64], c: [f64], d: [f64], win: [f64], mut re: [f64],
 /// Turns the loaded signals into their spectra: bin `k` is in `re` and `im` at `k * lanes + lane`.
 pub fn RealPlan.forward(p: RealPlan, mut w: Work) {
     p.plan.forward_work(mut w)
-    if p.n % 2 == 1 { return }
     let (h, s) = (p.n / 2, w.lanes)
+    if p.n % 2 == 1 {
+        // This bin is real, but rounding can leave a trace.
+        for q in 0..s { w.im[q] = 0.0 }
+        return
+    }
     for q in 0..s {
         let (a, b) = (w.re[q], w.im[q])
         w.re[q] = a + b
