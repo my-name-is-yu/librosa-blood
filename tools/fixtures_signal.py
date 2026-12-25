@@ -80,6 +80,15 @@ for name, wp, ws, gpass, gstop in [
 for n in (1, 2, 5):
     save(f"ellip_stop_{n}", sg.ellip(n, 1, 50, [0.3, 0.6], "bandstop", output="sos"))
 
+for family in ("butter", "cheby1", "cheby2"):
+    for name, wp, ws, gpass, gstop in [
+        ("low", 0.2, 0.3, 1, 40), ("high", 0.5, 0.35, 0.5, 60), ("wide", [0.2, 0.5], [0.1, 0.6], 2, 50),
+        ("narrow", [0.098, 0.102], [0.096, 0.104], 1, 50),
+    ]:  # fmt: skip
+        z, p, k = sg.iirdesign(wp, ws, gpass, gstop, ftype=family, output="zpk")
+        save(f"iirdesign_{family}_{name}_zpk", [len(z), len(p), k])
+        save(f"iirdesign_{family}_{name}_sos", sg.iirdesign(wp, ws, gpass, gstop, ftype=family, output="sos"))
+
 # Resampling
 for num in (60, 30, 31, 45, 90, 101):
     save(f"resample_{num}", sg.resample(x, num, axis=-1))
@@ -87,13 +96,17 @@ save("resample_odd", sg.resample(x[..., :59], 100, axis=-1))
 for up, down in ((1, 2), (2, 1), (3, 2), (160, 147), (6, 4), (2, 7)):
     save(f"resample_poly_{up}_{down}", sg.resample_poly(x, up, down, axis=-1))
 # Content below 0.8 of the lowest Nyquist frequency used, faded in and out.
-t = np.arange(700)
-band = sum(np.cos(2 * np.pi * f * t + p) for f, p in ((0.01, 0), (0.05, 1), (0.13, 2), (0.19, 3)))
-band = band * sg.windows.hann(len(t)) ** 4
+def band_at(t, n=700):
+    tones = sum(np.cos(2 * np.pi * f * t + p) for f, p in ((0.01, 0), (0.05, 1), (0.13, 2), (0.19, 3)))
+    return tones * (0.5 - 0.5 * np.cos(2 * np.pi * t / (n - 1))) ** 4 * (t <= n - 1)
+
+
+band = band_at(np.arange(700))
 save("band", band)
 for orig, target in ((22050, 11025), (22050, 44100), (22050, 16000), (16000, 22050), (3.0, 3.7)):
     want = librosa.resample(band, orig_sr=orig, target_sr=target, res_type="soxr_vhq")
     save(f"soxr_vhq_{orig}_{target}", want)
+    save(f"band_{orig}_{target}", band_at(np.arange(len(want)) * orig / target))
 save("soxr_lq", librosa.resample(band, orig_sr=1, target_sr=2, res_type="soxr_lq"))
 save("soxr_qq", librosa.resample(band, orig_sr=22050, target_sr=16000, res_type="soxr_qq"))
 
@@ -161,6 +174,9 @@ for n, angle in ((9, 20.0), (10, -13.5), (7, 45.0), (6, 90.0)):
     k = np.diag(sg.get_window("hann", n, fftbins=False)) + 0.01 * g[:n, :n]
     save(f"rotate_in_{n}", k)
     save(f"rotate_{n}", ndi.rotate(k, angle, order=5, prefilter=False))
+# Angles that put points right on the edge of the input, where rounding decides if they count.
+for i, (shape, angle) in enumerate([((4, 8), 30), ((1, 8), 405), ((1, 10), 135), ((7, 1), 405), ((11, 2), 120)]):
+    save(f"rotate_edge_{i}", ndi.rotate(g.ravel()[: np.prod(shape)].reshape(shape), angle, order=5, prefilter=False))
 peaks = np.zeros_like(g)
 peaks[sg.argrelmax(g, axis=0)] = 1
 save("argrelmax", peaks)

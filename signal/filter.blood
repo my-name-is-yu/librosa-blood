@@ -49,8 +49,9 @@ pub fn lfilter(b: [f64], a: [f64], x: librosa.Array) -> librosa.Array fails { li
 pub fn lfilter_from(b: [f64], a: [f64], x: librosa.Array, zi: librosa.Array) -> Filtered fails { librosa.Error } {
     let f = normalized_tf(b, a)?
     let order = f.b.len() - 1
+    if x.shape.is_empty() { fail bad_parameter("the input must have at least one axis") }
     let n = x.cols()
-    let lines = librosa.shape_size(x.shape.view_of()[..std.num.max(x.shape.len(), 1) - 1])
+    let lines = librosa.shape_size(x.shape.view_of()[..x.shape.len() - 1])
     if zi.cols() != order || (zi.data.len() != order && zi.data.len() != order * lines) {
         fail bad_parameter("the initial state must hold $order values, or $order for each line")
     }
