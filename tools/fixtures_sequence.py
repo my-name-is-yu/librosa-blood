@@ -25,6 +25,8 @@ def dtw(name, *args, **kw):
 METRICS = ["euclidean", "sqeuclidean", "cityblock", "chebyshev", "cosine", "correlation", "canberra", "braycurtis", "hamming"]
 for m in METRICS:
     save("dtw_" + m, sq.dtw(X - 0.5, Y - 0.5, metric=m, backtrack=False))
+save("dtw_seuclidean", sq.dtw(X, Y, metric="seuclidean", backtrack=False))
+save("dtw_jensenshannon", sq.dtw(X, Y, metric="jensenshannon", backtrack=False))
 dtw("dtw", X, Y)
 dtw("dtw_sub", X, Y, subseq=True)
 dtw("dtw_sub_flip", Y, X, subseq=True)
@@ -109,3 +111,64 @@ for n in (8, 9):
         for w in (1, 3, 4, 7):
             save(f"local_{n}_{w}_{int(wrap)}", sq.transition_local(n, w, wrap=wrap))
 save("local_hann", sq.transition_local(6, [5, 4, 3, 5, 5, 4], window="hamming", wrap=True))
+
+# Many small random problems with every option, packed into one file per function: a count, then
+# numbers and arrays (their rank, shape and elements) in the order the tests read them.
+class Tape:
+    def __init__(self):
+        self.data = []
+
+    def num(self, *xs):
+        self.data += [float(x) for x in xs]
+
+    def arr(self, x):
+        x = np.asarray(x, float)
+        self.data += [x.ndim, *x.shape, *x.ravel()]
+
+
+rng = np.random.default_rng(77)
+tape = Tape()
+CASES = 60
+STEPS = [None, [(1, 1), (1, 2), (2, 1)], [(1, 1), (3, 1)], [(0, 2), (2, 0), (1, 1)], [(1, 1)]]
+tape.num(CASES)
+for k in range(CASES):
+    n, m = rng.integers(1, 7, 2)
+    c = rng.integers(0, 5, (n, m)).astype(float)
+    s = STEPS[k % len(STEPS)]
+    count = 3 if s is None else len(s)
+    add = rng.choice([0, 0.5, 1, -0.2], count)
+    mul = rng.choice([1, 0.5, 2, 0], count)
+    subseq, band, rad = k % 2, k % 3 == 0, rng.choice([0.1, 0.25, 0.5, 1.0])
+    tape.arr(c)
+    tape.arr(np.zeros((0, 2)) if s is None else s)
+    tape.arr(add)
+    tape.arr(mul)
+    tape.num(subseq, band, rad)
+    try:
+        r = sq.dtw(C=c.copy(), step_sizes_sigma=None if s is None else np.array(s), weights_add=add, weights_mul=mul,
+                   subseq=bool(subseq), global_constraints=band, band_rad=rad, return_steps=True)
+    except Exception:
+        tape.num(0)
+        continue
+    tape.num(1)
+    for x in r:
+        tape.arr(x)
+save("tape_dtw", tape.data)
+
+tape = Tape()
+tape.num(CASES)
+for k in range(CASES):
+    while True:
+        n, m = rng.integers(1, 8, 2)
+        x = rng.choice([0, 0, 0, 1, 2, 0.5, -1, -0.3], (n, m))
+        kw = dict(gap_onset=rng.choice([0, 0.3, 1, np.inf]), gap_extend=rng.choice([0, 0.1, 1, np.inf]))
+        score, path = sq.rqa(x, knight_moves=k % 3 > 0, **kw)
+        path = path.astype(np.int64)
+        # Skip the paths that Python follows out of the matrix, from the second column upwards.
+        if not len(path) or not (path[0][1] == 1 and path[0][0] >= 2 or path.min() < 0):
+            break
+    tape.arr(x)
+    tape.num(kw["gap_onset"], kw["gap_extend"], k % 3 > 0)
+    tape.arr(score)
+    tape.arr(path)
+save("tape_rqa", tape.data)

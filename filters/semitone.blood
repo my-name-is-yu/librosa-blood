@@ -27,6 +27,8 @@ pub struct SemitoneFilterbankOptions {
     pub passband_ripple: f64 = 1.0
     /// The smallest loss in the stopband, in dB.
     pub stopband_attenuation: f64 = 50.0
+    /// Python's `ftype`.
+    pub family: librosa.signal.FilterFamily = .Elliptic
 }
 
 pub struct SemitoneFilterbank {
@@ -36,8 +38,7 @@ pub struct SemitoneFilterbank {
     pub sample_rates: Vec<f64>
 }
 
-/// Elliptic bandpass filters around each band, for `iirt`. Python can also design Butterworth and
-/// Chebyshev filters; this port has only its default, the elliptic ones.
+/// Bandpass filters around each band, for `iirt`.
 pub fn semitone_filterbank(
     options: SemitoneFilterbankOptions = .{},
 ) -> SemitoneFilterbank fails { librosa.Error } {
@@ -54,6 +55,7 @@ pub fn semitone_filterbank(
             [(centre - width) / nyquist, (centre + width) / nyquist],
             options.passband_ripple,
             options.stopband_attenuation,
+            options.family,
         )?)
     }
     SemitoneFilterbank { filters: move filters, sample_rates: bands.sample_rates.clone() }

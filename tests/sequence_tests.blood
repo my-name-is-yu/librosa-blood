@@ -53,6 +53,13 @@ test "dtw matches scipy metrics" {
             assert sequence_diff(r.cost, "dtw_${m.1}")? == ""
             assert r.path.is_empty() && r.steps.is_none()
         }
+        let (u, v) = (sequence_fix("x")?, sequence_fix("y")?)
+        for m in [(librosa.sequence.Metric.SEuclidean, "seuclidean"), (.JensenShannon, "jensenshannon")] {
+            let r = librosa.sequence.dtw(u, v, .{ metric: m.0, backtrack: false })?
+            assert sequence_diff(r.cost, "dtw_${m.1}")? == ""
+        }
+        let zeros = librosa.Array.zeros([3, 2])
+        assert is_parameter_error(try librosa.sequence.dtw(zeros, v, .{ metric: .JensenShannon }))
     }
 }
 
@@ -118,6 +125,66 @@ test "path_to_steps interpolates" {
     }
     assert is_parameter_error(try librosa.sequence.path_to_steps([]))
     assert librosa.sequence.path_to_steps([(3, 5)])? == [3.0]
+}
+
+/// Reads what `Tape` in `tools/fixtures_sequence.py` wrote.
+priv struct SequenceTape { priv data: Vec<f64>, priv at: u64 }
+priv fn sequence_num(mut t: SequenceTape) -> f64 {
+    t.at += 1
+    t.data[t.at - 1]
+}
+priv fn sequence_arr(mut t: SequenceTape) -> librosa.Array {
+    let rank = sequence_num(mut t).to_u64()
+    let shape: Vec<u64> = []
+    for _ in 0..rank { shape.push(sequence_num(mut t).to_u64()) }
+    let n = librosa.shape_size(shape)
+    t.at += n
+    librosa.Array.new(move shape, t.data.view_of()[t.at - n..t.at].to_vec())
+}
+
+test "dtw matches librosa on random problems" {
+    provide { std.sys.Host } {
+        let t = SequenceTape { data: sequence_fix("tape_dtw")?.data, at: 0 }
+        for _ in 0..sequence_num(mut t).to_u64() {
+            let (c, sigma, add, mul) = (sequence_arr(mut t), sequence_arr(mut t), sequence_arr(mut t), sequence_arr(mut t))
+            let (subseq, band) = (sequence_num(mut t) != 0.0, sequence_num(mut t) != 0.0)
+            let rad = sequence_num(mut t)
+            let steps: Option<Vec<(u64, u64)>> = if sigma.len() == 0 { .None } else {
+                .Some(Vec.from_fn(sigma.rows()) { i => (sigma.at(i, 0).to_u64(), sigma.at(i, 1).to_u64()) })
+            }
+            let r = try librosa.sequence.dtw_cost(c, .{
+                step_sizes_sigma: steps.clone()
+                weights_add: .Some(add.data.clone())
+                weights_mul: .Some(mul.data.clone())
+                subseq
+                global_constraints: band
+                band_rad: rad
+                return_steps: true
+            })
+            if sequence_num(mut t) == 0.0 {
+                assert is_parameter_error(r)
+                continue
+            }
+            let .Ok(got) = r else { fail librosa.Error.Io { message: "dtw_cost failed" } }
+            assert librosa.testkit.diff(got.cost, sequence_arr(mut t)) == ""
+            assert librosa.testkit.diff(sequence_pairs(got.path), sequence_arr(mut t)) == ""
+            assert got.steps is .Some(s) && s == sequence_arr(mut t)
+        }
+    }
+}
+
+test "rqa matches librosa on random problems" {
+    provide { std.sys.Host } {
+        let t = SequenceTape { data: sequence_fix("tape_rqa")?.data, at: 0 }
+        for _ in 0..sequence_num(mut t).to_u64() {
+            let sim = sequence_arr(mut t)
+            let (gap_onset, gap_extend) = (sequence_num(mut t), sequence_num(mut t))
+            let knight_moves = sequence_num(mut t) != 0.0
+            let r = librosa.sequence.rqa(sim, .{ gap_onset, gap_extend, knight_moves })?
+            assert librosa.testkit.diff(r.score, sequence_arr(mut t)) == ""
+            assert librosa.testkit.diff(sequence_pairs(r.path), sequence_arr(mut t)) == ""
+        }
+    }
 }
 
 test "dtw refuses bad arguments" {

@@ -26,7 +26,8 @@ priv enum Link { Diagonal, Left, Up, Reset, Start }
 /// Recurrence quantification analysis of a self- or cross-similarity matrix.
 ///
 /// Python follows upward knight moves out of the second column with the offset of a leftward one,
-/// which leaves the matrix and returns wrapped indices; here they are followed correctly.
+/// which leaves the matrix, so the path loses its start or ends in wrapped indices; here they are
+/// followed correctly.
 pub fn rqa(sim: librosa.Array, options: RqaOptions = .{}) -> Rqa fails { librosa.Error } {
     if !(options.gap_onset >= 0.0) { fail bad("gap_onset=${options.gap_onset} must be non-negative") }
     if !(options.gap_extend >= 0.0) { fail bad("gap_extend=${options.gap_extend} must be non-negative") }

@@ -83,7 +83,11 @@ pub fn pitch_basis(bins: Bins, options: PitchBasisOptions = .{}) -> librosa.Arra
     for j in 0..p {
         let count = match options.harmonics {
             .Some(h) => h.len()
-            .None => std.num.max((top / ((1.0 - tol) * roots[j])).floor().to_u64(), 1)
+            .None => {
+                let fits = (top / ((1.0 - tol) * roots[j])).floor()
+                if !fits.is_finite() { fail bad("cannot place harmonics of ${roots[j]} Hz below $top Hz") }
+                std.num.max(fits.to_u64(), 1)
+            }
         }
         for k in 0..count {
             let h = if options.harmonics is .Some(list) { list[k] } else { (k + 1).to_f64() }

@@ -57,7 +57,7 @@ pub fn diagonal_filter(
     for i in 0..n { out.set(i, i, win[i]) }
     let quarter = std.f64.PI / 4.0
     if !((angle - quarter).abs() <= 1e-8 + 1e-5 * quarter) {
-        out = rotate(out, 45.0 - angle * 180.0 / std.f64.PI)
+        out = librosa.signal.rotate(out, 45.0 - angle * 180.0 / std.f64.PI)?
     }
     let total: f64 = 0.0
     for x in mut out.data {
@@ -72,72 +72,6 @@ pub fn diagonal_filter(
         for x in mut out.data { x -= mean }
     }
     out
-}
-
-/// The sine and cosine of an angle in degrees, exact at multiples of 90.
-priv fn sin_cos_degrees(x: f64) -> (f64, f64) {
-    let turns = (x / 90.0).round()
-    let (s, c) = ((x - 90.0 * turns) * std.f64.PI / 180.0).sin_cos()
-    match turns.rem_euclid(4.0).to_u64() {
-        0 => (s, c)
-        1 => (c, 0.0 - s)
-        2 => (0.0 - s, 0.0 - c)
-        _ => (0.0 - c, s)
-    }
-}
-
-/// `scipy.ndimage.rotate(a, degrees, order=5, prefilter=False)` for a square matrix: the result grows
-/// to hold all of `a`, and is 0 outside it.
-priv fn rotate(a: librosa.Array, degrees: f64) -> librosa.Array {
-    let n = a.rows()
-    let (s, c) = sin_cos_degrees(degrees)
-    let size = (n.to_f64() * (s.abs() + c.abs()) + 0.5).to_u64()
-    let out = librosa.Array.zeros([size, size])
-    let far = (n - 1).to_f64()
-    let mid = (size.to_f64() - 1.0) / 2.0
-    let (y0, x0) = (far / 2.0 - (c * mid + s * mid), far / 2.0 - (c * mid - s * mid))
-    let wy: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    let wx: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    for i in 0..size {
-        for j in 0..size {
-            let (u, v) = (i.to_f64(), j.to_f64())
-            let y = y0 + c * u + s * v
-            let x = x0 - s * u + c * v
-            if y < 0.0 || y > far || x < 0.0 || x > far { continue }
-            quintic_weights(y - y.floor(), mut wy)
-            quintic_weights(x - x.floor(), mut wx)
-            let (top, left) = (y.floor().to_i64() - 2, x.floor().to_i64() - 2)
-            let sum: f64 = 0.0
-            for p in 0..6 {
-                let r = mirror(top + p.to_i64(), n)
-                for q in 0..6 { sum += wy[p] * wx[q] * a.at(r, mirror(left + q.to_i64(), n)) }
-            }
-            out.set(i, j, sum)
-        }
-    }
-    out
-}
-
-/// The weights of the six samples around a point that lies `t` past the third of them.
-priv fn quintic_weights(t: f64, mut out: [f64; 6]) {
-    for k in 0..6 {
-        let u = (t + 2.0 - k.to_f64()).abs()
-        out[k] = if u < 1.0 {
-            u * u * (u * u * (0.25 - u / 12.0) - 0.5) + 0.55
-        } else if u < 2.0 {
-            u * (u * (u * (u * (u / 24.0 - 0.375) + 1.25) - 1.75) + 0.625) + 0.425
-        } else {
-            let e = 3.0 - u
-            e * e * e * e * e / 120.0
-        }
-    }
-}
-
-/// Index `i` reflected about the first and last of `n` samples.
-priv fn mirror(i: i64, n: u64) -> u64 {
-    if n == 1 { return 0 }
-    let m = floor_mod(i, 2 * n - 2)
-    if m < n { m } else { 2 * n - 2 - m }
 }
 
 /// How a checkerboard kernel fades towards its edges.

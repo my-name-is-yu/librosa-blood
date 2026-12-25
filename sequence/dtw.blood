@@ -16,6 +16,11 @@ pub enum Metric {
     Braycurtis
     /// The fraction of coordinates that differ.
     Hamming
+    /// Euclidean after dividing each feature by its standard deviation over both sequences.
+    SEuclidean
+    /// Between distributions: vectors are first scaled to sum to 1. Infinite for a
+    /// vector that is all zeros or has negative values.
+    JensenShannon
 }
 
 pub struct DtwOptions {
@@ -75,8 +80,9 @@ pub fn dtw_cost(c: librosa.Array, options: DtwOptions = .{}) -> Dtw fails { libr
 priv fn pairwise(x: librosa.Array, y: librosa.Array, metric: Metric) -> librosa.Array {
     let (n, m) = (x.cols(), y.cols())
     let k = x.len() / n
-    let xs = columns(x, metric)
-    let ys = columns(y, metric)
+    let scale = if metric is .SEuclidean { deviations(x, y) } else { Vec.filled<f64>(k, 1.0) }
+    let xs = columns(x, metric, scale)
+    let ys = columns(y, metric, scale)
     let (xv, yv) = (xs.view_of(), ys.view_of())
     let out: Vec<f64> = Vec.with_capacity(n * m)
     for i in 0..n {
@@ -85,18 +91,46 @@ priv fn pairwise(x: librosa.Array, y: librosa.Array, metric: Metric) -> librosa.
     librosa.Array.new([n, m], move out)
 }
 
-/// The columns of `a` laid end to end, centred when `metric` compares deviations from the mean.
-priv fn columns(a: librosa.Array, metric: Metric) -> Vec<f64> {
+/// The standard deviation of each feature over all columns of both arrays.
+priv fn deviations(x: librosa.Array, y: librosa.Array) -> Vec<f64> {
+    let (n, m) = (x.cols(), y.cols())
+    let out: Vec<f64> = []
+    for i in 0..x.len() / n {
+        let (a, b) = (x.data.view_of()[i * n..(i + 1) * n], y.data.view_of()[i * m..(i + 1) * m])
+        let mean: f64 = 0.0
+        for v in a { mean += v }
+        for v in b { mean += v }
+        mean /= (n + m).to_f64()
+        let sum: f64 = 0.0
+        for v in a { sum += (v - mean) * (v - mean) }
+        for v in b { sum += (v - mean) * (v - mean) }
+        out.push((sum / (n + m - 1).to_f64()).sqrt())
+    }
+    out
+}
+
+/// The columns of `a` laid end to end with row `i` divided by `scale[i]`; centred when `metric`
+/// compares deviations from the mean, scaled to sum to 1 when it compares distributions.
+priv fn columns(a: librosa.Array, metric: Metric, scale: [f64]) -> Vec<f64> {
     let n = a.cols()
     let k = a.len() / n
     let out: Vec<f64> = Vec.with_capacity(a.len())
     for j in 0..n {
-        let mean: f64 = 0.0
-        if metric is .Correlation {
-            for i in 0..k { mean += a.data[i * n + j] }
-            mean /= k.to_f64()
+        let (mean, total): (f64, f64) = (0.0, 1.0)
+        if metric is .Correlation | .JensenShannon {
+            let sum: f64 = 0.0
+            let signed = false
+            for i in 0..k {
+                sum += a.data[i * n + j]
+                if a.data[i * n + j] < 0.0 { signed = true }
+            }
+            if metric is .Correlation { mean = sum / k.to_f64() } else if signed || sum == 0.0 {
+                // `distance` takes negative values to mean that there is no distribution.
+                for _ in 0..k { out.push(-1.0) }
+                continue
+            } else { total = sum }
         }
-        for i in 0..k { out.push(a.data[i * n + j] - mean) }
+        for i in 0..k { out.push((a.data[i * n + j] - mean) / (total * scale[i])) }
     }
     out
 }
@@ -104,12 +138,12 @@ priv fn columns(a: librosa.Array, metric: Metric) -> Vec<f64> {
 priv fn distance(a: [f64], b: [f64], metric: Metric) -> f64 {
     let s: f64 = 0.0
     match metric {
-        .Euclidean | .SqEuclidean => {
+        .Euclidean | .SqEuclidean | .SEuclidean => {
             for i in 0..a.len() {
                 let d = a[i] - b[i]
                 s += d * d
             }
-            if metric is .Euclidean { s.sqrt() } else { s }
+            if metric is .SqEuclidean { s } else { s.sqrt() }
         }
         .Cityblock => {
             for i in 0..a.len() { s += (a[i] - b[i]).abs() }
@@ -151,6 +185,16 @@ priv fn distance(a: [f64], b: [f64], metric: Metric) -> f64 {
         .Hamming => {
             for i in 0..a.len() { if a[i] != b[i] { s += 1.0 } }
             s / a.len().to_f64()
+        }
+        .JensenShannon => {
+            for i in 0..a.len() {
+                if a[i] < 0.0 || b[i] < 0.0 { return std.f64.INFINITY }
+                let mid = (a[i] + b[i]) / 2.0
+                if a[i] != 0.0 { s += a[i] * (a[i] / mid).ln() }
+                if b[i] != 0.0 { s += b[i] * (b[i] / mid).ln() }
+            }
+            // Rounding can leave a tiny negative sum for equal vectors.
+            (s / 2.0).maximum(0.0).sqrt()
         }
     }
 }

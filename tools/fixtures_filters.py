@@ -104,3 +104,13 @@ save("semitone_sos", np.concatenate([bank[k] for k in (0, 35, 36, 69, 70, 84)]))
 rates = np.array([4000.0, 8000.0])
 bank, _ = filters.semitone_filterbank(center_freqs=np.array([500.0, 1500.0]), sample_rates=rates, flayout="ba", Q=10, passband_ripple=2, stopband_attenuation=40)
 save("semitone_ba", np.stack([np.stack(f) for f in bank]))
+for ftype in ("butter", "cheby1", "cheby2"):
+    bank, _ = filters.semitone_filterbank(center_freqs=np.array([500.0, 1500.0]), sample_rates=rates, flayout="sos", Q=10, passband_ripple=2, stopband_attenuation=40, ftype=ftype)
+    save("semitone_" + ftype, np.stack(bank))
+# Odd sizes, and slopes that put points right on the edge of the turned window.
+for n in (2, 3, 13, 16):
+    for slope in (0.5, 3.0):
+        save(f"diag_{n}_{slope}", filters.diagonal_filter("hann" if n > 3 else "hamming", n, slope=slope))
+save("mel_odd", filters.mel(sr=11025.5, n_fft=77, n_mels=9, fmin=133.3, norm=0.5, dtype=F))
+save("basis_short", filters.pitch_basis(freq_in=[0.0, 50.0, 100.0], n_pitches=3, fmin=100, tuning=0.4, n_residual=2, norm=np.inf, dtype=F))
+save("wavelet_short", filters.wavelet(freqs=freqs, sr=4000, filter_scale=0.02, pad_fft=False, alpha=0.4, dtype=np.complex128)[0])

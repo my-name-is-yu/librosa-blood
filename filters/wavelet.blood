@@ -1,5 +1,10 @@
 namespace librosa.filters
 
+/// `librosa.signal.get_window`, under the name librosa exports it by.
+pub fn get_window(window: librosa.signal.Window, n: u64, fftbins: bool = true) -> Vec<f64> fails { librosa.Error } {
+    librosa.signal.get_window(window, n, fftbins)?
+}
+
 /// The equivalent noise bandwidth of a window in FFT bins, from librosa's table or, for windows not
 /// in it, from `n` samples.
 pub fn window_bandwidth(window: librosa.signal.Window, n: u64 = 1000) -> f64 fails { librosa.Error } {
@@ -128,14 +133,19 @@ pub fn wavelet(freqs: [f64], options: WaveletOptions = .{}) -> Wavelets fails { 
         gamma: options.gamma
         alpha: options.alpha.clone()
     })?
-    let longest = std.f64.NEG_INFINITY
-    for x in lengths { longest = longest.max(x) }
+    let longest: f64 = 0.0
+    for x in lengths {
+        if !(x > 0.0 && x.is_finite()) { fail bad("cannot make a wavelet of length $x") }
+        longest = longest.max(x)
+    }
     let size = (if options.pad_fft { longest.log2().ceil().exp2() } else { longest.ceil() }).to_u64()
     let out = librosa.CArray.zeros([freqs.len(), size])
     for i in 0..freqs.len() {
         let half = lengths[i] / 2.0
         let first = (0.0 - half).floor()
         let n = (half.floor() - first).to_u64()
+        // Lengths of half a sample or less round down to no room at all with `pad_fft`.
+        if n > size { fail bad("Target size ($size) must be at least input size ($n)") }
         let window = librosa.signal.get_window(options.window, n)?
         let mags = [w.abs() for w in window]
         let d = if options.norm is .Some(p) { divisor(norm_of(mags, 0, 1, n, p)?) } else { 1.0 }

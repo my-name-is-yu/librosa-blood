@@ -293,7 +293,7 @@ pub fn logfrequency(bins: Bins, options: LogfrequencyOptions = .{}) -> librosa.A
         .Fft { sr, .. } => sr / 2.0
         .At(_) => freq_in[freq_in.len() - 1]
     }
-    if fmin >= top { fail bad("fmin=$fmin must be less than maximum frequency $top") }
+    if !(fmin < top && top.is_finite()) { fail bad("fmin=$fmin must be less than maximum frequency $top") }
     let centres: Vec<f64> = []
     if options.n_bins is .Some(n) {
         if n == 0 { fail bad("n_bins must be strictly positive") }
