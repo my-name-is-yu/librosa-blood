@@ -117,10 +117,10 @@ pub fn Plan.forward(p: Plan, mut x: [librosa.Complex]) {
 
 /// Inverse transform scaled by `1 / n`, in place.
 pub fn Plan.inverse(p: Plan, mut x: [librosa.Complex]) {
-    for i in 0..x.len() { x[i] = x[i].conj() }
+    for z in mut x { z = z.conj() }
     p.forward(mut x)
     let k = 1.0 / p.n.to_f64()
-    for i in 0..x.len() { x[i] = x[i].conj().scale(k) }
+    for z in mut x { z = z.conj().scale(k) }
 }
 
 /// The `n / 2 + 1` non-negative frequencies of a real signal, cropped or zero-padded to `n`.
