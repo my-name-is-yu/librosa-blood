@@ -10,6 +10,17 @@ transforms, linear algebra, IIR filter design and resampling.
 
 This is an unofficial port and is not affiliated with the librosa project.
 
+![Log-frequency power spectrogram drawn by librosa.display](docs/images/spectrogram.svg)
+
+## Installation
+
+Add the package to a Blood project with the full SHA of a commit from this repository:
+
+```sh
+blood pkg add github:my-name-is-yu/librosa-blood@COMMIT_SHA --caps Fs
+blood pkg lock
+```
+
 ## Usage
 
 ```rust
@@ -23,7 +34,8 @@ Functions keep their Python names and defaults. Keyword arguments go in one opti
 passed last. Where Python takes either `y=` or `S=`, write `.Audio(y)` or `.Spectrogram(s)`.
 Functions that can fail return a `librosa.Error`.
 
-[`examples/analyze`](examples/analyze/main.blood) is a complete program that analyses a file:
+[`examples/analyze`](examples/analyze/main.blood) is a complete program that analyses a file, and
+[`examples/display`](examples/display/main.blood) draws the figures in `docs/images`:
 
 ```sh
 blood build analyze.main -o analyze
@@ -40,6 +52,7 @@ blood build analyze.main -o analyze
 | `librosa.decompose`, `librosa.effects` | NMF, HPSS, time stretching, pitch shifting, silence trimming |
 | `librosa.segment`, `librosa.sequence` | Recurrence matrices, clustering, DTW, RQA, Viterbi decoding |
 | `librosa.filters`, `librosa.util` | Filter banks, framing, normalization, peak picking |
+| `librosa.display` | Spectrograms, waveforms and other figures as SVG, with librosa's axes and tick labels |
 | `librosa.signal`, `librosa.linalg`, `librosa.fft` | The SciPy and NumPy routines the rest relies on |
 
 ## Differences from Python
@@ -51,6 +64,7 @@ blood build analyze.main -o analyze
   values than Python for the same seed.
 - `load` reads WAV and FLAC. MP3 and OGG fail with `Error.Unsupported`.
 - Example downloads (`ex`, `example`, `loadx`), `cite` and the threaded `StreamBridge` are not included.
+- `librosa.display` draws its own SVG figures instead of using matplotlib, so layouts differ.
 - Convert note names to frequencies first, for example with `librosa.note_to_hz("C2")?`.
 
 Doc comments describe smaller differences function by function.

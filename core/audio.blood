@@ -303,6 +303,7 @@ pub fn envelope(y: Array, options: EnvelopeOptions) -> Array fails { Error } {
     audio_validate(y)?
     let (size, hop, n) = (options.frame_length, options.hop_length, y.cols())
     if size == 0 { fail .Parameter { message: "frame_length=0 must be a positive integer" } }
+    if size > 1u64 << 32 { fail .Parameter { message: "frame_length=$size is too large" } }
     if hop == 0 { fail .Parameter { message: "hop_length=0 must be a positive integer" } }
     if !(options.percentile >= 0.0 && options.percentile <= 100.0) {
         fail .Parameter { message: "percentile=${options.percentile} must be in [0, 100]" }

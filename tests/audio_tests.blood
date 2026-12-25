@@ -364,6 +364,7 @@ test "envelope" {
         }
         assert librosa.envelope(y, .{ hop_length: std.u64.MAX })?.shape == [2, 1]
         assert (try librosa.envelope(y, .{ frame_length: 0 })) is .Err(.Parameter { .. })
+        assert (try librosa.envelope(y, .{ frame_length: std.u64.MAX })) is .Err(.Parameter { .. })
         assert (try librosa.envelope(y, .{ hop_length: 0 })) is .Err(.Parameter { .. })
         assert (try librosa.envelope(y, .{ percentile: 101.0 })) is .Err(.Parameter { .. })
     }
