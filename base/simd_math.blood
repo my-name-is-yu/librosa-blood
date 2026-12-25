@@ -1,0 +1,494 @@
+// Kernel: elementary functions of whole slices, as loops without branches that the compiler turns into vector code.
+// Reference: tests/simd_math_tests.blood#simd_reference
+// Test: tests/simd_math_tests.blood#vector maths matches the scalar functions on special values and random blocks
+/// Elementary functions applied to every element of a slice in place, several elements at a time.
+///
+/// Each works on any length and takes every `f64`: zeros of both signs, subnormals, infinities and NaN give what the
+/// scalar function in `std` gives, apart from the sign and payload of a NaN. `ln`, `log2`, `log10` and `log1p` round as
+/// `std` does, to within 1.2 ulp. The others differ from `std` in the last bit at times: the largest errors seen against
+/// 80-bit arithmetic are 0.8 ulp for `exp`, `pow_base`, `pow`, `sin`, `cos` and `angle`, and 1.2 ulp for `expm1`.
+namespace librosa.simd
+
+/// Elements that the functions here handle at a time. A block and a copy of it fit into the first-level cache.
+pub const BLOCK: u64 = 512
+
+/// Copies `xs` block by block and calls `f` on each block of the copy, so that several passes over the elements
+/// stay in the cache.
+pub fn map(xs: [f64], f: (mut [f64]) -> () from { f }) -> Vec<f64> {
+    let n = xs.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let at: u64 = 0
+    while at < n {
+        let to = std.num.min(at + BLOCK, n)
+        out.items.copy_from_slice(at, xs, at, to - at)
+        f(mut out.slice_mut(at, to))
+        at = to
+    }
+    out
+}
+
+priv fn in_blocks(mut xs: [f64], f: (mut [f64]) -> () from { f }) {
+    let at: u64 = 0
+    while at < xs.len() {
+        let to = std.num.min(at + BLOCK, xs.len())
+        f(mut xs[at..to])
+        at = to
+    }
+}
+
+/// `e^x`.
+pub fn exp(mut xs: [f64]) { for v in mut xs { v = exp_pair(v, 0.0) } }
+
+/// `e^x - 1`, accurate near zero.
+@overflow(wrap)
+pub fn expm1(mut xs: [f64]) {
+    for v in mut xs {
+        let x = v
+        let c = clamp(x, -50.0, 710.0)
+        let z = c * LOG2_E + ROUND
+        let k = z - ROUND
+        let (a, b) = (c - k * LN2_HI, 0.0 - k * LN2_LO)
+        let r = a + b
+        let r_lo = (a - r) + b
+        // `2^(k - 1)`, which is finite even for the largest `k`.
+        let half = std.f64.from_bits((z.to_bits() + 1022) << 52)
+        let tail = r_lo + r * r * exp_tail(r)
+        let whole = half - 0.5
+        let sum = whole + half * r
+        let y = 2.0 * (sum + (((whole - sum) + half * r) + ((half - whole) - 0.5) + half * tail))
+        v = if x.abs() < 5e-17 { x } else { y }
+    }
+}
+
+/// `base^x` for a constant `base`.
+pub fn pow_base(base: f64, mut xs: [f64]) {
+    if !(base > 0.0 && base < std.f64.INFINITY && base != 1.0) {
+        for v in mut xs { v = base.pow(v) }
+        return
+    }
+    let (hi, lo) = ln_pair(base)
+    for v in mut xs {
+        let (p, p_lo) = two_product(v, hi)
+        v = exp_pair(p, p_lo + v * lo)
+    }
+}
+
+/// `x^y` for a constant exponent `y`.
+pub fn pow(mut xs: [f64], y: f64) {
+    if y == 1.0 { return }
+    if y == 2.0 {
+        for v in mut xs { v *= v }
+        return
+    }
+    in_blocks(mut xs) { mut part => pow_block(mut part, y) }
+}
+
+priv fn pow_block(mut xs: [f64], y: f64) {
+    let odd: u64 = if y.abs() < 1e18 && y != 0.0 { 0 } else { 1 }
+    for v in xs { odd |= if v >= 0.0 && v < std.f64.INFINITY && v.to_bits() != SIGN { 0 } else { 1 } }
+    if odd != 0 {
+        for v in mut xs { v = v.pow(y) }
+        return
+    }
+    if y == 0.5 {
+        for v in mut xs { v = v.sqrt() }
+        return
+    }
+    let at_zero = if y > 0.0 { 0.0 } else { std.f64.INFINITY }
+    for v in mut xs {
+        let x = v
+        let (hi, lo) = ln_pair(x)
+        let (p, p_lo) = two_product(y, hi)
+        let r = exp_pair(p, p_lo + y * lo)
+        v = if x == 0.0 { at_zero } else { r }
+    }
+}
+
+/// The natural logarithm.
+pub fn ln(mut xs: [f64]) {
+    for v in mut xs {
+        let x = v
+        let (k, hi, lo) = ln_parts(x)
+        v = ln_special(x, k * LN2_A + ((k * LN2_B + k * LN2_C) + (lo + hi)))
+    }
+}
+
+/// The logarithm to base 2, exact for powers of 2.
+pub fn log2(mut xs: [f64]) {
+    for v in mut xs {
+        let x = v
+        let (k, hi, lo) = ln_parts(x)
+        let big = hi * LOG2_E_HI
+        let small = (lo + hi) * LOG2_E_LO + lo * LOG2_E_HI
+        let w = k + big
+        v = ln_special(x, (small + ((k - w) + big)) + w)
+    }
+}
+
+/// The logarithm to base 10, exact for powers of 10.
+pub fn log10(mut xs: [f64]) {
+    for v in mut xs {
+        let x = v
+        let (k, hi, lo) = ln_parts(x)
+        let big = hi * LOG10_E_HI
+        let y = k * LOG10_2_HI
+        let small = k * LOG10_2_LO + (lo + hi) * LOG10_E_LO + lo * LOG10_E_HI
+        let w = y + big
+        v = ln_special(x, (small + ((y - w) + big)) + w)
+    }
+}
+
+/// `ln(1 + x)`, accurate near zero.
+@overflow(wrap)
+pub fn log1p(mut xs: [f64]) {
+    for v in mut xs {
+        let x = v
+        // `1 + x = sum + rest` exactly.
+        let sum = 1.0 + x
+        let back = sum - 1.0
+        let rest = (1.0 - (sum - back)) + (x - back)
+        let raised = sum.to_bits() + HALF_ROOT
+        let power = (raised - ONE) & EXPONENT
+        let f = std.f64.from_bits(sum.to_bits() - power) - 1.0
+        let k = std.f64.from_bits((raised >> 52) | TWO_52) - (4503599627370496.0 + 1023.0)
+        let half = 0.5 * f * f
+        let tail = ln_tail(f, half)
+        let (hi, lo) = two_sum(f, 0.0 - half)
+        let (big, small) = two_sum(k * LN2_A, hi)
+        let y = big + (small + ((k * LN2_B + k * LN2_C) + (lo + tail + rest / sum)))
+        let special = if x == -1.0 { std.f64.NEG_INFINITY } else if x < -1.0 { std.f64.NAN } else { x }
+        v = if x > -1.0 && x < std.f64.INFINITY && x != 0.0 { y } else { special }
+    }
+}
+
+/// The sine of angles in radians.
+pub fn sin(mut xs: [f64]) {
+    in_blocks(mut xs) { mut part =>
+        if near(part) { for v in mut part { v = sin_cos_lane(v).0 } } else { for v in mut part { v = v.sin() } }
+    }
+}
+
+/// The cosine of angles in radians.
+pub fn cos(mut xs: [f64]) {
+    in_blocks(mut xs) { mut part =>
+        if near(part) { for v in mut part { v = sin_cos_lane(v).1 } } else { for v in mut part { v = v.cos() } }
+    }
+}
+
+/// `mag * exp(i * angle)` for each angle in radians and its magnitude.
+pub fn polar(mag: [f64], angle: [f64], mut out: [librosa.Complex]) {
+    let n = out.len()
+    assert mag.len() == n && angle.len() == n
+    let at: u64 = 0
+    while at < n {
+        let to = std.num.min(at + BLOCK, n)
+        polar_block(mag[at..to], angle[at..to], mut out[at..to])
+        at = to
+    }
+}
+
+priv fn polar_block(mag: [f64], angle: [f64], mut out: [librosa.Complex]) {
+    let n = out.len()
+    let (m, a) = (mag[..n], angle[..n])
+    if !near(a) {
+        for i in 0..n { out[i] = librosa.Complex.from_polar(m[i], a[i]) }
+        return
+    }
+    for i in 0..n {
+        let (s, c) = sin_cos_lane(a[i])
+        out[i] = librosa.Complex { re: m[i] * c, im: m[i] * s }
+    }
+}
+
+/// The magnitude of each complex number: `librosa.Complex.abs`, bit for bit.
+pub fn abs(z: [librosa.Complex], mut out: [f64]) {
+    let n = z.len()
+    assert out.len() == n
+    let at: u64 = 0
+    while at < n {
+        let to = std.num.min(at + BLOCK, n)
+        abs_block(z[at..to], mut out[at..to])
+        at = to
+    }
+}
+
+priv fn abs_block(z: [librosa.Complex], mut out: [f64]) {
+    let n = out.len()
+    let from = z[..n]
+    let odd: u64 = 0
+    for i in 0..n {
+        let (re, im) = (from[i].re, from[i].im)
+        let s = re * re + im * im
+        out[i] = s.sqrt()
+        odd |= if (s > 1e-280 && s < 1e280) || (re == 0.0 && im == 0.0) { 0 } else { 1 }
+    }
+    if odd != 0 { for i in 0..n { out[i] = from[i].abs() } }
+}
+
+/// The phase of each complex number in radians, between -pi and pi.
+pub fn angle(z: [librosa.Complex], mut out: [f64]) {
+    let n = z.len()
+    assert out.len() == n
+    let at: u64 = 0
+    while at < n {
+        let to = std.num.min(at + BLOCK, n)
+        angle_block(z[at..to], mut out[at..to])
+        at = to
+    }
+}
+
+priv fn angle_block(z: [librosa.Complex], mut out: [f64]) {
+    let n = out.len()
+    let from = z[..n]
+    let odd: u64 = 0
+    for i in 0..n {
+        let (x, y) = (from[i].re, from[i].im)
+        let (ax, ay) = (x.abs(), y.abs())
+        let steep = ay > ax
+        let (big, small) = (if steep { ay } else { ax }, if steep { ax } else { ay })
+        odd |= if big < 1e280 && (big > 1e-280 || big == 0.0) && small == small { 0 } else { 1 }
+        // The angle from the nearer axis is `atan(t)` or `pi / 4 + atan(t)`.
+        let far = small > 0.4142135623730951 * big
+        let over = if far { small - big } else { small }
+        let under = if far { small + big } else { big }
+        let over_lo = if far { small - (over + big) } else { 0.0 }
+        let under_lo = if far { small - (under - big) } else { 0.0 }
+        let inverse = 1.0 / (if big == 0.0 { 1.0 } else { under })
+        let t = over * inverse
+        let (back, back_lo) = two_product(t, under)
+        let t_lo = (((over - back) - back_lo) + (over_lo - t * under_lo)) * inverse
+        let rest = t * t * t * atan_tail(t * t)
+        // Turned into the angle from the positive x axis, `whole + sign * atan(t)`.
+        let left = x.to_bits() >> 63 != 0
+        let base = if far { QUARTER_PI } else { 0.0 }
+        let turn = if steep { HALF_PI - base } else { base }
+        let whole = if left { std.f64.PI - turn } else { turn }
+        let sign = if steep != left { -1.0 } else { 1.0 }
+        let sum = whole + sign * t
+        let low = ((whole - sum) + sign * t) + (whole * PI_LO_RATIO + sign * (t_lo - rest))
+        out[i] = std.f64.from_bits((sum + low).to_bits() | (y.to_bits() & SIGN))
+    }
+    if odd != 0 { for i in 0..n { out[i] = from[i].angle() } }
+}
+
+priv const SIGN: u64 = 1 << 63
+priv const EXPONENT: u64 = 0xfff0_0000_0000_0000
+/// Leaves 26 significant bits, so that the products of such halves are exact.
+priv const UPPER: u64 = 0xffff_ffff_f800_0000
+priv const ONE: u64 = 0x3ff0_0000_0000_0000
+/// The bits of 2^52; an integer below 2^52 in the fraction field adds its value.
+priv const TWO_52: u64 = 0x4330_0000_0000_0000
+/// Added to the bits of a number, it carries into the exponent when the fraction lies above that of the root of 2.
+priv const HALF_ROOT: u64 = 0x0009_5f61_9980_c432
+/// `1.5 * 2^52`: a number much smaller than this is rounded to an integer when it is added.
+priv const ROUND: f64 = 6755399441055744.0
+
+priv const LOG2_E: f64 = 1.4426950408889634
+/// `ln 2` in two pieces, of which the first has 32 bits, and in three, of which the first two have 26 bits.
+priv const LN2_HI: f64 = 6.93147180369123816490e-01
+priv const LN2_LO: f64 = 1.90821492927058770002e-10
+priv const LN2_A: f64 = 0.693147175014019
+priv const LN2_B: f64 = 5.545926273775592e-9
+priv const LN2_C: f64 = 2.3190468138462996e-17
+priv const LOG2_E_HI: f64 = std.f64.from_bits(0x3ff7_1547_6520_0000)
+priv const LOG2_E_LO: f64 = std.f64.from_bits(0x3de7_05fc_2eef_a200)
+priv const LOG10_E_HI: f64 = std.f64.from_bits(0x3fdb_cb7b_1520_0000)
+priv const LOG10_E_LO: f64 = std.f64.from_bits(0x3dbb_9438_ca9a_add5)
+priv const LOG10_2_HI: f64 = std.f64.from_bits(0x3fd3_4413_509f_6000)
+priv const LOG10_2_LO: f64 = std.f64.from_bits(0x3d59_fef3_11f1_2b36)
+
+/// `pi / 2` in four pieces, of which the first three have at most 27 bits.
+priv const HALF_PI_A: f64 = 1.570796325802803
+priv const HALF_PI_B: f64 = 9.920935739593517e-10
+priv const HALF_PI_C: f64 = 5.721188709663575e-18
+priv const HALF_PI_D: f64 = 1.6446256936324258e-26
+priv const HALF_PI: f64 = 1.5707963267948966
+priv const QUARTER_PI: f64 = 0.7853981633974483
+/// What the nearest `f64` lacks to `pi`, as a fraction of it.
+priv const PI_LO_RATIO: f64 = 3.8981718325193755e-17
+
+/// `a * b + c`. A fused operation would keep the compiler from vectorising the loops.
+@inline(always)
+priv fn mad(a: f64, b: f64, c: f64) -> f64 { a * b + c }
+
+/// The rounded product and its error, for magnitudes that neither overflow nor vanish.
+@inline(always)
+priv fn two_product(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b
+    let (a_hi, b_hi) = (std.f64.from_bits(a.to_bits() & UPPER), std.f64.from_bits(b.to_bits() & UPPER))
+    let (a_lo, b_lo) = (a - a_hi, b - b_hi);
+    (p, ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo)
+}
+
+/// `x` between `low` and `high`; NaN stays NaN.
+@inline(always)
+priv fn clamp(x: f64, low: f64, high: f64) -> f64 {
+    let y = if x < low { low } else { x }
+    if y > high { high } else { y }
+}
+
+/// The rounded sum and its error.
+@inline(always)
+priv fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let t = s - a;
+    (s, (a - (s - t)) + (b - t))
+}
+
+/// `(e^r - 1 - r) / r^2` for `|r| <= ln(2) / 2`: the Taylor series up to `r^13 / 13!`.
+@inline(always)
+priv fn exp_tail(r: f64) -> f64 {
+    let q = r * r
+    let a = mad(mad(r, 8.33333333333333333e-03, 4.16666666666666667e-02), q, mad(r, 1.66666666666666667e-01, 0.5))
+    let b = mad(mad(r, 2.75573192239858907e-06, 2.48015873015873016e-05), q, mad(r, 1.98412698412698413e-04, 1.38888888888888889e-03))
+    let c = mad(mad(r, 1.60590438368216146e-10, 2.08767569878680990e-09), q, mad(r, 2.50521083854417188e-08, 2.75573192239858907e-07))
+    mad(mad(c, q * q, b), q * q, a)
+}
+
+/// `e^(x + x_lo)` for an `x_lo` that is tiny beside `x` or 1.
+@inline(always) @overflow(wrap)
+priv fn exp_pair(x: f64, x_lo: f64) -> f64 {
+    let c = clamp(x, -746.0, 710.0)
+    let z = c * LOG2_E + ROUND
+    let k = z - ROUND
+    let a = c - k * LN2_HI
+    // Out of range `x_lo` may be large or NaN.
+    let b = (if c == x { x_lo } else { 0.0 }) - k * LN2_LO
+    let r = a + b
+    let r_lo = (a - r) + b
+    let s = 1.0 + r
+    let y = s + (((1.0 - s) + r) + (r_lo + r * r * exp_tail(r)))
+    // `2^k` in two steps, so that a subnormal result is rounded only once.
+    let power = z.to_bits() - ROUND.to_bits() + 2046
+    let first = power >> 1;
+    (y * std.f64.from_bits(first << 52)) * std.f64.from_bits((power - first) << 52)
+}
+
+/// `ln(1 + f) - (f - half)` with `half = f^2 / 2`, for `1 + f` between the square roots of 1/2 and 2.
+@inline(always)
+priv fn ln_tail(f: f64, half: f64) -> f64 {
+    let s = f / (2.0 + f)
+    let z = s * s
+    let z2 = z * z
+    let z4 = z2 * z2
+    let q0 = 0.3333333333333333 + z * 0.2
+    let q1 = 0.14285714285714285 + z * 0.1111111111111111
+    let q2 = 0.09090909090909091 + z * 0.07692307692307693
+    let q3 = 0.06666666666666667 + z * 0.058823529411764705
+    let q4 = 0.05263157894736842 + z * 0.047619047619047616
+    let p = (q0 + z2 * q1) + z4 * ((q2 + z2 * q3) + z4 * q4)
+    s * (half + 2.0 * z * p)
+}
+
+/// Splits a positive finite `x` into `2^k * m` with `m` between the square roots of 1/2 and 2, and gives `(k, f)` with
+/// `f = m - 1`.
+@inline(always) @overflow(wrap)
+priv fn split(x: f64) -> (f64, f64) {
+    let small = x < std.f64.MIN_POSITIVE
+    let bits = (if small { x * 18014398509481984.0 } else { x }).to_bits()
+    let raised = bits + HALF_ROOT
+    let power = (raised - ONE) & EXPONENT
+    let bias = if small { 4503599627370496.0 + 1077.0 } else { 4503599627370496.0 + 1023.0 };
+    (std.f64.from_bits((raised >> 52) | TWO_52) - bias, std.f64.from_bits(bits - power) - 1.0)
+}
+
+/// `(k, hi, lo)` with `ln x = k ln 2 + hi + lo` for a positive finite `x`. The low half of the bits of `hi` is zero.
+@inline(always)
+priv fn ln_parts(x: f64) -> (f64, f64, f64) {
+    let (k, f) = split(x)
+    let half = 0.5 * f * f
+    let tail = ln_tail(f, half)
+    let hi = std.f64.from_bits((f - half).to_bits() & 0xffff_ffff_0000_0000);
+    (k, hi, (f - hi) - half + tail)
+}
+
+/// The logarithm `y` of `x`, or what takes its place when `x` is not a positive finite number.
+@inline(always)
+priv fn ln_special(x: f64, y: f64) -> f64 {
+    let odd = if x == 0.0 { std.f64.NEG_INFINITY } else if x < 0.0 { std.f64.NAN } else { x }
+    if x > 0.0 && x < std.f64.INFINITY { y } else { odd }
+}
+
+/// `ln x` as an unevaluated sum, accurate to about 2^-64 of it, for a positive finite `x`.
+@inline(always)
+priv fn ln_pair(x: f64) -> (f64, f64) {
+    let (k, f) = split(x)
+    // `s + s_lo = f / (2 + f)`, and `ln(1 + f) = 2 s (1 + s^2 / 3 + s^4 / 5 + ..)`.
+    let d = 2.0 + f
+    let d_lo = f - (d - 2.0)
+    let inverse = 1.0 / d
+    let s = f * inverse
+    let (back, back_lo) = two_product(s, d)
+    let s_lo = (((f - back) - back_lo) - s * d_lo) * inverse
+    let (z, z_err) = two_product(s, s)
+    let z_lo = z_err + 2.0 * s * s_lo
+    let q = z * z
+    let low = mad(mad(z, 0.07692307692307693, 0.09090909090909091), q, mad(z, 0.1111111111111111, 0.14285714285714285))
+    let mid = mad(mad(z, 0.047619047619047616, 0.05263157894736842), q, mad(z, 0.058823529411764705, 0.06666666666666667))
+    let high = mad(z, 0.04, 0.043478260869565216)
+    let series = z * mad(mad(high, q * q, mid), q * q, low)
+    let fifth = 0.2 + series
+    let fifth_lo = ((0.2 - fifth) + series) - 1.1102230246251566e-17
+    let (more, more_err) = two_product(z, fifth)
+    let a = 0.3333333333333333 + more
+    let a_lo = ((0.3333333333333333 - a) + more) + (more_err + z * fifth_lo + z_lo * fifth + 1.850371707708594e-17)
+    let (b, b_err) = two_product(z, a)
+    let b_lo = b_err + (z * a_lo + z_lo * a)
+    let two = 2.0 * s
+    let (c, c_err) = two_product(two, b)
+    let c_lo = c_err + (two * b_lo + 2.0 * s_lo * b)
+    let m = two + c
+    let m_lo = ((two - m) + c) + (c_lo + 2.0 * s_lo)
+    let whole = k * LN2_HI
+    let sum = whole + m
+    let rest = ((whole - sum) + m) + (m_lo + k * LN2_LO)
+    let hi = sum + rest;
+    (hi, (sum - hi) + rest)
+}
+
+/// Whether every angle is small enough for `sin_cos_lane`.
+priv fn near(xs: [f64]) -> bool {
+    let odd: u64 = 0
+    for v in xs { odd |= if v.abs() < 67108864.0 { 0 } else { 1 } }
+    odd == 0
+}
+
+/// The sine and cosine of `x` for `|x| < 2^26`.
+@inline(always) @overflow(wrap)
+priv fn sin_cos_lane(x: f64) -> (f64, f64) {
+    // `r + r_lo = x - turns * pi / 2`. The products with the first three pieces are exact.
+    let quarter = x * 0.6366197723675814 + ROUND
+    let turns = quarter - ROUND
+    let (a, a_lo) = two_sum(x - turns * HALF_PI_A, 0.0 - turns * HALF_PI_B)
+    let (b, b_lo) = two_sum(a, 0.0 - turns * HALF_PI_C)
+    let rest = (a_lo + b_lo) - turns * HALF_PI_D
+    let r = b + rest
+    let r_lo = (b - r) + rest
+    let z = r * r
+    let w = z * z
+    let odd = mad(mad(z, 1.58969099521155010221e-10, -2.50507602534068634195e-08), w, mad(z, 2.75573137070700676789e-06, -1.98412698298579493134e-04))
+    let s_tail = mad(odd, w, mad(z, 8.33333333332248946124e-03, -1.66666666666666324348e-01))
+    let s = r + (r * z * s_tail + r_lo * (1.0 - 0.5 * z))
+    let even = mad(mad(z, -1.13596475577881948265e-11, 2.08757232129817482790e-09), w, mad(z, -2.75573143513906633035e-07, 2.48015872894767294178e-05))
+    let c_tail = mad(even, w, mad(z, -1.38888888888741095749e-03, 4.16666666666666019037e-02))
+    let half = 0.5 * z
+    let near_one = 1.0 - half
+    let c = near_one + (((1.0 - near_one) - half) + (w * c_tail - r * r_lo))
+    // Odd quarters swap the two, and each is negative for half of the quarters.
+    let q = quarter.to_bits()
+    let (sb, cb) = (s.to_bits(), c.to_bits())
+    let differ = (sb ^ cb) & (0 - (q & 1))
+    let sine = std.f64.from_bits((sb ^ differ) ^ ((q & 2) << 62))
+    let cosine = std.f64.from_bits((cb ^ differ) ^ (((q + 1) & 2) << 62));
+    (if x == 0.0 { x } else { sine }, cosine)
+}
+
+/// `(t - atan(t)) / t^3` as a function of `z = t^2`, for `|t| <= 0.4375`.
+@inline(always)
+priv fn atan_tail(z: f64) -> f64 {
+    let q = z * z
+    let a = mad(mad(z, -1.11111104054623557880e-01, 1.42857142725034663711e-01), q, mad(z, -1.99999999998764832476e-01, 3.33333333333329318027e-01))
+    let b = mad(mad(z, -5.83357013379057348645e-02, 6.66107313738753120669e-02), q, mad(z, -7.69187620504482999495e-02, 9.09088713343650656196e-02))
+    let c = mad(q, 1.62858201153657823623e-02, mad(z, -3.65315727442169155270e-02, 4.97687799461593236017e-02))
+    mad(mad(c, q * q, b), q * q, a)
+}
