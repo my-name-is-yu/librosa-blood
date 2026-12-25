@@ -39,55 +39,68 @@ priv fn norm_canonical(norm: Norm) -> Norm fails { librosa.Error } {
     norm
 }
 
-/// The norm of `n` magnitudes starting at `at` and `step` apart.
-priv fn norm_length(mag: [f64], at: u64, step: u64, n: u64, norm: Norm) -> f64 {
-    let acc = if n == 0 { 0.0 } else { mag[at] }
+/// Adds the magnitudes `row`, raised to a power where the norm asks for it, to the partial norms `acc`.
+priv fn norm_add(norm: Norm, row: [f64], mut acc: [f64]) {
+    let n = acc.len()
+    let mag = row[..n]
     match norm {
-        .Inf => for k in 0..n { acc = acc.max(mag[at + k * step]) }
-        .NegInf => for k in 0..n { acc = acc.min(mag[at + k * step]) }
-        .Zero => {
-            acc = 0.0
-            for k in 0..n { if mag[at + k * step] > 0.0 { acc += 1.0 } }
-        }
-        .P(p) => {
-            acc = 0.0
-            if p == 1.0 {
-                for k in 0..n { acc += mag[at + k * step] }
-            } else if p == 2.0 {
-                for k in 0..n { acc += mag[at + k * step] * mag[at + k * step] }
-                acc = acc.sqrt()
-            } else {
-                for k in 0..n { acc += mag[at + k * step].pow(p) }
-                acc = acc.pow(1.0 / p)
-            }
-        }
+        .Inf => for i in 0..n { acc[i] = if mag[i] > acc[i] { mag[i] } else { acc[i] } }
+        .NegInf => for i in 0..n { acc[i] = if mag[i] < acc[i] { mag[i] } else { acc[i] } }
+        .Zero => for i in 0..n { acc[i] += if mag[i] > 0.0 { 1.0 } else { 0.0 } }
+        .P(p) => if p == 2.0 { for i in 0..n { acc[i] += mag[i] * mag[i] } } else { for i in 0..n { acc[i] += mag[i] } }
+    }
+}
+
+/// What `norm_add` makes of the elements of a single lane.
+priv fn norm_sum(norm: Norm, mag: [f64]) -> f64 {
+    let acc: f64 = 0.0
+    match norm {
+        .Inf => { acc = librosa.simd.max(mag) }
+        .NegInf => { acc = librosa.simd.min(mag) }
+        .Zero => for x in mag { if x > 0.0 { acc += 1.0 } }
+        .P(p) => if p == 2.0 { for x in mag { acc += x * x } } else { for x in mag { acc += x } }
     }
     acc
+}
+
+/// The norms of the lanes of finite magnitudes.
+priv fn norm_lengths(move mag: Vec<f64>, l: Lanes, norm: Norm) -> Vec<f64> {
+    if norm is .P(p) && p != 1.0 && p != 2.0 { librosa.simd.pow(mut mag, p) }
+    let start = if norm is .NegInf { std.f64.INFINITY } else { 0.0 }
+    let lengths = Vec.filled<f64>(l.outer * l.inner, start)
+    for o in 0..l.outer {
+        if l.inner == 1 {
+            lengths[o] = norm_sum(norm, mag.view_of()[o * l.n..(o + 1) * l.n])
+            continue
+        }
+        for k in 0..l.n {
+            let at = (o * l.n + k) * l.inner
+            norm_add(norm, mag.view_of()[at..at + l.inner], mut lengths.slice_mut(o * l.inner, (o + 1) * l.inner))
+        }
+    }
+    if norm is .P(p) && p != 1.0 { librosa.simd.pow(mut lengths, 1.0 / p) }
+    lengths
 }
 
 /// What `normalize` does to each lane: divide by a length, or overwrite it (length NaN).
 priv struct NormPlan { priv lanes: Lanes, priv lengths: Vec<f64>, priv fill: f64 }
 
 priv fn norm_plan(
-    mag: [f64], shape: [u64], norm: Norm, options: NormalizeOptions, threshold: f64
+    move mag: Vec<f64>, shape: [u64], norm: Norm, options: NormalizeOptions, threshold: f64
 ) -> NormPlan fails { librosa.Error } {
     let kind = norm_canonical(norm)?
     let l = if options.axis is .Some(a) { lanes(shape, a)? } else { Lanes { outer: 1, n: mag.len(), inner: 1 } }
     let fill_unit = options.fill == .Some(true)
     if kind == .Zero && fill_unit { fail util_bad("Cannot normalize with norm=0 and fill=True") }
     if l.n == 0 && kind is .Inf | .NegInf { fail util_bad("cannot take the $kind norm of an empty axis") }
-    let lengths: Vec<f64> = Vec.with_capacity(l.outer * l.inner)
-    for o in 0..l.outer {
-        for i in 0..l.inner {
-            let length = norm_length(mag, o * l.n * l.inner + i, l.inner, l.n, kind)
-            lengths.push(if !(length < threshold) { length } else {
-                match options.fill {
-                    .None => 1.0
-                    .Some(true) => std.f64.NAN
-                    // Dividing a finite value by infinity gives zero.
-                    .Some(false) => std.f64.INFINITY
-                }
-            })
+    let lengths = norm_lengths(move mag, l, kind)
+    for length in mut lengths {
+        if !(length < threshold) { continue }
+        length = match options.fill {
+            .None => 1.0
+            .Some(true) => std.f64.NAN
+            // Dividing a finite value by infinity gives zero.
+            .Some(false) => std.f64.INFINITY
         }
     }
     let fill = if kind is .P(p) { l.n.to_f64().pow(-1.0 / p) } else { 1.0 }
@@ -103,22 +116,40 @@ priv fn norm_threshold(options: NormalizeOptions) -> f64 fails { librosa.Error }
 /// `s` with every slice along `axis` scaled to unit norm.
 pub fn normalize(s: librosa.Array, options: NormalizeOptions = .{}) -> librosa.Array fails { librosa.Error } {
     let threshold = norm_threshold(options)?
-    for x in s.data { if !x.is_finite() { fail util_bad("Input must be finite") } }
+    let odd: u64 = 0
+    for x in s.data { odd |= if x.abs() < std.f64.INFINITY { 0 } else { 1 } }
+    if odd != 0 { fail util_bad("Input must be finite") }
     let .Some(norm) = options.norm else { return s.clone() }
     let plan = norm_plan([x.abs() for x in s.data], s.shape, norm, options, threshold)?
     let l = plan.lanes
-    let out = s.clone()
-    let xs = out.data.view_of_mut()
-    for o in 0..l.outer {
-        for k in 0..l.n {
-            for i in 0..l.inner {
-                let at = (o * l.n + k) * l.inner + i
-                let length = plan.lengths[o * l.inner + i]
-                xs[at] = if length.is_nan() { plan.fill } else { xs[at] / length }
-            }
+    let from = s.data.view_of()
+    if l.inner == 1 {
+        let whole = s.clone()
+        for o in 0..l.outer {
+            let length = plan.lengths[o]
+            let line = whole.data.slice_mut(o * l.n, (o + 1) * l.n)
+            for x in mut line { x = if length == length { x / length } else { plan.fill } }
         }
+        return whole
     }
-    out
+    let out: Vec<f64> = Vec.with_capacity(from.len())
+    let row = Vec.filled<f64>(l.inner, 0.0)
+    for at in 0..l.outer * l.n {
+        let o = at / l.n
+        norm_divide(from[at * l.inner..(at + 1) * l.inner], plan.lengths.view_of()[o * l.inner..(o + 1) * l.inner], plan.fill, mut row)
+        out.append_copy(row)
+    }
+    librosa.Array.new(s.shape.clone(), move out)
+}
+
+/// `x / lengths`, or `fill` where the length is NaN.
+priv fn norm_divide(x: [f64], lengths: [f64], fill: f64, mut out: [f64]) {
+    let n = out.len()
+    let (from, by) = (x[..n], lengths[..n])
+    for i in 0..n {
+        let y = from[i] / by[i]
+        out[i] = if by[i] == by[i] { y } else { fill }
+    }
 }
 
 /// `normalize` for complex arrays: norms are of the magnitudes, and phases are kept.
@@ -128,7 +159,8 @@ pub fn normalize_complex(
     let threshold = norm_threshold(options)?
     for z in s.data { if !(z.re.is_finite() && z.im.is_finite()) { fail util_bad("Input must be finite") } }
     let .Some(norm) = options.norm else { return s.clone() }
-    let plan = norm_plan(s.abs().data, s.shape, norm, options, threshold)?
+    let librosa.Array { data: mag, .. } = s.abs()
+    let plan = norm_plan(move mag, s.shape, norm, options, threshold)?
     let l = plan.lanes
     let out = s.clone()
     let xs = out.data.view_of_mut()

@@ -47,36 +47,129 @@ priv fn cosine_transform(x: librosa.Array, opts: DctOptions, kind: u64, inverse:
     let plan = librosa.fft.Plan.new(if kind == 1 || kind == 4 { period } else { n })
     // exp(-i pi k / 2n)
     let turn = [librosa.Complex.from_polar(1.0, -std.f64.PI * k.to_f64() / period.to_f64()) for k in 0..n]
-    along(x, opts.axis, n) { line, mut out =>
-        for i in 0..std.num.min(n, have) { out[i] = line[i] }
-        if ortho && kind is 1 | 3 { out[0] *= root2 }
-        if ortho && kind == 1 { out[n - 1] *= root2 }
-        let v = Vec.filled<librosa.Complex>(plan.n, librosa.COMPLEX_ZERO)
-        if kind == 1 {
-            for i in 0..n {
-                v[i].re = out[i]
-                v[(period - i) % period].re = out[i]
-            }
-            plan.forward(mut v)
-            for k in 0..n { out[k] = scale * v[k].re }
-        } else if kind == 2 {
-            for i in 0..n { v[if i % 2 == 0 { i / 2 } else { n - 1 - i / 2 }].re = out[i] }
-            plan.forward(mut v)
-            for k in 0..n { out[k] = 2.0 * scale * v[k].mul(turn[k]).re }
-        } else if kind == 4 {
-            for i in 0..n { v[i] = turn[i].scale(out[i]) }
-            plan.forward(mut v)
-            // exp(-i pi / 4n) for the two half steps the FFT leaves out.
-            let half = librosa.Complex.from_polar(1.0, -std.f64.PI / (2 * period).to_f64())
-            for k in 0..n { out[k] = 2.0 * scale * v[k].mul(turn[k]).mul(half).re }
-        } else {
-            v[0].re = out[0]
-            for k in 1..n { v[k] = librosa.Complex.new(out[k], out[n - k]).mul(turn[k]) }
-            // Keeping only the real part symmetrises the spectrum.
-            plan.forward(mut v)
-            for i in 0..n { out[i] = scale * v[if i % 2 == 0 { i / 2 } else { n - 1 - i / 2 }].re }
-        }
-        if ortho && kind is 1 | 2 { out[0] /= root2 }
-        if ortho && kind == 1 { out[n - 1] /= root2 }
-    }?
+    // Four lines at a time: `line` holds element `i` of line `b` at `4 i + b`.
+    let work = plan.work(DCT_LANES)
+    let line = Vec.filled<f64>(4 * std.num.max(n, have), 0.0)
+    let lines = DctLines.new(x.shape, librosa.util.axis_index(opts.axis, x.ndim())?, n)
+    let out = Vec.filled<f64>(lines.count * n, 0.0)
+    let used = std.num.min(n, have)
+    let first: u64 = 0
+    while first < lines.count {
+        for v in mut line { v = 0.0 }
+        lines.load(x.data, first, used, mut line)
+        if ortho && kind is 1 | 3 { dct_scale(mut line, 0, root2) }
+        if ortho && kind == 1 { dct_scale(mut line, n - 1, root2) }
+        dct_lines(kind, plan, turn, scale, n, mut work, mut line)
+        if ortho && kind is 1 | 2 { dct_scale(mut line, 0, 0.5f64.sqrt()) }
+        if ortho && kind == 1 { dct_scale(mut line, n - 1, 0.5f64.sqrt()) }
+        lines.store(line, first, n, mut out)
+        first += DCT_LANES
+    }
+    librosa.Array.new(move lines.shape, move out)
 }
+
+priv const DCT_LANES: u64 = 4
+
+/// Where the lines along one axis lie in an array and in its transform.
+priv struct DctLines {
+    /// The shape of the transform.
+    shape: Vec<u64>
+    count: u64
+    /// How far apart successive elements of a line are.
+    inner: u64
+    have: u64
+}
+
+priv fn DctLines.new(shape: [u64], axis: u64, n: u64) -> DctLines {
+    let to = shape.to_vec()
+    to[axis] = n
+    let inner = librosa.shape_size(shape[axis + 1..])
+    DctLines { shape: move to, count: librosa.shape_size(shape[..axis]) * inner, inner, have: shape[axis] }
+}
+
+/// The position of the first element of line `l` when lines have `n` elements.
+priv fn DctLines.start(d: DctLines, l: u64, n: u64) -> u64 { l / d.inner * d.inner * n + l % d.inner }
+
+/// Reads the first `n` elements of up to four lines from `first` on.
+priv fn DctLines.load(d: DctLines, x: [f64], first: u64, n: u64, mut line: [f64]) {
+    if first % d.inner + DCT_LANES <= d.inner {
+        let at = d.start(first, d.have)
+        for i in 0..n { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(x, at + i * d.inner), mut line, 4 * i) }
+        return
+    }
+    for b in 0..std.num.min(DCT_LANES, d.count - first) {
+        let at = d.start(first + b, d.have)
+        for i in 0..n { line[4 * i + b] = x[at + i * d.inner] }
+    }
+}
+
+priv fn DctLines.store(d: DctLines, line: [f64], first: u64, n: u64, mut out: [f64]) {
+    if first % d.inner + DCT_LANES <= d.inner {
+        let at = d.start(first, n)
+        for i in 0..n { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(line, 4 * i), mut out, at + i * d.inner) }
+        return
+    }
+    for b in 0..std.num.min(DCT_LANES, d.count - first) {
+        let at = d.start(first + b, n)
+        for i in 0..n { out[at + i * d.inner] = line[4 * i + b] }
+    }
+}
+
+priv fn dct_scale(mut line: [f64], i: u64, by: f64) { for b in 0..DCT_LANES { line[4 * i + b] *= by } }
+
+/// The transforms of four lines of `n` elements without the extra factors of the orthonormal ones.
+/// `turn[k]` is `exp(-i pi k / period)`.
+priv fn dct_lines(
+    kind: u64, plan: librosa.fft.Plan, turn: [librosa.Complex], scale: f64, n: u64, mut w: librosa.fft.Work, mut line: [f64]
+) {
+    for v in mut w.re { v = 0.0 }
+    for v in mut w.im { v = 0.0 }
+    let by = std.simd.f64x4.splat(scale)
+    let twice = std.simd.f64x4.splat(2.0 * scale)
+    if kind == 1 {
+        for i in 0..n {
+            let x = std.simd.f64x4.load_slice(line, 4 * i)
+            std.simd.f64x4.store_slice(x, mut w.re, 4 * i)
+            std.simd.f64x4.store_slice(x, mut w.re, (plan.n - i) % plan.n * 4)
+        }
+        plan.forward_work(mut w)
+        for k in 0..n { std.simd.f64x4.store_slice(by * std.simd.f64x4.load_slice(w.re, 4 * k), mut line, 4 * k) }
+    } else if kind == 2 {
+        for i in 0..n { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(line, 4 * i), mut w.re, 4 * dct_place(i, n)) }
+        plan.forward_work(mut w)
+        for k in 0..n {
+            let (c, s) = (std.simd.f64x4.splat(turn[k].re), std.simd.f64x4.splat(turn[k].im))
+            let y = std.simd.f64x4.load_slice(w.re, 4 * k) * c - std.simd.f64x4.load_slice(w.im, 4 * k) * s
+            std.simd.f64x4.store_slice(twice * y, mut line, 4 * k)
+        }
+    } else if kind == 4 {
+        for i in 0..n {
+            let x = std.simd.f64x4.load_slice(line, 4 * i)
+            std.simd.f64x4.store_slice(x * std.simd.f64x4.splat(turn[i].re), mut w.re, 4 * i)
+            std.simd.f64x4.store_slice(x * std.simd.f64x4.splat(turn[i].im), mut w.im, 4 * i)
+        }
+        plan.forward_work(mut w)
+        // exp(-i pi / 4n) for the two half steps the FFT leaves out.
+        let half = librosa.Complex.from_polar(1.0, -std.f64.PI / (4 * n).to_f64())
+        for k in 0..n {
+            let t = turn[k].mul(half)
+            let (c, s) = (std.simd.f64x4.splat(t.re), std.simd.f64x4.splat(t.im))
+            let y = std.simd.f64x4.load_slice(w.re, 4 * k) * c - std.simd.f64x4.load_slice(w.im, 4 * k) * s
+            std.simd.f64x4.store_slice(twice * y, mut line, 4 * k)
+        }
+    } else {
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(line, 0), mut w.re, 0)
+        for k in 1..n {
+            let (a, b) = (std.simd.f64x4.load_slice(line, 4 * k), std.simd.f64x4.load_slice(line, 4 * (n - k)))
+            let (c, s) = (std.simd.f64x4.splat(turn[k].re), std.simd.f64x4.splat(turn[k].im))
+            std.simd.f64x4.store_slice(a * c - b * s, mut w.re, 4 * k)
+            std.simd.f64x4.store_slice(a * s + b * c, mut w.im, 4 * k)
+        }
+        // Keeping only the real part symmetrises the spectrum.
+        plan.forward_work(mut w)
+        for i in 0..n { std.simd.f64x4.store_slice(by * std.simd.f64x4.load_slice(w.re, 4 * dct_place(i, n)), mut line, 4 * i) }
+    }
+}
+
+/// Where sample `i` goes: the even ones first, then the odd ones backwards.
+priv fn dct_place(i: u64, n: u64) -> u64 { if i % 2 == 0 { i / 2 } else { n - 1 - i / 2 } }
