@@ -183,7 +183,7 @@ pub fn tempo(source: TempoSource, options: TempoOptions = .{}) -> librosa.Array 
     let o = options
     rhythm_check_rate(o.sr, o.hop_length)?
     if !(o.start_bpm > 0.0) { fail rhythm_bad("start_bpm=${o.start_bpm} must be strictly positive") }
-    if !(o.std_bpm > 0.0) { fail rhythm_bad("std_bpm=${o.std_bpm} must be strictly positive") }
+    if o.std_bpm == 0.0 || o.std_bpm.is_nan() { fail rhythm_bad("std_bpm=${o.std_bpm} must not be zero") }
     let tg = match source {
         .Tempogram(t) => t.to_owned()
         .Audio(y) => rhythm_tempo_tempogram(.Audio(y), o)?
@@ -346,8 +346,21 @@ pub fn metrogram(
 ) -> librosa.Array fails { librosa.Error } {
     let factors = if options.factors is .Some(f) { f.clone() } else { METROGRAM_FACTORS.to_vec() }
     let out = librosa.interp_harmonics(tg, freqs, factors, .{ kind: options.kind, fill_value: options.fill_value })?
-    let from = rhythm_repeated(tg.shape, factors.len())
-    for i in 0..out.len() { out.data[i] *= tg.data[from[i]] }
+    let (n, rows, cols) = (factors.len(), tg.rows(), tg.cols())
+    // Each of the `n` copies of a matrix is multiplied by that matrix; sums need no copy of the products.
+    let sum = options.aggregate is .Some(.Sum)
+    let totals = librosa.Array.zeros(if sum { rhythm_without(out.shape, out.ndim() - 2) } else { [0] })
+    for r in 0..if cols == 0 { 0 } else { out.len() / cols } {
+        let matrix = r / rows
+        let x = tg.row(matrix / n * rows + r % rows)
+        let to = out.data.slice_mut(r * cols, (r + 1) * cols)
+        for t in 0..cols { to[t] *= x[t] }
+        if sum {
+            let into = totals.data.slice_mut(matrix * cols, (matrix + 1) * cols)
+            for t in 0..cols { into[t] += to[t] }
+        }
+    }
+    if sum { return totals }
     let .Some(aggregate) = options.aggregate else { return out }
     let all = librosa.util.sync_slices(out, [librosa.util.Slice { start: 0, end: out.rows() }], .{ aggregate, axis: -2 })?
     let shape = rhythm_without(all.shape, all.ndim() - 2)

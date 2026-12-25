@@ -170,6 +170,9 @@ save("percentile_100", ndi.percentile_filter(g, 100, size=(1, 7)))
 save("ndconvolve_big", ndi.convolve(m, np.resize(h, (1, 30, 5))))
 save("ndconvolve_even", ndi.convolve(g, np.resize(h, (4, 4))))
 save("ndconvolve_cens", ndi.convolve(m, h[None, None], mode="constant"))
+gaps = g.copy()
+gaps[3, 4], gaps[9, 7] = np.nan, np.inf
+save("ndconvolve_ignored", ndi.convolve(gaps, [[0, 1.5, np.nan], [1e-17, 0, 2], [0, 0, 0]]))
 for n, angle in ((9, 20.0), (10, -13.5), (7, 45.0), (6, 90.0)):
     k = np.diag(sg.get_window("hann", n, fftbins=False)) + 0.01 * g[:n, :n]
     save(f"rotate_in_{n}", k)

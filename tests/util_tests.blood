@@ -548,3 +548,22 @@ test "util find_files" {
         assert librosa.util.find_files("/nowhere").is_empty()
     }
 }
+
+test "median agrees with sorting" {
+    for n in 1u64..90 {
+        for spread in [2u64, 7, 1009] {
+            let shapes: Vec<Vec<f64>> = [
+                Vec.from_fn(n) { i => (i * i * 7919 % spread).to_f64() },
+                Vec.from_fn(n) { i => (i / spread).to_f64() },
+                Vec.from_fn(n) { i => 0.0 - i.to_f64() },
+                Vec.from_fn(n) { i => if i % 5 == 0 { std.f64.INFINITY } else { (i * spread % 31).to_f64() } },
+            ]
+            for xs in shapes {
+                let sorted = xs.clone()
+                std.slice.sort_f64(mut sorted)
+                let want = if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0 }
+                assert librosa.util.median(xs) == want
+            }
+        }
+    }
+}

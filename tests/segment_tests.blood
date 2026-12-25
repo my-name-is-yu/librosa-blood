@@ -307,6 +307,10 @@ test "segment path_enhance" {
             assert r is .Err(.Parameter { .. })
         }
         assert (try librosa.segment.path_enhance(librosa.Array.zeros([4]), 3)) is .Err(.Parameter { .. })
+        // Hann windows of two points are all zeros.
+        let tiny = librosa.segment.path_enhance(e.batch(0), 2)?.data
+        tiny.append_move(move librosa.segment.path_enhance(e.batch(0), 2, .{ window: .Boxcar })?.data)
+        assert segment_diff(librosa.Array.new([2, 14, 11], move tiny), "path_tiny")? == ""
     }
 }
 
@@ -365,5 +369,52 @@ test "segment recurrence_novelty" {
         assert segment_diff(got, "novelty_kernel")? == ""
         assert (try librosa.segment.recurrence_novelty(big, .{ n: 0 })) is .Err(.Parameter { .. })
         assert (try librosa.segment.recurrence_novelty(big, .{ window: .Gaussian { var: 0.0 } })) is .Err(.Parameter { .. })
+    }
+}
+
+test "segment similarity keeps its invariants" {
+    provide { std.sys.Host } {
+        let (x, y) = (segment_fix("x")?, segment_fix("y")?)
+        for width in [1u64, 5] {
+            let links = librosa.segment.recurrence_matrix(x, .{ width, k: .Count(5) })?
+            let distances = librosa.segment.recurrence_matrix(x, .{ width, k: .Count(5), mode: .Distance })?
+            assert links.data == distances.data.map({ d => if d > 0.0 { 1.0 } else { 0.0 } })
+            let mutual = librosa.segment.recurrence_matrix(x, .{ width, k: .Count(5), mutual: true })?
+            for i in 0u64..26 {
+                for j in 0u64..26 {
+                    let near = i < j + width && j < i + width
+                    let (a, b) = (links.data[i * 26 + j], links.data[j * 26 + i])
+                    assert !near || a == 0.0
+                    assert mutual.data[i * 26 + j] == a * b
+                }
+            }
+        }
+        // Each observation is its own nearest neighbour.
+        let cross = librosa.segment.cross_similarity(x, x, .{ k: .Each { first: .Some(5), second: .Some(8) }, mutual: true })?
+        let rec = librosa.segment.recurrence_matrix(x, .{
+            k: .Each { first: .Some(4), second: .Some(7) }, mutual: true, include_self: true,
+        })?
+        assert cross.data == rec.data
+        for mutual in [false, true] {
+            let all = librosa.segment.cross_similarity(x, y, .{ mode: .Distance, full: true, mutual })?
+            assert all.shape == [17, 26] && all.data.all({ d => d > 0.0 })
+        }
+    }
+}
+
+test "segment correlation of constant vectors" {
+    provide { std.sys.Host } {
+        let x = segment_fix("x")?
+        for r in 0u64..4 { for c in [3u64, 9] { x.data[r * 26 + c] = 1.0 } }
+        let rec = librosa.segment.recurrence_matrix(x, .{ metric: .Correlation, k: .Count(3), mode: .Distance })?
+        let want = segment_fix("rec_constant")?
+        // All the distances of the constant vectors are NaN, so their neighbours are arbitrary.
+        for r in 0u64..26 {
+            for c in [3u64, 9] {
+                rec.data[r * 26 + c] = 0.0
+                want.data[r * 26 + c] = 0.0
+            }
+        }
+        assert librosa.testkit.diff(rec, want, 1e-9, 1e-9) == ""
     }
 }

@@ -35,6 +35,9 @@ save("rec_haversine", sg.recurrence_matrix(X[:2] / 9, metric="haversine", k=5, m
 Z = np.where(rng.random(X.shape) < 0.15, np.nan, X)
 save("x_nan", Z)
 save("rec_nan_euclidean", sg.recurrence_matrix(Z, metric="nan_euclidean", k=5, mode="distance"))
+C = X.copy()
+C[:, [3, 9]] = 1  # A constant vector has no correlation with anything.
+save("rec_constant", sg.recurrence_matrix(C, metric="correlation", k=3, mode="distance"))
 P = np.round(np.abs(X[0][:, None] - X[0][None, :]), 9)
 save("rec_precomputed", sg.recurrence_matrix(P, metric="precomputed", k=5, mode="distance"))
 
@@ -102,6 +105,7 @@ save("path", sg.path_enhance(E[0], 5))
 save("path_options", sg.path_enhance(E[0], 6, window="hamming", max_ratio=1.5, min_ratio=0.8, n_filters=4, zero_mean=True, clip=False))
 save("path_one", sg.path_enhance(E[0], 5, window="ones", max_ratio=0.5, n_filters=1))
 save("path_multi", sg.path_enhance(E, 4, n_filters=2, mode="constant", cval=0.5, origin=(0, 1, -2)))
+save("path_tiny", np.stack([sg.path_enhance(E[0], 2, window=w) for w in ("hann", "ones")]))
 
 # Diagonal convolution
 u, v, K = rng.normal(size=4), rng.normal(size=3), rng.normal(size=(4, 3))

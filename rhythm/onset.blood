@@ -174,7 +174,7 @@ priv fn onset_flux(s: librosa.Array, o: StrengthOptions) -> librosa.Array fails 
         if r.shape != s.shape { fail onset_bad("the shape of s_ref must match that of the spectrogram") }
         return onset_finish(onset_rises(s, r, lag), frames, lag, o)?
     }
-    if o.max_size == 1 { return onset_finish(onset_rises(s, s, lag), frames, lag, o)? }
+    if o.max_size == 1 || s.len() == 0 { return onset_finish(onset_rises(s, s, lag), frames, lag, o)? }
     let r = librosa.signal.maximum_filter1d(s, o.max_size, .{ axis: -2 })?
     onset_finish(onset_rises(s, r, lag), frames, lag, o)?
 }
@@ -248,7 +248,7 @@ priv fn onset_finish(
             for t in pad..width { to[t] = from[t - pad] }
         }
     }
-    if o.detrend { librosa.signal.lfilter([1.0, -1.0], [1.0, -0.99], out)? } else { out }
+    if o.detrend && out.len() > 0 { librosa.signal.lfilter([1.0, -1.0], [1.0, -0.99], out)? } else { out }
 }
 
 /// The window sizes and thresholds default to values, in frames, that suit 22 kHz music.

@@ -17,7 +17,7 @@ priv fn rhythm_cdiff(
 }
 /// For results that begin with a mel spectrogram, whose filters Python keeps in single precision.
 priv fn rhythm_mel_diff(got: librosa.Array, name: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
-    rhythm_diff(got, name, 1e-6, 1e-6)?
+    rhythm_diff(got, name, 1e-7, 1e-7)?
 }
 /// Clicks at 120 and later 150 beats per minute with a little noise, sampled at 8 kHz.
 priv fn rhythm_clicks() -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
@@ -238,7 +238,7 @@ test "tempograms match librosa" {
         let short = rhythm_part(y, 0, 16000)
         let (sr, hop_length, win_length) = (8000.0f64, 400u64, 24u64)
         assert rhythm_mel_diff(librosa.feature.tempogram(.Audio(short), .{ sr, hop_length, win_length })?, "tg_audio")? == ""
-        assert rhythm_cdiff(librosa.feature.fourier_tempogram(.Audio(short), .{ sr, hop_length, win_length })?, "ftg_audio", 1e-6, 1e-6)? == ""
+        assert rhythm_cdiff(librosa.feature.fourier_tempogram(.Audio(short), .{ sr, hop_length, win_length })?, "ftg_audio", 1e-7, 1e-7)? == ""
         assert rhythm_mel_diff(librosa.feature.hybrid_tempogram(.Audio(short), .{ sr, hop_length, win_length })?, "htg_audio")? == ""
     }
 }
@@ -480,7 +480,7 @@ test "the predominant local pulse matches librosa" {
         for (name, o) in cases { assert rhythm_diff(librosa.beat.plp(.Envelope(big), o)?, "plp_$name", 1e-7, 1e-9)? == "" }
         let audio = librosa.beat.PlpOptions { sr: 8000.0, hop_length: 128, win_length: 192 }
         let y = rhythm_clicks()?
-        assert rhythm_diff(librosa.beat.plp(.Audio(y), audio)?, "plp_audio", 1e-6, 1e-6)? == ""
+        assert rhythm_diff(librosa.beat.plp(.Audio(y), audio)?, "plp_audio", 1e-7, 1e-7)? == ""
     }
     let e = librosa.Array.filled([20], 1.0)
     assert librosa.beat.plp(.Envelope(librosa.Array.zeros([20])), .{ win_length: 16 })? == librosa.Array.zeros([20])
@@ -490,4 +490,108 @@ test "the predominant local pulse matches librosa" {
     ]
     for o in bad { assert is_parameter_error(try librosa.beat.plp(.Envelope(e), o)) }
     assert is_parameter_error(try librosa.beat.plp(.Envelope(librosa.Array.zeros([0]))))
+}
+
+test "tempo of a pulse train" {
+    for (tempo, sr, hop_length) in [(60.0f64, 22050.0f64, 512u64), (160.0, 16000.0, 1024), (160.0, 22050.0, 512)] {
+        let delay = (60.0 / tempo * sr).to_u64()
+        let y = librosa.Array.from_vec(Vec.from_fn(12 * sr.to_u64()) { i => if i % delay == 0 { 1.0 } else { 0.0 } })
+        let o = librosa.feature.TempoOptions { sr, hop_length, ac_size: 4.0 }
+        let one = librosa.feature.tempo(.Audio(y), o)?
+        assert one.len() == 1 && (one.data[0] - tempo).abs() <= 0.05 * tempo
+        o.aggregate = .None
+        let each = librosa.feature.tempo(.Audio(y), o)?
+        let edge = (4.0 * sr).to_u64() / hop_length
+        assert each.len() > 2 * edge
+        for t in each.data.view_of()[edge..each.len() - edge] { assert (t - tempo).abs() <= 0.05 * tempo }
+    }
+}
+
+test "tempograms peak at multiples of the period" {
+    for spacing in [43u64, 21, 14] {
+        let e = librosa.Array.from_vec(Vec.from_fn(344) { i => if i % spacing == 0 { 1.0 } else { 0.0 } })
+        for window in [librosa.signal.Window.Hann, .Boxcar] {
+            for norm in [Option<librosa.util.Norm>.None, .Some(.P(1.0)), .Some(.Inf)] {
+                let tg = librosa.feature.tempogram(.Envelope(e), .{ win_length: 192, window: window.clone(), norm })?
+                assert tg.shape == [192, 344]
+                let top = [tg.row(r).to_vec().fold(0.0) { a: f64, v: f64 => a.max(v) } for r in 0u64..192]
+                let peaks = [r for r in 1u64..191 if top[r] > top[r - 1] && top[r] >= top[r + 1]]
+                assert peaks == [k * spacing for k in 1u64..=peaks.len()] && peaks.len() > 2
+            }
+        }
+        for center in [true, false] {
+            let tg = librosa.feature.fourier_tempogram(.Envelope(e), .{ win_length: 64, center })?
+            let back = librosa.istft(tg, .{ hop_length: .Some(1), center, length: .Some(344) })?
+            let from: u64 = if center { 0 } else { 32 }
+            for i in from..344 - from { assert (back.data[i] - e.data[i]).abs() < 1e-6 }
+        }
+    }
+}
+
+test "a negative width of the tempo prior counts like a positive one" {
+    let e = librosa.Array.from_vec(Vec.from_fn(200) { i => (i * i % 23).to_f64() })
+    let left = librosa.feature.tempo(.Envelope(e), .{ std_bpm: -0.7 })?
+    assert left == librosa.feature.tempo(.Envelope(e), .{ std_bpm: 0.7 })?
+}
+
+test "metrogram picks the factor of each meter" {
+    let tg = librosa.Array.new([5, 4], Vec.from_fn(20) { i => if i >= 16 || i % 5 == 0 { 1.0 } else { 0.0 } })
+    let freqs = librosa.Array.from_vec([1.0 / 7.0, 0.2, 0.25, 1.0 / 3.0, 1.0])
+    let factors: Vec<f64> = [1.0 / 3.0, 0.25, 0.2, 1.0 / 7.0]
+    let met = librosa.feature.metrogram(tg, freqs, .{ factors: .Some(factors) })?
+    let want = librosa.Array.new([4, 4], Vec.from_fn(16) { i => if i / 4 + i % 4 == 3 { 1.0 } else { 0.0 } })
+    assert librosa.testkit.diff(met, want) == ""
+}
+
+test "metrogram aggregates agree with the products" {
+    provide { std.sys.Host } {
+        let e = rhythm_fix("env")?
+        let tg = librosa.feature.tempogram(.Envelope(e), .{ win_length: 16 })?
+        let rows = librosa.util.take(tg, [k for k in 1u64..16], -2)?
+        let freqs = rhythm_part(librosa.Array.from_vec(librosa.tempo_frequencies(16)), 1, 16)
+        let factors: Option<Vec<f64>> = .Some([0.5, 1.0, 2.0])
+        let all = librosa.feature.metrogram(rows, freqs, .{ factors: factors.clone(), aggregate: .None })?
+        let (cols, matrices) = (all.cols(), all.len() / (15 * all.cols()))
+        for kind in [librosa.util.Aggregate.Sum, .Mean, .Max, .Median] {
+            let got = librosa.feature.metrogram(rows, freqs, .{ factors: factors.clone(), aggregate: .Some(kind) })?
+            let want = Vec.from_fn(matrices * cols) { i =>
+                let column = [all.data[(i / cols * 15 + r) * cols + i % cols] for r in 0u64..15]
+                let sum = column.fold(0.0) { a, v => a + v }
+                match kind {
+                    .Sum => sum
+                    .Mean => sum / 15.0
+                    .Median => librosa.util.median(column)
+                    _ => column.fold(-std.f64.INFINITY) { a, v => a.max(v) }
+                }
+            }
+            assert librosa.testkit.diff(got, librosa.Array.new(got.shape.clone(), move want)) == ""
+        }
+    }
+}
+
+test "complex onset strength follows the phase" {
+    let mag = librosa.Array.new([16, 60], Vec.from_fn(960) { i => 0.5 + (i * i % 97).to_f64() / 60.0 })
+    let s = librosa.CArray.new([16, 60], Vec.from_fn(960) { i =>
+        librosa.Complex.from_polar(mag.data[i], (0.1 + 0.09 * (i / 60).to_f64()) * (i % 60).to_f64())
+    })
+    for lag in [1u64, 2, 3] {
+        // A steady phase leaves the changes in magnitude.
+        let o = librosa.onset.StrengthOptions { lag, center: false }
+        let steady = librosa.onset.onset_strength(.Complex(s), o)?
+        let flux = librosa.onset.onset_strength(.Spectrogram(mag), o)?
+        for t in lag + 1..60 { assert (steady.data[t] - flux.data[t]).abs() < 1e-9 }
+    }
+    let turned = librosa.CArray.new([8, 50], Vec.from_fn(400) { i =>
+        let t = i % 50
+        librosa.Complex.from_polar(1.0, 0.5 * t.to_f64() + if t >= 25 { std.f64.PI } else { 0.0 })
+    })
+    let e = librosa.onset.onset_strength(.Complex(turned), .{ center: false })?
+    for t in 0u64..50 { assert if t == 25 || t == 26 { e.data[t] > 1.9 } else { e.data[t] < 1e-9 } }
+}
+
+test "onset strength of no frames is empty" {
+    let none = librosa.Array.zeros([5, 0])
+    for detrend in [false, true] {
+        assert librosa.onset.onset_strength(.Spectrogram(none), .{ max_size: 3, detrend })?.len() <= 1
+    }
 }
