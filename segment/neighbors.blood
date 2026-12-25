@@ -118,8 +118,10 @@ priv fn heap_sift(mut values: [f64], mut indices: [u64], from: u64, start: u64, 
 }
 
 /// How scikit-learn looks for neighbours. The choice shows in the order of equally distant ones.
+@derive(Copy)
 priv enum Search {
-    Tree { tree: Tree }
+    /// Over boxes if true, or else over balls.
+    Tree { boxes: bool }
     /// Through a heap; `by_query` tells whether one heap sees all observations or every block of
     /// `BLOCK` has its own, merged at the end.
     Heap { by_query: bool }
@@ -136,7 +138,7 @@ priv fn choose_search(fit: librosa.Array, n_query: u64, k: u64, metric: Metric) 
     let boxes = metric is .Euclidean | .Cityblock | .Chebyshev
     let balls = metric is .Canberra | .Braycurtis | .Hamming | .Haversine | .Jaccard | .Dice | .RogersTanimoto
         | .RussellRao | .SokalMichener | .SokalSneath
-    if (boxes || balls) && d <= 15 && k < n / 2 { return .Tree(tree_build(fit, metric, boxes)) }
+    if (boxes || balls) && d <= 15 && k < n / 2 { return .Tree(boxes) }
     if boxes || metric is .SqEuclidean | .Canberra | .Braycurtis | .Haversine | .SokalMichener {
         return .Heap(n < n_query)
     }
@@ -159,9 +161,13 @@ priv fn kernel_of(metric: Metric) -> Option<librosa.linalg.PairSum> {
         .Cityblock => .Some(.Magnitudes)
         .Chebyshev => .Some(.Largest)
         .Cosine | .Correlation => .Some(.Products)
+        .Hamming => .Some(.Unequal)
         _ => .None
     }
 }
+
+/// The most points that are all compared with a query although scikit-learn would use a tree.
+priv const DIRECT_POINTS: u64 = 16384
 
 /// Finds neighbours for one query after the other.
 priv struct Finder {
@@ -171,12 +177,19 @@ priv struct Finder {
     /// The queries are the points, and none is its own neighbour.
     among_itself: bool
     search: Search
+    /// Built once a query needs it.
+    tree: Option<Tree>
+    /// How often `closest` was tried before turning to a tree, and how often in vain.
+    tried: u64
+    missed: u64
     tiles: Option<librosa.linalg.PointTiles>
     /// How many observations a search asks for, counting the query itself when it is one of them.
     wanted: u64
     heap: NearestHeap
     block: NearestHeap
-    /// The reduced distance of every point from the current query.
+    /// The reduced distances of every point from the queries `ahead..ahead + FINDER_AHEAD`, `size` for each query.
+    ahead: u64
+    size: u64
     all: Vec<f64>
     /// The result for the current query: `found` neighbours by ascending index and their reduced distances.
     found: u64
@@ -184,6 +197,9 @@ priv struct Finder {
     who: Vec<u64>
     ranks: Vec<f64>
 }
+
+/// How many queries the kernel compares with the points at a time.
+priv const FINDER_AHEAD: u64 = 16
 
 /// Prepares to find up to `k` rows of `fit` for each row of `query`, or for each row of `fit` other than itself.
 /// `k` must not exceed the number of candidates.
@@ -203,16 +219,21 @@ priv fn finder_new(
     let n = fit.rows()
     if metric == .Precomputed { points = librosa.Array.new([n, 1], [i.to_f64() for i in 0..n]) }
     let search = choose_search(points, queries.rows(), k, metric)
-    let tiles: Option<librosa.linalg.PointTiles> = if kernel_of(metric).is_some() && !(search is .Tree(_)) {
+    // Comparing a query with all points takes less time than walking a tree, unless there are very many points.
+    let direct = match search { .Tree(boxes) => boxes && n <= DIRECT_POINTS, _ => true }
+    let tiles: Option<librosa.linalg.PointTiles> = if direct && kernel_of(metric).is_some() {
         .Some(librosa.linalg.PointTiles.new(points.data, n, points.cols()))
     } else { .None }
     let size = if tiles is .Some(t) { t.padded() } else { n }
+    let tiles_used = tiles.is_some()
     let wanted = if among_itself { k + 1 } else { k }
     // Room for the neighbours and for candidates that turn out to be too far away.
     let room = n + 4
     Finder {
-        metric, points: move points, queries: move queries, among_itself, search: move search, tiles: move tiles, wanted
-        heap: heap_new(wanted), block: heap_new(wanted), all: Vec.filled<f64>(size, 0.0)
+        metric, points: move points, queries: move queries, among_itself, search: move search, tree: .None, tried: 0, missed: 0
+        tiles: move tiles, wanted
+        heap: heap_new(wanted), block: heap_new(wanted), ahead: std.u64.MAX, size
+        all: Vec.filled<f64>(if tiles_used { FINDER_AHEAD * size } else { size }, 0.0)
         found: 0, near: Vec.filled<f64>(room, 0.0), who: Vec.filled<u64>(room, 0), ranks: Vec.filled<f64>(room, 0.0)
     }
 }
@@ -220,11 +241,18 @@ priv fn finder_new(
 /// Finds the first `limit` neighbours of query `i` among those at least `width` positions away. `guess` carries
 /// the distance to look within from one query to the next; it affects the speed only.
 priv fn find_neighbors(mut f: Finder, i: u64, limit: u64, width: u64, mut guess: f64) fails { librosa.Error } {
-    if !(f.search is .Tree(_)) {
+    let walks = f.search is .Tree(_)
+    // Where most queries meet equal distances, it is better to go to the tree straight away.
+    if !walks || (f.tiles.is_some() && (f.tried < 16 || 2 * f.missed < f.tried)) {
         f.measure(i)
         // Without equal distances there is only one answer, and no need to reproduce a search. An observation
         // has to be nearest to itself, or the search may take another one for it.
-        if !(f.metric is .Precomputed | .NanEuclidean) && f.closest(i, limit, width, mut guess) { return }
+        if !(f.metric is .Precomputed | .NanEuclidean) && f.closest(i, limit, width, mut guess) {
+            f.tried += 1
+            return
+        }
+        f.tried += 1
+        f.missed += 1
     }
     f.search_heap(i)
     if f.heap.indices.view_of().any({ j => j == NOBODY }) { fail bad("the distances between observations overflow") }
@@ -246,29 +274,40 @@ priv fn find_neighbors(mut f: Finder, i: u64, limit: u64, width: u64, mut guess:
     }
 }
 
-/// Fills `all` for query `i`.
+/// Fills the part of `all` for query `i`, unless it is there already.
 priv fn Finder.measure(mut f: Finder, i: u64) {
-    let q = f.queries.row(i)
-    let n = f.points.rows()
+    let (n, d) = (f.points.rows(), f.points.cols())
     if kernel_of(f.metric) is .Some(how) && f.tiles is .Some(t) {
-        t.sums(q, how, mut f.all)
+        let first = i / FINDER_AHEAD * FINDER_AHEAD
+        if first == f.ahead { return }
+        f.ahead = first
+        let last = std.num.min(first + FINDER_AHEAD, f.queries.rows())
+        let all = f.all.slice_mut(0, (last - first) * f.size)
+        t.sums(f.queries.data.view_of()[first * d..last * d], how, mut all)
+        if how == .Unequal { for v in mut all { v /= d.to_f64() } }
         if how == .Products {
-            for v in mut f.all {
+            for v in mut all {
                 let d = 1.0 - v
                 v = if d < 0.0 { 0.0 } else if d > 2.0 { 2.0 } else { d }
             }
         }
+        if f.search is .Sort && f.among_itself { for q in first..last { all[(q - first) * f.size + q] = 0.0 } }
     } else {
+        let q = f.queries.row(i)
         for j in 0..n { f.all[j] = reduced_distance(q, f.points.row(j), f.metric) }
+        if f.search is .Sort && f.among_itself && !(f.metric is .Precomputed | .NanEuclidean) { f.all[i] = 0.0 }
     }
-    if f.search is .Sort && f.among_itself && !(f.metric is .Precomputed | .NanEuclidean) { f.all[i] = 0.0 }
 }
+
+/// Where the distances from query `i` start in `all`.
+priv fn Finder.place(f: Finder, i: u64) -> u64 { if f.tiles.is_some() { i % FINDER_AHEAD * f.size } else { 0 } }
 
 /// Selects the `limit` smallest elements of `all` outside the band around `i`. Returns false when ties make
 /// the choice ambiguous, or when `all` holds an infinity or NaN.
 priv fn Finder.closest(mut f: Finder, i: u64, limit: u64, width: u64, mut guess: f64) -> bool {
     let n = f.points.rows()
-    let all = f.all.view_of()[..n]
+    let from = f.place(i)
+    let all = f.all.view_of()[from..from + n]
     let odd: u64 = 0
     for v in all { odd |= if v < std.f64.INFINITY { 0 } else { 1 } }
     if odd != 0 { return false }
@@ -279,7 +318,8 @@ priv fn Finder.closest(mut f: Finder, i: u64, limit: u64, width: u64, mut guess:
     if count == 0 { return true }
     let near = f.near.view_of_mut()
     let who = f.who.view_of_mut()
-    let within = if count == n - (high - low) { std.f64.INFINITY } else { guess }
+    let ranks = f.ranks.view_of_mut()
+    let within = if count == n - (high - low) || guess < std.f64.INFINITY { guess } else { sampled_bound(all, low, high, count, mut ranks) }
     loop {
         let found = gather(all, 0, low, within, mut near, mut who, 0)
         found = gather(all, high, n, within, mut near, mut who, found)
@@ -287,12 +327,11 @@ priv fn Finder.closest(mut f: Finder, i: u64, limit: u64, width: u64, mut guess:
             f.found = found
             break
         }
-        within = std.f64.INFINITY
+        within = sampled_bound(all, low, high, count, mut ranks)
     }
     if f.found == count { return true }
-    let ranks = f.ranks.slice_mut(0, f.found)
     for e in 0..f.found { ranks[e] = near[e] }
-    let furthest = kth_smallest(mut ranks, count - 1)
+    let furthest = kth_smallest(mut ranks[..f.found], count - 1)
     guess = 1.25 * furthest
     let kept: u64 = 0
     for e in 0..f.found {
@@ -303,6 +342,25 @@ priv fn Finder.closest(mut f: Finder, i: u64, limit: u64, width: u64, mut guess:
     }
     f.found = kept
     kept == count
+}
+
+/// A bound that at least `count` elements of `all` outside `low..high` do not exceed: the same rank among a few of them.
+/// `work` is scratch as long as `all`.
+priv fn sampled_bound(all: [f64], low: u64, high: u64, count: u64, mut work: [f64]) -> f64 {
+    let n = all.len()
+    // This makes the sample and what lies within the bound about equally large.
+    let size = std.num.max((count * n).to_f64().sqrt().to_u64(), 16)
+    let step = std.num.max(n / size, 1)
+    let (j, taken): (u64, u64) = (0, 0)
+    while j < n {
+        if j < low || j >= high {
+            work[taken] = all[j]
+            taken += 1
+        }
+        j += step
+    }
+    if taken < count { return std.f64.INFINITY }
+    kth_smallest(mut work[..taken], count - 1)
 }
 
 /// Appends the elements of `all[from..to]` up to `within`, and their indices, to the first `found` ones of `near`
@@ -378,10 +436,13 @@ priv fn kth_smallest(mut xs: [f64], k: u64) -> f64 {
 /// a tree, this needs `measure` first.
 priv fn Finder.search_heap(mut f: Finder, i: u64) {
     let (n, wanted) = (f.points.rows(), f.wanted)
-    let all = f.all.view_of()
+    let from = f.place(i)
+    let all = f.all.view_of()[from..from + n]
     heap_reset(mut f.heap)
     match f.search {
-        .Tree(t) => {
+        .Tree(boxes) => {
+            if f.tree.is_none() { f.tree = .Some(tree_build(f.points, f.metric, boxes)) }
+            let .Some(t) = f.tree else { return }
             let q = f.queries.row(i)
             tree_search(t, 0, tree_bound(t, 0, q), q, mut f.heap)
         }

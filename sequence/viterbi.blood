@@ -195,11 +195,14 @@ priv fn decode(
         }
         ends.push(from.len())
     }
-    // With few states and most transitions possible, a table of all of them is faster than the lists.
+    // With most transitions possible, a table of all of them is faster than the lists.
     let table: Vec<f64> = []
-    if n_states <= TABLE_STATES && 4 * from.len() >= n_states * n_states {
-        table = Vec.filled<f64>(n_states * n_states, std.f64.NEG_INFINITY)
-        for j in 0..n_states { for e in ends[j]..ends[j + 1] { table[from[e].to_u64() * n_states + j] = weight[e] } }
+    if 4 * from.len() >= n_states * n_states {
+        table = Vec.filled<f64>((n_states + TABLE_WIDTH - 1) / TABLE_WIDTH * TABLE_WIDTH * n_states, std.f64.NEG_INFINITY)
+        for j in 0..n_states {
+            let at = j / TABLE_WIDTH * TABLE_WIDTH * n_states + j % TABLE_WIDTH
+            for e in ends[j]..ends[j + 1] { table[at + from[e].to_u64() * TABLE_WIDTH] = weight[e] }
+        }
     }
     let model = Model { from: move from, weight: move weight, ends: move ends, table: move table, log_init: log_all(p_init) }
     let batches = prob.batches()
@@ -213,11 +216,11 @@ priv fn decode(
     Viterbi { states: librosa.Array.new(move shape, move states), logp: librosa.Array.new(move lead, move logp) }
 }
 
-/// The most states for which `Model.table` stays in the first-level cache.
-priv const TABLE_STATES: u64 = 64
+/// How many targets a row of `Model.table` holds.
+priv const TABLE_WIDTH: u64 = 8
 
 /// The transitions into state `j` are entries `ends[j]..ends[j + 1]` of `from` and `weight`. Unless it is empty,
-/// `table` holds the weights of all pairs, with a row per origin and minus infinity for missing transitions.
+/// `table` holds the weights of all pairs, or minus infinity: for each eight targets, one row per origin.
 priv struct Model { from: Vec<u32>, weight: Vec<f64>, ends: Vec<u64>, table: Vec<f64>, log_init: Vec<f64> }
 
 /// For each state, the best sum of a `value` and the weight of the transition from there, and the first origin that
@@ -225,52 +228,36 @@ priv struct Model { from: Vec<u32>, weight: Vec<f64>, ends: Vec<u64>, table: Vec
 priv fn best_origins(value: [f64], table: [f64], mut best: [f64], mut arg: [u32]) {
     let n = value.len()
     assert best.len() == n && arg.len() == n
-    let j: u64 = 0
-    // Eight states at a time, since each comparison has to wait for the one before.
-    while j + 8 <= n {
+    let from: u64 = 0
+    // Eight targets at a time, since each comparison has to wait for the one before.
+    while from < n {
+        let part = table[from * n..(from + TABLE_WIDTH) * n]
         let low = std.simd.f64x4.splat(std.f64.NEG_INFINITY)
         let (top, high) = (low, low)
         let (who, whose) = (std.simd.u32x4.splat(0), std.simd.u32x4.splat(0))
         for k in 0..n {
-            let row = table[k * n + j..k * n + j + 8]
             let (x, origin) = (std.simd.f64x4.splat(value[k]), std.simd.u32x4.splat(k.to_u32()))
-            let (v, w) = (x + std.simd.f64x4.load_slice(row, 0), x + std.simd.f64x4.load_slice(row, 4))
+            let v = x + std.simd.f64x4.load_slice(part, k * TABLE_WIDTH)
+            let w = x + std.simd.f64x4.load_slice(part, k * TABLE_WIDTH + 4)
             let (better, higher) = (v > top, w > high)
             top = std.simd.f64x4.select(better, v, top)
             high = std.simd.f64x4.select(higher, w, high)
             who = std.simd.u32x4.select(better, origin, who)
             whose = std.simd.u32x4.select(higher, origin, whose)
         }
-        std.simd.f64x4.store_slice(top, mut best, j)
-        std.simd.f64x4.store_slice(high, mut best, j + 4)
-        std.simd.u32x4.store_slice(who, mut arg, j)
-        std.simd.u32x4.store_slice(whose, mut arg, j + 4)
-        j += 8
-    }
-    while j + 4 <= n {
-        let top = std.simd.f64x4.splat(std.f64.NEG_INFINITY)
-        let who = std.simd.u32x4.splat(0)
-        for k in 0..n {
-            let v = std.simd.f64x4.splat(value[k]) + std.simd.f64x4.load_slice(table, k * n + j)
-            let better = v > top
-            top = std.simd.f64x4.select(better, v, top)
-            who = std.simd.u32x4.select(better, std.simd.u32x4.splat(k.to_u32()), who)
-        }
-        std.simd.f64x4.store_slice(top, mut best, j)
-        std.simd.u32x4.store_slice(who, mut arg, j)
-        j += 4
-    }
-    while j < n {
-        best[j] = std.f64.NEG_INFINITY
-        arg[j] = 0
-        for k in 0..n {
-            let v = value[k] + table[k * n + j]
-            if v > best[j] {
-                best[j] = v
-                arg[j] = k.to_u32()
+        if from + TABLE_WIDTH <= n {
+            std.simd.f64x4.store_slice(top, mut best, from)
+            std.simd.f64x4.store_slice(high, mut best, from + 4)
+            std.simd.u32x4.store_slice(who, mut arg, from)
+            std.simd.u32x4.store_slice(whose, mut arg, from + 4)
+        } else {
+            for j in from..n {
+                let lane = j - from
+                best[j] = if lane < 4 { top.lane(lane) } else { high.lane(lane - 4) }
+                arg[j] = if lane < 4 { who.lane(lane) } else { whose.lane(lane - 4) }
             }
         }
-        j += 1
+        from += TABLE_WIDTH
     }
 }
 

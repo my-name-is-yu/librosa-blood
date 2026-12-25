@@ -477,10 +477,27 @@ priv fn tile_reference(q: [f64], p: [f64], how: librosa.linalg.PairSum) -> f64 {
             .Squares => { s += v * v }
             .Magnitudes => { s += v.abs() }
             .Largest => { if v.abs() > s || v.is_nan() { s = v.abs() } }
+            .Unequal => { if v != 0.0 { s += 1.0 } }
             .Products => { s += q[f] * p[f] }
         }
     }
     s
+}
+
+test "point tiles compare several vectors at a time like one after the other" {
+    let rng = std.rand.seeded(2)
+    for d in [1u64, 5, 66] {
+        let tiles = librosa.linalg.PointTiles.new([rng.unit() for _ in 0..35 * d], 35, d)
+        let qs = [rng.unit() for _ in 0..7 * d]
+        let (all, one) = (Vec.filled<f64>(7 * tiles.padded(), 0.0), Vec.filled<f64>(tiles.padded(), 0.0))
+        for how in [librosa.linalg.PairSum.Squares, .Largest, .Products] {
+            tiles.sums(qs, how, mut all)
+            for c in 0..7 {
+                tiles.sums(qs.view_of()[c * d..(c + 1) * d], how, mut one)
+                for j in 0..35 { assert all[c * tiles.padded() + j] == one[j] }
+            }
+        }
+    }
 }
 
 test "point tiles match scalar sums over the features of each point" {
@@ -494,7 +511,7 @@ test "point tiles match scalar sums over the features of each point" {
                 let (q, points) = (xs.view_of()[..d], xs.view_of()[d..])
                 let tiles = librosa.linalg.PointTiles.new(points, n, d)
                 let out = Vec.filled<f64>(tiles.padded(), 0.0)
-                for how in [librosa.linalg.PairSum.Squares, .Magnitudes, .Largest, .Products] {
+                for how in [librosa.linalg.PairSum.Squares, .Magnitudes, .Largest, .Unequal, .Products] {
                     tiles.sums(q, how, mut out)
                     for j in 0..n {
                         let p = points[j * d..(j + 1) * d]

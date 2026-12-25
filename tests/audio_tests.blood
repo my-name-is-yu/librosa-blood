@@ -488,3 +488,27 @@ test "envelope extremes match a scan of every window" {
         }
     }
 }
+
+test "envelope ranks match sorted windows of small and large sizes" {
+    let rng = std.rand.seeded(12)
+    for n in [1u64, 9, 400] {
+        // Few distinct values, so that most windows hold equal ones.
+        for y in [[rng.unit() - 0.5 for _ in 0..n], [rng.below(5).to_f64() - 2.0 for _ in 0..n]] {
+            // The last size goes through a tree instead of a sorted window.
+            for frame_length in [2u64, 3, 31, 40, 131, 4097] {
+                for hop_length in [1u64, 7, 200] {
+                    let o = librosa.EnvelopeOptions { frame_length, hop_length, kind: .Percentile, percentile: 30.0 }
+                    let got = librosa.envelope(librosa.Array.from_slice(y), o)?
+                    // Every window of the longest size takes a while to sort.
+                    for i in 0..got.len() {
+                        if frame_length > 4096 && i % 50 != 0 { continue }
+                        let from = (i * hop_length).to_i64() - (frame_length / 2).to_i64()
+                        let window = Vec.from_fn(frame_length) { k => y[o.mode.index(from + k.to_i64(), n) ?? 0] }
+                        std.slice.sort_f64(mut window)
+                        assert got.data[i] == window[(frame_length.to_f64() * 30.0 / 100.0).to_u64()]
+                    }
+                }
+            }
+        }
+    }
+}

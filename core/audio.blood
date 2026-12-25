@@ -339,6 +339,10 @@ pub fn envelope(y: Array, options: EnvelopeOptions) -> Array fails { Error } {
 /// Pushes the `rank`-th smallest value, counting from 0, of every `hop`-th window of `size` elements.
 priv fn audio_sliding_rank(line: [f64], size: u64, hop: u64, rank: u64, mut out: Vec<f64>) {
     let n = line.len()
+    if size <= AUDIO_SORTED_WINDOW {
+        audio_sorted_window(line, size, hop, rank, mut out)
+        return
+    }
     let order = [i for i in 0..n]
     order.sort_by { a, b => line[a].cmp(line[b]) }
     let place = Vec.filled<u64>(n, 0)
@@ -372,6 +376,56 @@ priv fn audio_sliding_rank(line: [f64], size: u64, hop: u64, rank: u64, mut out:
             q += q & (q ^ (q - 1))
         }
     }
+}
+
+/// Up to this size, shifting the elements of a sorted window is faster than walking a tree.
+priv const AUDIO_SORTED_WINDOW: u64 = 4096
+
+/// `audio_sliding_rank` for windows that are kept in order from one to the next.
+priv fn audio_sorted_window(line: [f64], size: u64, hop: u64, rank: u64, mut out: Vec<f64>) {
+    let window = line[..size].to_vec()
+    std.slice.sort_f64(mut window)
+    for i in 0..line.len() + 1 - size {
+        if i > 0 {
+            let (old, new) = (line[i - 1], line[i + size - 1])
+            // `old` leaves a hole, which moves to where `new` belongs.
+            let k = audio_place(window, old)
+            if new > old {
+                let to = audio_place(window, new) - 1
+                window.copy_within(k, k + 1, to - k)
+                k = to
+            } else if new < old {
+                let to = audio_place(window, new)
+                window.copy_within(to + 1, to, k - to)
+                k = to
+            }
+            window[k] = new
+        }
+        if i % hop == 0 { out.push(window[rank]) }
+    }
+}
+
+/// How many elements of the sorted `xs` are less than `x`.
+priv fn audio_place(xs: [f64], x: f64) -> u64 {
+    let (at, left): (u64, u64) = (0, xs.len())
+    // Counting the last few has no branches to predict wrongly.
+    let limit = std.simd.f64x4.splat(x)
+    while left > 32 {
+        let half = left / 2
+        let less = xs[at + half] < x
+        at = if less { at + half + 1 } else { at }
+        left = if less { left - half - 1 } else { half }
+    }
+    let last = xs[at..at + left]
+    let (one, zero) = (std.simd.f64x4.splat(1.0), std.simd.f64x4.splat(0.0))
+    let (count, i) = (zero, 0u64)
+    while i + 4 <= last.len() {
+        count = count + std.simd.f64x4.select(std.simd.f64x4.load_slice(last, i) < limit, one, zero)
+        i += 4
+    }
+    at += count.reduce_add().to_u64()
+    for v in last[i..] { at += if v < x { 1 } else { 0 } }
+    at
 }
 
 @derive(Copy)

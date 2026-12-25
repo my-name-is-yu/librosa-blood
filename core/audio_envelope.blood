@@ -10,6 +10,10 @@ priv fn audio_block_extremes(
     row: [f64], size: u64, hop: u64, before: u64, mode: librosa.signal.Boundary, absolute: bool, sign: f64,
     mut out: Vec<f64>,
 ) {
+    if hop < AUDIO_SHORT_HOP && size <= 2 * row.len() {
+        audio_dense_extremes(row, size, hop, before, mode, absolute, sign, mut out)
+        return
+    }
     // A window is `whole` blocks of `hop` samples, each shared with other windows, and `rest` more samples.
     let (whole, rest) = (size / hop, size % hop)
     let count = (row.len() - 1) / hop + 1
@@ -39,6 +43,47 @@ priv fn audio_block_extremes(
             best = best.max(audio_range_max(row, ((i + whole) * hop).to_i64() - shift, rest, mode, absolute, sign))
         }
         out.push(best * sign)
+    }
+}
+
+/// Below this hop, blocks are so short that looking at every sample is faster than reducing blocks.
+priv const AUDIO_SHORT_HOP: u64 = 16
+
+/// `audio_block_extremes` with a few comparisons per sample, whatever the hop.
+priv fn audio_dense_extremes(
+    row: [f64], size: u64, hop: u64, before: u64, mode: librosa.signal.Boundary, absolute: bool, sign: f64,
+    mut out: Vec<f64>,
+) {
+    let (n, shift) = (row.len(), before.to_i64())
+    // Window `i` is `line[i..i + size]`.
+    let line: Vec<f64> = Vec.with_capacity(n + size)
+    for i in 0..before { line.push(sign * audio_beyond(row, i.to_i64() - shift, mode, absolute)) }
+    for x in row { line.push(sign * (if absolute { x.abs() } else { x })) }
+    for i in line.len()..n + size { line.push(sign * audio_beyond(row, i.to_i64() - shift, mode, absolute)) }
+    // Each window that starts in a stretch of `size` samples is the end of that stretch and the start of the next one.
+    let ends = Vec.filled<f64>(size, 0.0)
+    let from: u64 = 0
+    // The next window that counts.
+    let due: u64 = 0
+    while from < n {
+        let best = std.f64.NEG_INFINITY
+        let k = size
+        while k > 0 {
+            k -= 1
+            let x = line[from + k]
+            best = if x > best { x } else { best }
+            ends[k] = best
+        }
+        let start = std.f64.NEG_INFINITY
+        let next = line.view_of()[from + size..]
+        for k in 0..std.num.min(size, n - from) {
+            if from + k == due {
+                out.push(sign * (if start > ends[k] { start } else { ends[k] }))
+                due += hop
+            }
+            if k < next.len() { start = if next[k] > start { next[k] } else { start } }
+        }
+        from += size
     }
 }
 
