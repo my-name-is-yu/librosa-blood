@@ -59,7 +59,7 @@ priv fn simd_worst(op: SimdOp, xs: [f64]) -> (u64, f64) {
 
 /// The most ulp that any function may be away from the one in `std`, which has an error of its own. Against 80-bit
 /// arithmetic on 1.2 million arguments each, the largest errors were 0.79 ulp for `exp`, 0.75 for `pow_base` and `pow`,
-/// 0.82 for `ln`, 0.80 for `log2`, 0.68 for `log10`, 0.78 for `log1p`, 0.77 for `sin`, `cos` and `angle`, and 1.13 for
+/// 0.82 for `ln`, 0.80 for `log2`, 0.74 for `log10`, 0.88 for `log1p`, 0.78 for `sin`, `cos` and `angle`, and 0.83 for
 /// `expm1`.
 priv const SIMD_LIMIT: u64 = 2
 
