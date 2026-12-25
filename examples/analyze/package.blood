@@ -1,0 +1,7 @@
+/// Prints a short musical analysis of an audio file.
+Package {
+    name: "analyze"
+    entry: "analyze.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [Dep { name: "librosa", caps: [.Fs] }]
+}

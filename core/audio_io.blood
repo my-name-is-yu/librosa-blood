@@ -218,12 +218,12 @@ pub struct LoadOptions {
 ///
 /// WAV data may be 8, 16, 24 or 32-bit integers or 32 or 64-bit floats. Other formats fail
 /// `.Unsupported`. Samples are computed in `f64`, where Python's default is `float32`.
-pub fn load(path: str, options: LoadOptions) -> (Array, f64) needs { std.sys.Fs } fails { Error } {
+pub fn load(path: str, options: LoadOptions = .{}) -> (Array, f64) needs { std.sys.Fs } fails { Error } {
     audio_io_load(audio_io_open(.File(path.clone()))?, options)?
 }
 
 /// [[librosa.load]] for a file that is already in memory.
-pub fn load_bytes(move bytes: Vec<u8>, options: LoadOptions) -> (Array, f64) needs { std.sys.Fs } fails { Error } {
+pub fn load_bytes(move bytes: Vec<u8>, options: LoadOptions = .{}) -> (Array, f64) needs { std.sys.Fs } fails { Error } {
     audio_io_load(audio_io_open(.Memory(move bytes))?, options)?
 }
 

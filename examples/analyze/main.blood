@@ -1,0 +1,41 @@
+namespace analyze
+
+const PITCHES: [str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+priv fn mean(xs: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f64()
+}
+
+priv fn report(path: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let (y, sr) = librosa.load(path)?
+    let beats = librosa.beat.beat_track(.Audio(y), .{ sr })?
+    let mfcc = librosa.feature.mfcc(.Audio(y), .{ n_mfcc: 13, mel: .{ sr } })?
+    let chroma = librosa.feature.chroma_cqt(.Audio(y), .{ sr })?
+    let centroid = librosa.feature.spectral_centroid(.Audio(y), .{ sr })?
+
+    let out = "duration  ${y.cols().to_f64() / sr} s\ntempo     ${beats.tempo.data[0]} BPM\n"
+    out.push("centroid  ${mean(centroid.data)} Hz\nmfcc      ")
+    for i in 0..mfcc.rows() { out.push("${mean(mfcc.row(i))} ") }
+    out.push("\nchroma    ")
+    for i in 0..chroma.rows() { out.push("${PITCHES[i]}=${mean(chroma.row(i))} ") }
+    out.push("\n")
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: analyze FILE.wav|FILE.flac")
+        return 2
+    }
+    let text = report(args[0]) catch {
+        e => {
+            std.sys.Stdio.eprintln("analyze: $e")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out(text)?
+    0
+}

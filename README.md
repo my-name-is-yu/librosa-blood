@@ -1,0 +1,72 @@
+# librosa for Blood
+
+A port of the Python audio and music analysis library [librosa](https://github.com/librosa/librosa)
+1.1.0 to the [Blood](https://github.com/anomalyco/blood) programming language. It is written entirely
+in Blood, including the work librosa leaves to NumPy, SciPy, scikit-learn and soxr: Fourier
+transforms, linear algebra, IIR filter design and resampling.
+
+> Blood is a pre-alpha language. This package is tested with Blood 0.0.22 and may need changes for
+> later versions.
+
+This is an unofficial port and is not affiliated with the librosa project.
+
+## Usage
+
+```rust
+let (y, sr) = librosa.load("song.flac")?
+let beats = librosa.beat.beat_track(.Audio(y), .{ sr })?
+let mfcc = librosa.feature.mfcc(.Audio(y), .{ n_mfcc: 13, mel: .{ sr } })?
+let spec = librosa.stft(y, .{ n_fft: 1024 })?
+```
+
+Functions keep their Python names and defaults. Keyword arguments go in one options struct, `.{ .. }`,
+passed last. Where Python takes either `y=` or `S=`, write `.Audio(y)` or `.Spectrogram(s)`.
+Functions that can fail return a `librosa.Error`.
+
+[`examples/analyze`](examples/analyze/main.blood) is a complete program that analyses a file:
+
+```sh
+blood build analyze.main -o analyze
+./analyze song.wav
+```
+
+## What is included
+
+| Namespace | Contents |
+|---|---|
+| `librosa` | Audio I/O, resampling, STFT, CQT/VQT, Griffin-Lim, YIN/pYIN, decibel, note and frequency conversion |
+| `librosa.feature` | Mel spectrograms, MFCC, chroma, spectral features, tempograms, feature inversion |
+| `librosa.onset`, `librosa.beat` | Onset detection, beat tracking, PLP |
+| `librosa.decompose`, `librosa.effects` | NMF, HPSS, time stretching, pitch shifting, silence trimming |
+| `librosa.segment`, `librosa.sequence` | Recurrence matrices, clustering, DTW, RQA, Viterbi decoding |
+| `librosa.filters`, `librosa.util` | Filter banks, framing, normalization, peak picking |
+| `librosa.signal`, `librosa.linalg`, `librosa.fft` | The SciPy and NumPy routines the rest relies on |
+
+## Differences from Python
+
+- All computation uses `f64`. Python often uses `float32`, so the last digits differ.
+- The `soxr_*` resamplers are an independent implementation. They closely match soxr for signals
+  within the passband, but differ near abrupt starts and ends.
+- Functions that use random numbers, such as Griffin-Lim and some NMF initialisations, give other
+  values than Python for the same seed.
+- `load` reads WAV and FLAC. MP3 and OGG fail with `Error.Unsupported`.
+- Example downloads (`ex`, `example`, `loadx`), `cite` and the threaded `StreamBridge` are not included.
+- Convert note names to frequencies first, for example with `librosa.note_to_hz("C2")?`.
+
+Doc comments describe smaller differences function by function.
+
+## Development
+
+```sh
+blood check
+blood test --all-reaching
+blood lint
+```
+
+The tests compare results with the output of the Python library, stored in `fixtures/`. To regenerate
+it, run `python tools/fixtures_<area>.py` in an environment with librosa 1.1.0. [PORTING.md](PORTING.md)
+describes the porting rules.
+
+## License
+
+librosa is distributed under the ISC license; see [LICENSE-librosa.md](LICENSE-librosa.md).
