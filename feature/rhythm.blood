@@ -1,0 +1,386 @@
+namespace librosa.feature
+
+priv fn rhythm_bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// What a tempo or tempogram ratio is computed from.
+@derive(Copy)
+pub enum TempoSource {
+    /// A signal of shape `(.., n_samples)`.
+    Audio(view librosa.Array)
+    /// An onset strength envelope of shape `(.., n_frames)`.
+    Envelope(view librosa.Array)
+    /// An autocorrelation tempogram of shape `(.., win_length, n_frames)`.
+    Tempogram(view librosa.Array)
+}
+
+/// A distribution over tempo in beats per minute: the ones of `scipy.stats` that librosa's documentation
+/// uses, or any other by its logarithm.
+@derive(Copy)
+pub enum TempoPrior {
+    /// `exp(s * normal) * scale + loc`; librosa suggests `s: 1.0, loc: 120.0.ln(), scale: 120.0`.
+    Lognorm { s: f64, loc: f64 = 0.0, scale: f64 = 1.0 }
+    /// Constant from `loc` to `loc + scale`.
+    Uniform { loc: f64 = 0.0, scale: f64 = 1.0 }
+    Norm { loc: f64 = 0.0, scale: f64 = 1.0 }
+    /// The logarithm of a density, which need not be normalised.
+    Custom(fn(f64) -> f64)
+}
+
+priv const RHYTHM_LOG_2PI: f64 = 1.8378770664093453
+
+/// The logarithm of the density at each of `xs`.
+pub fn TempoPrior.logpdf(p: TempoPrior, xs: [f64]) -> Vec<f64> fails { librosa.Error } {
+    match p {
+        .Lognorm { s, scale, .. } => if !(s > 0.0 && scale > 0.0) { fail rhythm_bad("s=$s and scale=$scale must be positive") }
+        .Uniform { scale, .. } | .Norm { scale, .. } => if !(scale > 0.0) { fail rhythm_bad("scale=$scale must be positive") }
+        .Custom(_) => {}
+    }
+    [rhythm_logpdf(p, x) for x in xs]
+}
+
+priv fn rhythm_logpdf(p: TempoPrior, x: f64) -> f64 {
+    let never = std.f64.NEG_INFINITY
+    match p {
+        .Custom(f) => f(x)
+        .Uniform { loc, scale } => {
+            let y = (x - loc) / scale
+            if y.is_nan() { y } else if y >= 0.0 && y <= 1.0 { 0.0 - scale.ln() } else { never }
+        }
+        .Norm { loc, scale } => {
+            let y = (x - loc) / scale
+            -0.5 * y * y - 0.5 * RHYTHM_LOG_2PI - scale.ln()
+        }
+        .Lognorm { s, loc, scale } => {
+            let y = (x - loc) / scale
+            if y.is_nan() { return y }
+            if y <= 0.0 || y == std.f64.INFINITY { return never }
+            let l = y.ln()
+            0.0 - l * l / (2.0 * s * s) - s.ln() - l - 0.5 * RHYTHM_LOG_2PI - scale.ln()
+        }
+    }
+}
+
+/// Longer windows are refused.
+priv const RHYTHM_MAX_WINDOW: u64 = 1 << 28
+/// Tempograms with more elements are refused.
+priv const RHYTHM_MAX_SIZE: u64 = 1 << 32
+
+priv fn rhythm_check(sr: f64, hop_length: u64, win_length: u64) fails { librosa.Error } {
+    if win_length == 0 || win_length > RHYTHM_MAX_WINDOW { fail rhythm_bad("win_length=$win_length must be a positive integer") }
+    rhythm_check_rate(sr, hop_length)?
+}
+priv fn rhythm_check_rate(sr: f64, hop_length: u64) fails { librosa.Error } {
+    if !(sr > 0.0 && sr.is_finite()) { fail rhythm_bad("sr=$sr must be positive") }
+    if hop_length == 0 { fail rhythm_bad("hop_length=0 must be a positive integer") }
+}
+
+/// The given onset envelope, or that of the given signal.
+priv fn rhythm_envelope(
+    source: librosa.onset.EnvelopeSource, sr: f64, hop_length: u64
+) -> librosa.Array fails { librosa.Error } {
+    match source {
+        .Audio(y) => librosa.onset.onset_strength(.Audio(y), .{ sr, hop_length })?
+        .Envelope(e) => e.to_owned()
+    }
+}
+
+pub struct TempogramOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// The length in frames of the autocorrelated windows, and the number of lags.
+    pub win_length: u64 = 384
+    /// Centre each window on its frame instead of starting it there, and keep the number of frames.
+    pub center: bool = true
+    pub window: librosa.signal.Window = .Hann
+    /// How each column is scaled; `.None` leaves it.
+    pub norm: Option<librosa.util.Norm> = .Some(.Inf)
+}
+
+/// The local autocorrelation of an onset envelope, of shape `(.., win_length, n_frames)`.
+pub fn tempogram(
+    source: librosa.onset.EnvelopeSource, options: TempogramOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let win = options.win_length
+    rhythm_check(options.sr, options.hop_length, win)?
+    let window = librosa.filters.get_window(options.window, win)?
+    let env = rhythm_envelope(source, options.sr, options.hop_length)?
+    let n = env.cols()
+    if env.ndim() == 0 || n == 0 { fail rhythm_bad("cannot take the tempogram of an empty onset envelope") }
+    if !options.center && n < win { fail rhythm_bad("the envelope is too short (n=$n) for win_length=$win") }
+    if env.len() > RHYTHM_MAX_SIZE / win { fail rhythm_bad("win_length=$win is too long for ${env.len()} frames") }
+    let half = if options.center { win / 2 } else { 0 }
+    let padded = librosa.util.pad(env, half, half, .{ mode: .LinearRamp })?
+    let frames = if options.center { n } else { n - win + 1 }
+
+    let shape = env.shape.view_of()[..env.ndim() - 1].to_vec()
+    shape.push(win)
+    shape.push(frames)
+    let out = librosa.Array.zeros(move shape)
+    let plan = librosa.fft.RealPlan.new(librosa.fft.next_pow2(2 * win - 1))
+    let work = plan.work(4)
+    window.append_move(Vec.filled<f64>(plan.n - win, 0.0))
+    for b in 0..out.batches() {
+        // Zeros let every frame reach as far as the transform.
+        let x = padded.row(b).to_vec()
+        x.append_move(Vec.filled<f64>(plan.n, 0.0))
+        let to = out.data.slice_mut(b * win * frames, (b + 1) * win * frames)
+        let t: u64 = 0
+        while t < frames {
+            let lanes = std.num.min(frames - t, 4)
+            plan.load(mut work, x.view_of()[t..], 1, lanes, window)
+            plan.forward(mut work)
+            for i in 0..plan.bins() * 4 {
+                work.re[i] = work.re[i] * work.re[i] + work.im[i] * work.im[i]
+                work.im[i] = 0.0
+            }
+            plan.inverse(mut work)
+            for k in 0..win { for q in 0..lanes { to[k * frames + t + q] = plan.signal_at(work, q, k) } }
+            t += lanes
+        }
+    }
+    librosa.util.normalize(out, .{ norm: options.norm, axis: .Some(-2) })?
+}
+
+pub struct FourierTempogramOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// The length in frames of the transformed windows.
+    pub win_length: u64 = 384
+    /// Centre each window on its frame instead of starting it there.
+    pub center: bool = true
+    pub window: librosa.signal.Window = .Hann
+}
+
+/// The short-time Fourier transform of an onset envelope, of shape `(.., win_length / 2 + 1, n_frames)`.
+pub fn fourier_tempogram(
+    source: librosa.onset.EnvelopeSource, options: FourierTempogramOptions = .{}
+) -> librosa.CArray fails { librosa.Error } {
+    let o = options
+    rhythm_check(o.sr, o.hop_length, o.win_length)?
+    let env = rhythm_envelope(source, o.sr, o.hop_length)?
+    librosa.stft(env, .{ n_fft: o.win_length, hop_length: .Some(1), center: o.center, window: o.window.clone() })?
+}
+
+pub struct TempoOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// The most likely tempo a priori.
+    pub start_bpm: f64 = 120.0
+    /// The spread of tempi around it, in octaves.
+    pub std_bpm: f64 = 1.0
+    /// The length in seconds of the tempogram's window.
+    pub ac_size: f64 = 8.0
+    /// Only consider tempi below this.
+    pub max_tempo: Option<f64> = .Some(320.0)
+    /// How the tempogram is reduced over time; `.None` gives a tempo for each frame.
+    pub aggregate: Option<librosa.util.Aggregate> = .Some(.Mean)
+    /// Replaces the default prior, which `start_bpm` and `std_bpm` describe.
+    pub prior: Option<TempoPrior> = .None
+}
+
+/// The tempo in beats per minute, of shape `(.., 1)`, or `(.., n_frames)` without aggregation.
+pub fn tempo(source: TempoSource, options: TempoOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    rhythm_check_rate(o.sr, o.hop_length)?
+    if !(o.start_bpm > 0.0) { fail rhythm_bad("start_bpm=${o.start_bpm} must be strictly positive") }
+    if !(o.std_bpm > 0.0) { fail rhythm_bad("std_bpm=${o.std_bpm} must be strictly positive") }
+    let tg = match source {
+        .Tempogram(t) => t.to_owned()
+        .Audio(y) => rhythm_tempo_tempogram(.Audio(y), o)?
+        .Envelope(e) => rhythm_tempo_tempogram(.Envelope(e), o)?
+    }
+    if tg.ndim() < 2 { fail rhythm_bad("a tempogram must have at least two axes") }
+    if tg.rows() == 0 { fail rhythm_bad("the tempogram has no lags") }
+    if o.aggregate is .Some(aggregate) {
+        let all = librosa.util.Slice { start: 0, end: tg.cols() }
+        tg = librosa.util.sync_slices(tg, [all], .{ aggregate })?
+    }
+    let bpms = librosa.tempo_frequencies(tg.rows(), .{ hop_length: o.hop_length, sr: o.sr })
+    let logprior = if o.prior is .Some(p) { p.logpdf(bpms)? } else {
+        let start = o.start_bpm.log2()
+        Vec.from_fn(bpms.len()) { k =>
+            let z = (bpms[k].log2() - start) / o.std_bpm
+            -0.5 * z * z
+        }
+    }
+    if o.max_tempo is .Some(limit) {
+        // Tempi fall with the lag. When none is below the limit, there is no limit.
+        let first = bpms.find_index({ b => b < limit }) ?? 0
+        for k in 0..first { logprior[k] = std.f64.NEG_INFINITY }
+    }
+    librosa.util.reduce_axis(tg, -2, { v =>
+        bpms[librosa.util.argmax([(1e6 * v[k]).log1p() + logprior[k] for k in 0..v.len()])?]
+    })?
+}
+
+priv fn rhythm_tempo_tempogram(
+    source: librosa.onset.EnvelopeSource, o: TempoOptions
+) -> librosa.Array fails { librosa.Error } {
+    let win = librosa.time_to_frames(o.ac_size, .{ sr: o.sr, hop_length: o.hop_length })
+    if win < 1 { fail rhythm_bad("ac_size=${o.ac_size} is shorter than a frame") }
+    tempogram(source, .{ sr: o.sr, hop_length: o.hop_length, win_length: win.to_u64() })?
+}
+
+/// The multiples of the tempo that `tempogram_ratio` measures by default, from sixteenth to whole notes.
+pub const TEMPOGRAM_RATIO_FACTORS: [f64; 13] = [
+    4.0, 2.6666666666666665, 3.0, 2.0, 1.3333333333333333, 1.5, 1.0, 0.6666666666666666, 0.75, 0.5,
+    0.3333333333333333, 0.375, 0.25,
+]
+/// The ratios of downbeats to beats that `metrogram` measures by default: 3/4, 4/4, 5/4 and 7/4 time.
+pub const METROGRAM_FACTORS: [f64; 4] = [0.3333333333333333, 0.25, 0.2, 0.14285714285714285]
+
+pub struct TempogramRatioOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    pub win_length: u64 = 384
+    /// The tempo of each frame, of shape `(.., n_frames)` or one that broadcasts to it. By default, it is
+    /// estimated with the options of `tempo` below.
+    pub bpm: Option<librosa.Array> = .None
+    pub start_bpm: f64 = 120.0
+    pub std_bpm: f64 = 1.0
+    pub max_tempo: Option<f64> = .Some(320.0)
+    pub prior: Option<TempoPrior> = .None
+    /// The tempo of each lag, or of each element of the tempogram. `librosa.tempo_frequencies` by default.
+    pub freqs: Option<librosa.Array> = .None
+    /// `TEMPOGRAM_RATIO_FACTORS` by default.
+    pub factors: Option<Vec<f64>> = .None
+    /// How the frames are reduced, dropping the time axis.
+    pub aggregate: Option<librosa.util.Aggregate> = .None
+    /// These describe the tempogram of a signal or envelope, as in `tempogram`.
+    pub center: bool = true
+    pub window: librosa.signal.Window = .Hann
+    pub norm: Option<librosa.util.Norm> = .Some(.Inf)
+    pub kind: librosa.util.InterpKind = .Linear
+    /// The value outside the tempi of the tempogram.
+    pub fill_value: f64 = 0.0
+}
+
+/// The tempogram at multiples of the tempo, of shape `(.., n_factors, n_frames)`.
+///
+/// Python needs `freqs` for tempograms with more than two axes; here the default works for them too.
+pub fn tempogram_ratio(
+    source: TempoSource, options: TempogramRatioOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    rhythm_check_rate(o.sr, o.hop_length)?
+    let how = TempogramOptions {
+        sr: o.sr, hop_length: o.hop_length, win_length: o.win_length, center: o.center,
+        window: o.window.clone(), norm: o.norm
+    }
+    let tg = match source {
+        .Tempogram(t) => t.to_owned()
+        .Audio(y) => tempogram(.Audio(y), how)?
+        .Envelope(e) => tempogram(.Envelope(e), how)?
+    }
+    if tg.ndim() < 2 { fail rhythm_bad("a tempogram must have at least two axes") }
+    let bpm = if o.bpm is .Some(b) { b.clone() } else {
+        tempo(.Tempogram(tg), .{
+            sr: o.sr, hop_length: o.hop_length, start_bpm: o.start_bpm, std_bpm: o.std_bpm,
+            max_tempo: o.max_tempo, aggregate: .None, prior: o.prior
+        })?
+    }
+    let freqs = if o.freqs is .Some(f) { f.clone() } else {
+        librosa.Array.from_vec(librosa.tempo_frequencies(tg.rows(), .{ hop_length: o.hop_length, sr: o.sr }))
+    }
+    let factors = if o.factors is .Some(f) { f.clone() } else { TEMPOGRAM_RATIO_FACTORS.to_vec() }
+    let out = librosa.f0_harmonics(tg, bpm, freqs, factors, .{ kind: o.kind, fill_value: o.fill_value })?
+    let .Some(aggregate) = o.aggregate else { return out }
+    let all = librosa.util.sync_slices(out, [librosa.util.Slice { start: 0, end: out.cols() }], .{ aggregate })?
+    let shape = all.shape.view_of()[..all.ndim() - 1].to_vec()
+    all.reshape(move shape)
+}
+
+pub struct HybridTempogramOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    pub win_length: u64 = 384
+    pub center: bool = true
+    pub window: librosa.signal.Window = .Hann
+    /// How lags are interpolated to Fourier frequencies, and what lies outside them.
+    pub kind: librosa.util.InterpKind = .Linear
+    pub fill_value: librosa.util.FillValue = .Constant(0.0)
+}
+
+/// The geometric mean of the magnitudes of the Fourier tempogram and the autocorrelation tempogram, at the
+/// frequencies of the former: `(.., win_length / 2 + 1, n_frames)`.
+pub fn hybrid_tempogram(
+    source: librosa.onset.EnvelopeSource, options: HybridTempogramOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let (sr, hop_length, win_length, center) = (options.sr, options.hop_length, options.win_length, options.center)
+    rhythm_check(sr, hop_length, win_length)?
+    if win_length < 2 { fail rhythm_bad("win_length=1 leaves no lags to interpolate") }
+    let env = rhythm_envelope(source, sr, hop_length)?
+    let window = options.window
+    let fourier = fourier_tempogram(.Envelope(env), .{ sr, hop_length, win_length, center, window: window.clone() })?.abs()
+    let auto = tempogram(.Envelope(env), .{ sr, hop_length, win_length, center, window: window.clone() })?
+    let freqs = librosa.fourier_tempo_frequencies(.{ sr, win_length, hop_length })
+    let lags = librosa.tempo_frequencies(win_length, .{ hop_length, sr })
+    let finite = librosa.util.take(auto, [k for k in 1..win_length], -2)?
+    let moved = librosa.util.interp1d(lags.view_of()[1..], finite, librosa.Array.from_vec(move freqs), .{
+        axis: -2, kind: options.kind, bounds_error: .Some(false), fill_value: options.fill_value.clone()
+    })?
+    let frames = std.num.min(fourier.cols(), moved.cols())
+    for r in 0..moved.len() / std.num.max(moved.cols(), 1) {
+        let (from, at) = (fourier.row(r), r * moved.cols())
+        for t in 0..frames { moved.data[at + t] = (from[t] * moved.data[at + t].abs()).sqrt() }
+    }
+    librosa.util.fix_length(moved, frames)?
+}
+
+pub struct MetrogramOptions {
+    /// `METROGRAM_FACTORS` by default.
+    pub factors: Option<Vec<f64>> = .None
+    /// How the tempo axis is reduced; `.None` keeps it.
+    pub aggregate: Option<librosa.util.Aggregate> = .Some(.Sum)
+    pub kind: librosa.util.InterpKind = .Linear
+    /// The value outside `freqs`.
+    pub fill_value: f64 = 0.0
+}
+
+/// The product of the tempogram with itself at multiples of each tempo, summed over tempi. The result has
+/// shape `(.., n_factors, n_frames)`, or `(.., n_factors, n_tempi, n_frames)` without aggregation.
+///
+/// `freqs` holds the tempo of each row of `tg`, or of each element.
+pub fn metrogram(
+    tg: librosa.Array, freqs: librosa.Array, options: MetrogramOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let factors = if options.factors is .Some(f) { f.clone() } else { METROGRAM_FACTORS.to_vec() }
+    let out = librosa.interp_harmonics(tg, freqs, factors, .{ kind: options.kind, fill_value: options.fill_value })?
+    let from = rhythm_repeated(tg.shape, factors.len())
+    for i in 0..out.len() { out.data[i] *= tg.data[from[i]] }
+    let .Some(aggregate) = options.aggregate else { return out }
+    let all = librosa.util.sync_slices(out, [librosa.util.Slice { start: 0, end: out.rows() }], .{ aggregate, axis: -2 })?
+    let shape = rhythm_without(all.shape, all.ndim() - 2)
+    all.reshape(move shape)
+}
+
+/// `metrogram` of a complex tempogram.
+pub fn metrogram_complex(
+    tg: librosa.CArray, freqs: librosa.Array, options: MetrogramOptions = .{}
+) -> librosa.CArray fails { librosa.Error } {
+    let factors = if options.factors is .Some(f) { f.clone() } else { METROGRAM_FACTORS.to_vec() }
+    // Real and imaginary parts are interpolated on their own; the fill value is real.
+    let re = librosa.Array.new(tg.shape.clone(), [z.re for z in tg.data])
+    let im = librosa.Array.new(tg.shape.clone(), [z.im for z in tg.data])
+    let real = librosa.interp_harmonics(re, freqs, factors, .{ kind: options.kind, fill_value: options.fill_value })?
+    let imag = librosa.interp_harmonics(im, freqs, factors, .{ kind: options.kind })?
+    let from = rhythm_repeated(tg.shape, factors.len())
+    let product = [librosa.Complex.new(real.data[i], imag.data[i]).mul(tg.data[from[i]]) for i in 0..real.len()]
+    let out = librosa.CArray.new(real.shape.clone(), move product)
+    let .Some(aggregate) = options.aggregate else { return out }
+    let all = librosa.util.sync_slices_complex(out, [librosa.util.Slice { start: 0, end: out.rows() }], .{ aggregate, axis: -2 })?
+    librosa.CArray.new(rhythm_without(all.shape, all.ndim() - 2), all.data.clone())
+}
+
+priv fn rhythm_without(shape: [u64], k: u64) -> Vec<u64> { [shape[d] for d in 0..shape.len() if d != k] }
+
+/// For each element of `(.., n, rows, cols)`, the index of the same element of `(.., rows, cols)`.
+priv fn rhythm_repeated(shape: [u64], n: u64) -> Vec<u64> {
+    let d = shape.len()
+    let size = shape[d - 2] * shape[d - 1]
+    let out: Vec<u64> = Vec.with_capacity(n * librosa.shape_size(shape))
+    for b in 0..librosa.shape_size(shape[..d - 2]) {
+        for _ in 0..n { for i in 0..size { out.push(b * size + i) } }
+    }
+    out
+}
