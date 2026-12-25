@@ -299,6 +299,28 @@ test "mixing" {
     }
 }
 
+test "autocorrelate for every number of lags equals the sums it stands for" {
+    for n in [1u64, 2, 3, 5, 8, 21] {
+        let y = [(i * i % 7).to_f64() - 2.5 for i in 0..n]
+        let z = [librosa.Complex.new(v, 1.0) for v in y]
+        for size in 0..n + 2 {
+            let got = librosa.autocorrelate(librosa.Array.from_slice(y), .Some(size))
+            let complex = librosa.autocorrelate_complex(librosa.CArray.new([n], z.clone()), .Some(size))
+            assert got.len() == std.num.min(size, n) && complex.len() == got.len()
+            for lag in 0..got.len() {
+                let (sum, extra) = (0.0f64, 0.0f64)
+                for i in 0..n - lag {
+                    sum += y[i] * y[i + lag]
+                    extra += y[i] - y[i + lag]
+                }
+                assert (got.data[lag] - sum).abs() < 1e-12
+                assert (complex.data[lag].re - sum - (n - lag).to_f64()).abs() < 1e-12
+                assert (complex.data[lag].im - extra).abs() < 1e-12
+            }
+        }
+    }
+}
+
 test "autocorrelate and lpc" {
     provide { std.sys.Host } {
         let y = real("y")?

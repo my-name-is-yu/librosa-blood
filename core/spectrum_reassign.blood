@@ -45,74 +45,167 @@ pub fn reassigned_spectrogram(y: Array, options: ReassignedOptions = ReassignedO
     let (n_fft, win_length) = (options.n_fft, options.win_length ?? options.n_fft)
     let window = spectrum_window(options.window, win_length, n_fft)?
     let hop = spectrum_hop(options.hop_length, win_length)?
-    let s = if options.s is .Some(given) { given.clone() } else { spectrum_reassign_stft(y, window, hop, options)? }
-    let mags = s.abs()
-    let ref_p = spectrum_reference([m * m for m in mags.data], options.ref_power)?
-    let limit = ref_p.sqrt()
-
-    let (rows, cols) = (s.rows(), s.cols())
+    let (e, shape) = spectrum_stft_plan(y, StftOptions {
+        n_fft, hop_length: .Some(hop), window: .Custom(window.clone()), center: options.center, pad_mode: options.pad_mode
+    })?
+    let (rows, cols) = (e.plan.bins(), shape[shape.len() - 1])
+    if options.s is .Some(given) && given.shape != shape { fail spectrum_bad("S does not have the shape of the STFT of y") }
     let bin_freqs = fft_frequencies(FftFrequenciesOptions { sr, n_fft })
     let offset = if options.center { 0 } else { n_fft / 2 }
     let frame_times = [(t * hop + offset).to_f64() / sr for t in 0..cols]
-    if rows != bin_freqs.len() || s.ndim() != y.ndim() + 1 {
-        fail spectrum_bad("S does not have the shape of the STFT of y")
-    }
-    let freqs = Array.zeros(s.shape.clone())
-    let times = Array.zeros(s.shape.clone())
-    for i in 0..s.len() {
-        freqs.data[i] = bin_freqs[i / cols % rows]
-        times.data[i] = frame_times[i % cols]
-    }
-    if options.reassign_frequencies {
-        let derivative = librosa.util.cyclic_gradient(Array.from_slice(window))?
-        let d = spectrum_reassign_stft(y, derivative.data, hop, options)?
-        if d.shape != s.shape { fail spectrum_bad("S does not have the shape of the STFT of y") }
-        for i in 0..s.len() {
-            let v = freqs.data[i] - spectrum_ratio(d.data[i], s.data[i]).im * (0.5 * sr / std.f64.PI)
-            freqs.data[i] = spectrum_estimate(v, freqs.data[i], mags.data[i] < limit, sr / 2.0, options)
+    let slope = spectrum_engine(
+        n_fft, .Some(hop), .None, .Custom(librosa.util.cyclic_gradient(Array.from_slice(window))?.data), options.center
+    )?
+    let middle = if n_fft % 2 == 1 { (n_fft / 2).to_f64() } else { (n_fft / 2).to_f64() - 0.5 }
+    let ramp = spectrum_engine(
+        n_fft, .Some(hop), .None, .Custom([window[k] * (k.to_f64() - middle) for k in 0..n_fft]), options.center
+    )?
+
+    let (mags, freqs, times) = (Array.zeros(shape.clone()), Array.zeros(shape.clone()), Array.zeros(shape.clone()))
+    // A few frames at a time, whose spectra stay in the cache.
+    let (s, d) = (Vec.filled<Complex>(rows * SPECTRUM_TILE, COMPLEX_ZERO), Vec.filled<Complex>(rows * SPECTRUM_TILE, COMPLEX_ZERO))
+    let half = if options.center { n_fft / 2 } else { 0 }
+    let unused: Vec<f64> = []
+    for b in 0..mags.batches() {
+        let padded = librosa.util.pad(Array.from_slice(y.row(b)), half, half, .{ mode: options.pad_mode })?
+        let t: u64 = 0
+        while t < cols {
+            let n = std.num.min(cols - t, SPECTRUM_TILE)
+            let x = padded.data.view_of()[t * hop..]
+            if options.s is .Some(given) {
+                for r in 0..rows { for i in 0..n { s[r * n + i] = given.data[(b * rows + r) * cols + t + i] } }
+            } else { spectrum_analyze(mut e, x, n, .Whole, mut s, mut unused, 0, n) }
+            for r in 0..rows {
+                let at = (b * rows + r) * cols + t
+                librosa.simd.abs(s.view_of()[r * n..(r + 1) * n], mut mags.data.slice_mut(at, at + n))
+            }
+            if options.reassign_frequencies {
+                spectrum_analyze(mut slope, x, n, .Whole, mut d, mut unused, 0, n)
+                for r in 0..rows {
+                    let at = (b * rows + r) * cols + t
+                    spectrum_estimate_freqs(
+                        d.view_of()[r * n..(r + 1) * n], s.view_of()[r * n..(r + 1) * n], bin_freqs[r], 0.5 * sr / std.f64.PI,
+                        mut freqs.data.slice_mut(at, at + n)
+                    )
+                }
+            }
+            if options.reassign_times {
+                spectrum_analyze(mut ramp, x, n, .Whole, mut d, mut unused, 0, n)
+                for r in 0..rows {
+                    let at = (b * rows + r) * cols + t
+                    spectrum_estimate_times(
+                        d.view_of()[r * n..(r + 1) * n], s.view_of()[r * n..(r + 1) * n], frame_times.view_of()[t..t + n], sr,
+                        mut times.data.slice_mut(at, at + n)
+                    )
+                }
+            }
+            t += n
         }
     }
-    if options.reassign_times {
-        let middle = if n_fft % 2 == 1 { (n_fft / 2).to_f64() } else { (n_fft / 2).to_f64() - 0.5 }
-        let weighted = [window[k] * (k.to_f64() - middle) for k in 0..n_fft]
-        let d = spectrum_reassign_stft(y, weighted, hop, options)?
-        if d.shape != s.shape { fail spectrum_bad("S does not have the shape of the STFT of y") }
-        let duration = y.cols().to_f64() / sr
-        for i in 0..s.len() {
-            let v = times.data[i] + spectrum_ratio(d.data[i], s.data[i]).re / sr
-            times.data[i] = spectrum_estimate(v, times.data[i], mags.data[i] < limit, duration, options)
-        }
+
+    let ref_p = if options.ref_power is .Value(v) { v } else { spectrum_reference([m * m for m in mags.data], options.ref_power)? }
+    let how = SpectrumEstimate { limit: ref_p.sqrt(), top: sr / 2.0, clip: options.clip, fill_nan: options.fill_nan }
+    let duration = y.cols().to_f64() / sr
+    let start = Vec.filled<f64>(cols, 0.0)
+    for r in 0..mags.batches() * rows {
+        let (from, to) = (r * cols, (r + 1) * cols)
+        for v in mut start { v = bin_freqs[r % rows] }
+        let (m, f, u) = (mags.data.view_of()[from..to], freqs.data.slice_mut(from, to), times.data.slice_mut(from, to))
+        if options.reassign_frequencies { how.finish(m, start, mut f) } else { for t in 0..cols { f[t] = start[t] } }
+        if options.reassign_times {
+            SpectrumEstimate { top: duration, ..how }.finish(m, frame_times, mut u)
+        } else { for t in 0..cols { u[t] = frame_times[t] } }
     }
     Reassigned { freqs: move freqs, times: move times, mags: move mags }
 }
 
-priv fn spectrum_reassign_stft(y: Array, window: [f64], hop: u64, options: ReassignedOptions) -> CArray fails { Error } {
-    stft(y, StftOptions {
-        n_fft: options.n_fft
-        hop_length: .Some(hop)
-        window: .Custom(window.to_vec())
-        center: options.center
-        pad_mode: options.pad_mode
-    })?
+/// What becomes of an estimate: NaN where the magnitude is below `limit`, then the starting value if `fill_nan`, and
+/// `0..=top` if `clip`.
+@derive(Copy)
+priv struct SpectrumEstimate { limit: f64, top: f64, clip: bool, fill_nan: bool }
+
+/// `start` minus `scale` times the imaginary parts of `d / s`.
+@overflow(wrap)
+priv fn spectrum_estimate_freqs(d: [Complex], s: [Complex], start: f64, scale: f64, mut out: [f64]) {
+    let (from, k) = (std.simd.f64x4.splat(start), std.simd.f64x4.splat(scale))
+    let i: u64 = 0
+    while i < out.len() {
+        let n = std.num.min(out.len() - i, 4)
+        let (_, im) = spectrum_ratio(spectrum_four(d[i..i + n]), spectrum_four(s[i..i + n]))
+        spectrum_store(from - im * k, mut out[i..i + n])
+        i += 4
+    }
+}
+/// `start` plus the real parts of `d / s` divided by `sr`.
+@overflow(wrap)
+priv fn spectrum_estimate_times(d: [Complex], s: [Complex], start: [f64], sr: f64, mut out: [f64]) {
+    let i: u64 = 0
+    while i < out.len() {
+        let n = std.num.min(out.len() - i, 4)
+        let (re, _) = spectrum_ratio(spectrum_four(d[i..i + n]), spectrum_four(s[i..i + n]))
+        spectrum_store(spectrum_four_reals(start[i..i + n]) + re / std.simd.f64x4.splat(sr), mut out[i..i + n])
+        i += 4
+    }
+}
+@overflow(wrap)
+priv fn SpectrumEstimate.finish(h: SpectrumEstimate, mags: [f64], start: [f64], mut out: [f64]) {
+    let (limit, nan) = (std.simd.f64x4.splat(h.limit), std.simd.f64x4.splat(std.f64.NAN))
+    let (zero, top) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(h.top))
+    let i: u64 = 0
+    while i < out.len() {
+        let n = std.num.min(out.len() - i, 4)
+        let v = std.simd.f64x4.select(spectrum_four_reals(mags[i..i + n]) < limit, nan, spectrum_four_reals(out[i..i + n]))
+        if h.fill_nan { v = std.simd.f64x4.select(v == v, v, spectrum_four_reals(start[i..i + n])) }
+        // Comparisons with NaN are false, which leaves it alone.
+        if h.clip { v = std.simd.f64x4.select(v > top, top, std.simd.f64x4.select(v < zero, zero, v)) }
+        spectrum_store(v, mut out[i..i + n])
+        i += 4
+    }
+}
+@inline(always)
+priv fn spectrum_store(v: simd<f64, 4>, mut out: [f64]) {
+    if out.len() == 4 {
+        std.simd.f64x4.store_slice(v, mut out, 0)
+        return
+    }
+    let a = std.simd.f64x4.to_array(v)
+    for i in 0..out.len() { out[i] = a[i] }
 }
 
-/// Applies the power threshold, `fill_nan` and `clip` to one estimate.
-priv fn spectrum_estimate(value: f64, center: f64, weak: bool, top: f64, options: ReassignedOptions) -> f64 {
-    let v = if weak { std.f64.NAN } else { value }
-    if v.is_nan() && options.fill_nan { v = center }
-    if !options.clip || v.is_nan() { return v }
-    if v < 0.0 { 0.0 } else if v > top { top } else { v }
+/// Real and imaginary parts of up to four numbers, the missing ones being 1.
+@inline(always)
+priv fn spectrum_four(z: [Complex]) -> (simd<f64, 4>, simd<f64, 4>) {
+    if z.len() == 4 {
+        return (std.simd.f64x4.from_array([z[0].re, z[1].re, z[2].re, z[3].re]), std.simd.f64x4.from_array([z[0].im, z[1].im, z[2].im, z[3].im]))
+    }
+    let (re, im) = ([1.0f64; 4], [1.0f64; 4])
+    for i in 0..z.len() {
+        re[i] = z[i].re
+        im[i] = z[i].im
+    }
+    (std.simd.f64x4.from_array(re), std.simd.f64x4.from_array(im))
+}
+@inline(always)
+priv fn spectrum_four_reals(x: [f64]) -> simd<f64, 4> {
+    if x.len() == 4 { return std.simd.f64x4.load_slice(x, 0) }
+    let a = [1.0f64; 4]
+    for i in 0..x.len() { a[i] = x[i] }
+    std.simd.f64x4.from_array(a)
 }
 
 /// Division as NumPy does it: scaled against overflow, and with infinities for a zero divisor.
-priv fn spectrum_ratio(a: Complex, b: Complex) -> Complex {
-    if b.re == 0.0 && b.im == 0.0 { return Complex { re: a.re / b.re.abs(), im: a.im / b.re.abs() } }
-    if b.re.abs() >= b.im.abs() {
-        let r = b.im / b.re
-        let d = b.re + b.im * r
-        return Complex { re: (a.re + a.im * r) / d, im: (a.im - a.re * r) / d }
-    }
-    let r = b.re / b.im
-    let d = b.im + b.re * r
-    Complex { re: (a.re * r + a.im) / d, im: (a.im * r - a.re) / d }
+@inline(always)
+priv fn spectrum_ratio(a: (simd<f64, 4>, simd<f64, 4>), b: (simd<f64, 4>, simd<f64, 4>)) -> (simd<f64, 4>, simd<f64, 4>) {
+    let zero = std.simd.f64x4.splat(0.0)
+    let (size_re, size_im) = (std.simd.f64x4.abs(b.0), std.simd.f64x4.abs(b.1))
+    // `p` is the larger part of the divisor, and `x` the same part of `a`.
+    let real = size_re >= size_im
+    let (p, q) = (std.simd.f64x4.select(real, b.0, b.1), std.simd.f64x4.select(real, b.1, b.0))
+    let (x, y) = (std.simd.f64x4.select(real, a.0, a.1), std.simd.f64x4.select(real, a.1, a.0))
+    let r = q / p
+    let d = p + q * r
+    let (re, im) = ((x + y * r) / d, std.simd.f64x4.select(real, y - x * r, x * r - y) / d)
+    // The larger part is 0 only when both are.
+    let none = std.simd.f64x4.abs(p) == zero
+    (std.simd.f64x4.select(none, a.0 / size_re, re), std.simd.f64x4.select(none, a.1 / size_re, im))
 }

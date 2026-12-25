@@ -467,3 +467,23 @@ test "large products match the definition" {
         }
     }
 }
+
+test "a cubic spline of one column equals the same column among others" {
+    let rng = std.rand.seeded(9)
+    let x: Vec<f64> = [0.0]
+    for i in 0..40 { x.push(x[i] + 0.01 + rng.unit()) }
+    let y = [rng.unit() for _ in 0..41]
+    let pair = [y[i / 2] for i in 0..82]
+    let one = librosa.linalg.make_interp_spline(x, vec(y.clone()))?
+    let two = librosa.linalg.make_interp_spline(x, librosa.Array.new([41, 2], move pair))?
+    // Ascending and descending runs, knots, points outside, and values that are not finite.
+    let q: Vec<f64> = [x[40] * i.to_f64() / 300.0 for i in 0..301]
+    for v in x { q.push(v) }
+    for i in 0..50 { q.push(x[40] - 0.7 * i.to_f64()) }
+    for v in [-1.0f64, 1e3, std.f64.NAN, 0.5, -0.0, std.f64.INFINITY, 1.0] { q.push(v) }
+    for n in q.len() - 5..q.len() + 1 {
+        let (a, b) = (one.eval(q.view_of()[..n]), two.eval(q.view_of()[..n]))
+        assert a.shape.view_of() == [n]
+        for i in 0..n { assert a.data[i] == b.at(i, 0) || (a.data[i].is_nan() && b.at(i, 0).is_nan()) || "${q[i]}" == "" }
+    }
+}

@@ -4,26 +4,43 @@ namespace librosa.signal
 pub fn resample(x: librosa.Array, num: u64) -> librosa.Array fails { librosa.Error } {
     require_samples(x)?
     if num == 0 { fail bad_parameter("the number of output samples must be positive") }
-    let n = x.cols()
+    let plans = ResamplePlans.new(x.cols(), num)
+    along(x, -1, num) { line, mut out => plans.run(line, mut out) }?
+}
+
+/// [[librosa.signal.resample]] of one signal; both lengths must be positive.
+pub fn resample_line(x: [f64], num: u64) -> Vec<f64> {
+    let out = Vec.filled<f64>(num, 0.0)
+    ResamplePlans.new(x.len(), num).run(x, mut out)
+    out
+}
+
+priv struct ResamplePlans { forward: librosa.fft.RealPlan, backward: librosa.fft.RealPlan }
+priv fn ResamplePlans.new(n: u64, num: u64) -> ResamplePlans {
+    ResamplePlans { forward: librosa.fft.RealPlan.new(n), backward: librosa.fft.RealPlan.new(num) }
+}
+priv fn ResamplePlans.run(p: ResamplePlans, x: [f64], mut out: [f64]) {
+    let (n, num) = (p.forward.n, p.backward.n)
     let m = std.num.min(num, n)
-    let forward = librosa.fft.RealPlan.new(n)
-    let backward = librosa.fft.RealPlan.new(num)
-    let gains = Vec.filled<f64>(n, num.to_f64() / n.to_f64())
-    // The bin at the lower Nyquist frequency stands for a pair on the other side.
-    let edge = if m % 2 == 0 && num != n { if num < n { 2.0 } else { 0.5 } } else { 1.0 }
-    along(x, -1, num) { line, mut out =>
-        let source = forward.work()
-        forward.load(mut source, line, 0, 1, gains)
-        forward.forward(mut source)
-        let target = backward.work()
-        for k in 0..m / 2 + 1 {
-            let scale = if 2 * k == m { edge } else { 1.0 }
-            target.re[k] = scale * source.re[k]
-            target.im[k] = scale * source.im[k]
-        }
-        backward.inverse(mut target)
-        for i in 0..num { out[i] = backward.signal_at(target, 0, i) }
-    }?
+    let gain = num.to_f64() / n.to_f64()
+    let source = p.forward.work()
+    p.forward.load_padded(mut source, x)
+    p.forward.forward(mut source)
+    let target = p.backward.work()
+    let kept = m / 2 + 1
+    let (re, im) = (source.re.view_of()[..kept], source.im.view_of()[..kept])
+    for k in 0..kept {
+        target.re[k] = gain * re[k]
+        target.im[k] = gain * im[k]
+    }
+    if m % 2 == 0 && num != n {
+        // The bin at the lower Nyquist frequency stands for a pair on the other side.
+        let edge = if num < n { 2.0 } else { 0.5 }
+        target.re[m / 2] *= edge
+        target.im[m / 2] *= edge
+    }
+    p.backward.inverse(mut target)
+    p.backward.unload(target, 0, mut out)
 }
 
 pub fn greatest_common_divisor(a: u64, b: u64) -> u64 {

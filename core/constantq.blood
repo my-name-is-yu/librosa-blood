@@ -427,13 +427,28 @@ priv fn constantq_pseudo(y: Array, o: CqtOptions, d: ConstantqDesign) -> Array f
     let magnitudes = librosa.util.Csr {
         rows, cols, indptr: move indptr, indices: move indices, data: [z.abs() for z in data]
     }
-    let s = stft(y, .{ n_fft, hop_length: .Some(o.hop_length), pad_mode: o.pad_mode })?.abs()
-    let out = magnitudes.matmul(s)?
-    let cols = out.cols()
-    for r in 0..out.batches() * rows {
-        let gain = (if o.scale { 1.0 } else { d.lengths[r % rows] }) / n_fft.to_f64()
-        let k = gain.sqrt()
-        for t in r * cols..(r + 1) * cols { out.data[t] *= k }
+    let (e, shape) = spectrum_stft_plan(y, .{ n_fft, hop_length: .Some(o.hop_length), pad_mode: o.pad_mode })?
+    let frames = shape[shape.len() - 1]
+    shape[shape.len() - 2] = rows
+    let out = Array.zeros(move shape)
+    let gains = [((if o.scale { 1.0 } else { d.lengths[r] }) / n_fft.to_f64()).sqrt() for r in 0..rows]
+    // The whole spectrogram would be very large, so that a few frames at a time are much faster.
+    let unused: Vec<Complex> = []
+    let s = Array.zeros([e.plan.bins(), std.num.min(frames, SPECTRUM_TILE)])
+    for b in 0..out.batches() {
+        let padded = librosa.util.pad(Array.from_slice(y.row(b)), n_fft / 2, n_fft / 2, .{ mode: o.pad_mode })?
+        let t: u64 = 0
+        while t < frames {
+            let n = std.num.min(frames - t, SPECTRUM_TILE)
+            if s.cols() != n { s = Array.zeros([e.plan.bins(), n]) }
+            spectrum_analyze(mut e, padded.data.view_of()[t * o.hop_length..], n, .Abs, mut unused, mut s.data, 0, n)
+            let part = magnitudes.matmul(s)?
+            for r in 0..rows {
+                let to = (b * rows + r) * frames + t
+                for i in 0..n { out.data[to + i] = part.data[r * n + i] * gains[r] }
+            }
+            t += n
+        }
     }
     out
 }

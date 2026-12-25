@@ -190,19 +190,28 @@ priv fn check_sos(sos: librosa.Array) -> u64 fails { librosa.Error } {
 
 /// Cascade of direct form II transposed sections in place; `z` holds two values per section.
 priv fn run_sos(sos: [f64], mut y: [f64], mut z: [f64]) {
-    for s in 0..z.len() / 2 {
-        let (b0, b1, b2) = (sos[6 * s], sos[6 * s + 1], sos[6 * s + 2])
-        let (a1, a2) = (sos[6 * s + 4], sos[6 * s + 5])
-        let (z0, z1) = (z[2 * s], z[2 * s + 1])
-        for v in mut y {
-            let out = b0 * v + z0
-            z0 = b1 * v - a1 * out + z1
-            z1 = b2 * v - a2 * out
-            v = out
-        }
-        z[2 * s] = z0
-        z[2 * s + 1] = z1
+    let (sections, s) = (z.len() / 2, 0u64)
+    while y.len() >= 4 && s + 4 <= sections {
+        run_four_sections(sos[6 * s..], mut y, mut z[2 * s..2 * s + 8])
+        s += 4
     }
+    while s < sections {
+        run_section(sos[6 * s..6 * s + 6], mut y, mut z[2 * s..2 * s + 2])
+        s += 1
+    }
+}
+/// One section in place.
+priv fn run_section(c: [f64], mut y: [f64], mut z: [f64]) {
+    let (b0, b1, b2, a1, a2) = (c[0], c[1], c[2], c[4], c[5])
+    let (z0, z1) = (z[0], z[1])
+    for v in mut y {
+        let out = b0 * v + z0
+        z0 = b1 * v - a1 * out + z1
+        z1 = b2 * v - a2 * out
+        v = out
+    }
+    z[0] = z0
+    z[1] = z1
 }
 
 /// Filters along the last axis with second-order sections of shape `(n_sections, 6)`.

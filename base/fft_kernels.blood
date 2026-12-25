@@ -1,0 +1,854 @@
+// Kernel: the passes of a transform handle four butterflies at a time, and the copies around them transpose 4 x 4 blocks.
+// Reference: tests/fft_tests.blood#direct_root
+// Test: tests/fft_tests.blood#Transforms of single impulses are exact to a few units in the last place
+namespace librosa.fft
+
+/// Four complex numbers.
+@derive(Copy)
+priv struct V { re: simd<f64, 4>, im: simd<f64, 4> }
+
+@inline(always)
+priv fn V.add(a: V, b: V) -> V { V { re: a.re + b.re, im: a.im + b.im } }
+@inline(always)
+priv fn V.sub(a: V, b: V) -> V { V { re: a.re - b.re, im: a.im - b.im } }
+@inline(always)
+priv fn V.scale(a: V, k: f64) -> V {
+    let s = std.simd.f64x4.splat(k)
+    V { re: a.re * s, im: a.im * s }
+}
+/// `a + k b`
+@inline(always)
+priv fn V.add_scaled(a: V, b: V, k: simd<f64, 4>) -> V {
+    V { re: std.simd.f64x4.fma(b.re, k, a.re), im: std.simd.f64x4.fma(b.im, k, a.im) }
+}
+/// `a + -i b`
+@inline(always)
+priv fn V.sub_i(a: V, b: V) -> V { V { re: a.re + b.im, im: a.im - b.re } }
+/// `a + i b`
+@inline(always)
+priv fn V.add_i(a: V, b: V) -> V { V { re: a.re - b.im, im: a.im + b.re } }
+@inline(always)
+priv fn V.mul(a: V, w: V) -> V {
+    V {
+        re: std.simd.f64x4.fma(a.re, w.re, -(a.im * w.im))
+        im: std.simd.f64x4.fma(a.re, w.im, a.im * w.re)
+    }
+}
+/// `a w`, or just `a`.
+@inline(always)
+priv fn V.turned(a: V, turn: bool, w: V) -> V { if turn { a.mul(w) } else { a } }
+@inline(always)
+priv fn V.splat(re: f64, im: f64) -> V { V { re: std.simd.f64x4.splat(re), im: std.simd.f64x4.splat(im) } }
+
+/// `a` times `exp(-i pi / 4)`
+@inline(always)
+priv fn V.eighth(a: V) -> V { V { re: a.re + a.im, im: a.im - a.re }.scale(COS_8) }
+/// `a` times `exp(-3 i pi / 4)`
+@inline(always)
+priv fn V.eighth_back(a: V) -> V { V { re: a.im - a.re, im: -(a.re + a.im) }.scale(COS_8) }
+/// The same numbers in the opposite order.
+@inline(always)
+priv fn V.reverse(a: V) -> V { V { re: turned(a.re), im: turned(a.im) } }
+@inline(always)
+priv fn turned(v: simd<f64, 4>) -> simd<f64, 4> {
+    let a = std.simd.f64x4.to_array(v)
+    std.simd.f64x4.from_array([a[3], a[2], a[1], a[0]])
+}
+@inline(always)
+priv fn transposed(
+    a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>, d: simd<f64, 4>
+) -> (simd<f64, 4>, simd<f64, 4>, simd<f64, 4>, simd<f64, 4>) {
+    let (p, q) = (std.simd.f64x4.to_array(a), std.simd.f64x4.to_array(b))
+    let (r, s) = (std.simd.f64x4.to_array(c), std.simd.f64x4.to_array(d))
+    (
+        std.simd.f64x4.from_array([p[0], q[0], r[0], s[0]]),
+        std.simd.f64x4.from_array([p[1], q[1], r[1], s[1]]),
+        std.simd.f64x4.from_array([p[2], q[2], r[2], s[2]]),
+        std.simd.f64x4.from_array([p[3], q[3], r[3], s[3]]),
+    )
+}
+
+/// `count <= 4` numbers from `at`, the missing ones being zero.
+@inline(always)
+priv fn V.load(re: [f64], im: [f64], at: u64, count: u64) -> V {
+    if count == 4 {
+        V { re: std.simd.f64x4.load_slice(re, at), im: std.simd.f64x4.load_slice(im, at) }
+    } else { load_part(re, im, at, count) }
+}
+@inline(never)
+priv fn load_part(re: [f64], im: [f64], at: u64, count: u64) -> V {
+    let a: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let b: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..count {
+        a[i] = re[at + i]
+        b[i] = im[at + i]
+    }
+    V { re: std.simd.f64x4.from_array(a), im: std.simd.f64x4.from_array(b) }
+}
+@inline(always)
+priv fn V.store(v: V, mut re: [f64], mut im: [f64], at: u64, count: u64) {
+    if count == 4 {
+        std.simd.f64x4.store_slice(v.re, mut re, at)
+        std.simd.f64x4.store_slice(v.im, mut im, at)
+    } else { store_part(v, mut re, mut im, at, count) }
+}
+@inline(never)
+priv fn store_part(v: V, mut re: [f64], mut im: [f64], at: u64, count: u64) {
+    let (a, b) = (std.simd.f64x4.to_array(v.re), std.simd.f64x4.to_array(v.im))
+    for i in 0..count {
+        re[at + i] = a[i]
+        im[at + i] = b[i]
+    }
+}
+
+// Stockham passes: point `j` of group `p` is read at `(p + j m) s` and written at `(radix p + j) s`,
+// for `s` transforms side by side. This sorts the output on the way, without a bit reversal. The factors of the last
+// pass are all 1. The compiler makes much shorter code for a known `s`.
+
+priv fn pass4(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    if m == 1 {
+        pass4_at(1, s, false, wr, wi, re, im, mut yr, mut yi)
+        return
+    }
+    match s {
+        4 => pass4_at(m, 4, true, wr, wi, re, im, mut yr, mut yi)
+        16 => pass4_at(m, 16, true, wr, wi, re, im, mut yr, mut yi)
+        64 => pass4_at(m, 64, true, wr, wi, re, im, mut yr, mut yi)
+        256 => pass4_at(m, 256, true, wr, wi, re, im, mut yr, mut yi)
+        _ => pass4_at(m, s, true, wr, wi, re, im, mut yr, mut yi)
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn pass4_at(m: u64, s: u64, turn: bool, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    let n = m * s
+    let (xr, xi, ur, ui) = (re[..4 * n], im[..4 * n], wr[..3 * m], wi[..3 * m])
+    for p in 0..m {
+        let t = 3 * p
+        let (w1, w2) = (V.splat(ur[t], ui[t]), V.splat(ur[t + 1], ui[t + 1]))
+        let w3 = V.splat(ur[t + 2], ui[t + 2])
+        let q: u64 = 0
+        while q + 4 <= s {
+            join4(p * s + q, n, 4 * p * s + q, s, 4, turn, w1, w2, w3, xr, xi, mut yr[..4 * n], mut yi[..4 * n])
+            q += 4
+        }
+        if q < s { join4(p * s + q, n, 4 * p * s + q, s, s - q, turn, w1, w2, w3, xr, xi, mut yr[..4 * n], mut yi[..4 * n]) }
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn join4(
+    from: u64, gap: u64, to: u64, s: u64, n: u64, turn: bool, w1: V, w2: V, w3: V,
+    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
+) {
+    let a = V.load(re, im, from, n)
+    let b = V.load(re, im, from + gap, n)
+    let c = V.load(re, im, from + 2 * gap, n)
+    let d = V.load(re, im, from + 3 * gap, n)
+    let (ac, ca, bd, db) = (a.add(c), a.sub(c), b.add(d), b.sub(d))
+    ac.add(bd).store(mut yr, mut yi, to, n)
+    ca.sub_i(db).turned(turn, w1).store(mut yr, mut yi, to + s, n)
+    ac.sub(bd).turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
+    ca.add_i(db).turned(turn, w3).store(mut yr, mut yi, to + 3 * s, n)
+}
+
+/// Two radix-4 passes in one trip through memory.
+priv fn pass16(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    if m == 1 {
+        pass16_at(1, s, false, wr, wi, re, im, mut yr, mut yi)
+        return
+    }
+    match s {
+        4 => pass16_at(m, 4, true, wr, wi, re, im, mut yr, mut yi)
+        16 => pass16_at(m, 16, true, wr, wi, re, im, mut yr, mut yi)
+        _ => pass16_at(m, s, true, wr, wi, re, im, mut yr, mut yi)
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn pass16_at(m: u64, s: u64, turn: bool, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    let n = m * s
+    let (xr, xi, ur, ui) = (re[..16 * n], im[..16 * n], wr[..15 * m], wi[..15 * m])
+    let w: [V; 16] = [V.splat(1.0, 0.0); 16]
+    for p in 0..m {
+        for k in 0..15 { w[k + 1] = V.splat(ur[15 * p + k], ui[15 * p + k]) }
+        let q: u64 = 0
+        while q + 4 <= s {
+            join16(p * s + q, n, 16 * p * s + q, s, 4, turn, w, xr, xi, mut yr[..16 * n], mut yi[..16 * n])
+            q += 4
+        }
+        if q < s { join16(p * s + q, n, 16 * p * s + q, s, s - q, turn, w, xr, xi, mut yr[..16 * n], mut yi[..16 * n]) }
+    }
+}
+/// Cosine and sine of an eighth of a half turn, and the cosine of a quarter.
+priv const COS_16: f64 = 0.9238795325112867
+priv const SIN_16: f64 = 0.3826834323650898
+priv const COS_8: f64 = 0.7071067811865476
+@overflow(wrap)
+@inline(always)
+priv fn join16(
+    from: u64, gap: u64, to: u64, s: u64, n: u64, turn: bool, w: [V; 16],
+    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
+) {
+    let (a0, a1, a2, a3) = quarter16(re, im, from, gap, 0, n)
+    let (b0, b1, b2, b3) = quarter16(re, im, from, gap, 1, n)
+    let (c0, c1, c2, c3) = quarter16(re, im, from, gap, 2, n)
+    let (d0, d1, d2, d3) = quarter16(re, im, from, gap, 3, n)
+    let (w1, w3) = (V.splat(COS_16, -SIN_16), V.splat(SIN_16, -COS_16))
+    let (x0, x1, x2, x3) = quarters(a0, b0, c0, d0)
+    x0.store(mut yr, mut yi, to, n)
+    x1.turned(turn, w[4]).store(mut yr, mut yi, to + 4 * s, n)
+    x2.turned(turn, w[8]).store(mut yr, mut yi, to + 8 * s, n)
+    x3.turned(turn, w[12]).store(mut yr, mut yi, to + 12 * s, n)
+    let (y0, y1, y2, y3) = quarters(a1, b1.mul(w1), c1.eighth(), d1.mul(w3))
+    y0.turned(turn, w[1]).store(mut yr, mut yi, to + s, n)
+    y1.turned(turn, w[5]).store(mut yr, mut yi, to + 5 * s, n)
+    y2.turned(turn, w[9]).store(mut yr, mut yi, to + 9 * s, n)
+    y3.turned(turn, w[13]).store(mut yr, mut yi, to + 13 * s, n)
+    let (z0, z1, z2, z3) = quarters(a2, b2.eighth(), V { re: c2.im, im: -c2.re }, d2.eighth_back())
+    z0.turned(turn, w[2]).store(mut yr, mut yi, to + 2 * s, n)
+    z1.turned(turn, w[6]).store(mut yr, mut yi, to + 6 * s, n)
+    z2.turned(turn, w[10]).store(mut yr, mut yi, to + 10 * s, n)
+    z3.turned(turn, w[14]).store(mut yr, mut yi, to + 14 * s, n)
+    let (t0, t1, t2, t3) = quarters(a3, b3.mul(w3), c3.eighth_back(), d3.mul(V.splat(-COS_16, SIN_16)))
+    t0.turned(turn, w[3]).store(mut yr, mut yi, to + 3 * s, n)
+    t1.turned(turn, w[7]).store(mut yr, mut yi, to + 7 * s, n)
+    t2.turned(turn, w[11]).store(mut yr, mut yi, to + 11 * s, n)
+    t3.turned(turn, w[15]).store(mut yr, mut yi, to + 15 * s, n)
+}
+/// The transform of four points.
+@inline(always)
+priv fn quarters(a: V, b: V, c: V, d: V) -> (V, V, V, V) {
+    let (ac, ca, bd, db) = (a.add(c), a.sub(c), b.add(d), b.sub(d))
+    (ac.add(bd), ca.sub_i(db), ac.sub(bd), ca.add_i(db))
+}
+@overflow(wrap)
+@inline(always)
+priv fn quarter16(re: [f64], im: [f64], from: u64, gap: u64, j: u64, n: u64) -> (V, V, V, V) {
+    quarters(
+        V.load(re[j * gap..(j + 1) * gap], im[j * gap..(j + 1) * gap], from, n),
+        V.load(re[(j + 4) * gap..(j + 5) * gap], im[(j + 4) * gap..(j + 5) * gap], from, n),
+        V.load(re[(j + 8) * gap..(j + 9) * gap], im[(j + 8) * gap..(j + 9) * gap], from, n),
+        V.load(re[(j + 12) * gap..(j + 13) * gap], im[(j + 12) * gap..(j + 13) * gap], from, n),
+    )
+}
+
+/// `pass4` for a single transform, whose butterflies are too short to vectorize.
+@overflow(wrap)
+priv fn pass4_first(m: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    for p in 0..m {
+        let (ar, ai, br, bi) = (re[p], im[p], re[p + m], im[p + m])
+        let (cr, ci, dr, di) = (re[p + 2 * m], im[p + 2 * m], re[p + 3 * m], im[p + 3 * m])
+        let (sr, si, tr, ti) = (ar + cr, ai + ci, br + dr, bi + di)
+        let (ur, ui, vr, vi) = (ar - cr, ai - ci, br - dr, bi - di)
+        yr[4 * p] = sr + tr
+        yi[4 * p] = si + ti
+        let (xr, xi) = (ur + vi, ui - vr)
+        yr[4 * p + 1] = xr * wr[3 * p] - xi * wi[3 * p]
+        yi[4 * p + 1] = xr * wi[3 * p] + xi * wr[3 * p]
+        let (zr, zi) = (sr - tr, si - ti)
+        yr[4 * p + 2] = zr * wr[3 * p + 1] - zi * wi[3 * p + 1]
+        yi[4 * p + 2] = zr * wi[3 * p + 1] + zi * wr[3 * p + 1]
+        let (qr, qi) = (ur - vi, ui + vr)
+        yr[4 * p + 3] = qr * wr[3 * p + 2] - qi * wi[3 * p + 2]
+        yi[4 * p + 3] = qr * wi[3 * p + 2] + qi * wr[3 * p + 2]
+    }
+}
+
+priv fn pass2(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    if m == 1 {
+        pass2_at(1, s, false, wr, wi, re, im, mut yr, mut yi)
+        return
+    }
+    match s {
+        4 => pass2_at(m, 4, true, wr, wi, re, im, mut yr, mut yi)
+        16 => pass2_at(m, 16, true, wr, wi, re, im, mut yr, mut yi)
+        _ => pass2_at(m, s, true, wr, wi, re, im, mut yr, mut yi)
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn pass2_at(m: u64, s: u64, turn: bool, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    let n = m * s
+    let (xr, xi, ur, ui) = (re[..2 * n], im[..2 * n], wr[..m], wi[..m])
+    for p in 0..m {
+        let w1 = V.splat(ur[p], ui[p])
+        let q: u64 = 0
+        while q + 4 <= s {
+            join2(p * s + q, n, 2 * p * s + q, s, 4, turn, w1, xr, xi, mut yr[..2 * n], mut yi[..2 * n])
+            q += 4
+        }
+        if q < s { join2(p * s + q, n, 2 * p * s + q, s, s - q, turn, w1, xr, xi, mut yr[..2 * n], mut yi[..2 * n]) }
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn join2(
+    from: u64, gap: u64, to: u64, s: u64, n: u64, turn: bool, w: V,
+    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
+) {
+    let a = V.load(re[..gap], im[..gap], from, n)
+    let b = V.load(re[gap..2 * gap], im[gap..2 * gap], from, n)
+    a.add(b).store(mut yr, mut yi, to, n)
+    a.sub(b).mul(w).store(mut yr, mut yi, to + s, n)
+}
+
+priv fn pass3(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    if m == 1 {
+        pass3_at(1, s, false, wr, wi, re, im, mut yr, mut yi)
+        return
+    }
+    match s {
+        4 => pass3_at(m, 4, true, wr, wi, re, im, mut yr, mut yi)
+        16 => pass3_at(m, 16, true, wr, wi, re, im, mut yr, mut yi)
+        _ => pass3_at(m, s, true, wr, wi, re, im, mut yr, mut yi)
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn pass3_at(m: u64, s: u64, turn: bool, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    let n = m * s
+    let (xr, xi, ur, ui) = (re[..3 * n], im[..3 * n], wr[..2 * m], wi[..2 * m])
+    for p in 0..m {
+        let t = 2 * p
+        let (w1, w2) = (V.splat(ur[t], ui[t]), V.splat(ur[t + 1], ui[t + 1]))
+        let q: u64 = 0
+        while q + 4 <= s {
+            join3(p * s + q, n, 3 * p * s + q, s, 4, turn, w1, w2, xr, xi, mut yr[..3 * n], mut yi[..3 * n])
+            q += 4
+        }
+        if q < s { join3(p * s + q, n, 3 * p * s + q, s, s - q, turn, w1, w2, xr, xi, mut yr[..3 * n], mut yi[..3 * n]) }
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn join3(
+    from: u64, gap: u64, to: u64, s: u64, n: u64, turn: bool, w1: V, w2: V,
+    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
+) {
+    let a = V.load(re[..gap], im[..gap], from, n)
+    let b = V.load(re[gap..2 * gap], im[gap..2 * gap], from, n)
+    let c = V.load(re[2 * gap..3 * gap], im[2 * gap..3 * gap], from, n)
+    let sum = b.add(c)
+    let mid = a.add(sum.scale(-0.5))
+    let side = b.sub(c).scale(0.8660254037844386)
+    a.add(sum).store(mut yr, mut yi, to, n)
+    mid.sub_i(side).turned(turn, w1).store(mut yr, mut yi, to + s, n)
+    mid.add_i(side).turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
+}
+
+/// Cosines and sines of `2 pi / 5` and `4 pi / 5`.
+priv const COS1: f64 = 0.30901699437494745
+priv const COS2: f64 = -0.8090169943749475
+priv const SIN1: f64 = 0.9510565162951535
+priv const SIN2: f64 = 0.5877852522924731
+
+priv fn pass5(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    if m == 1 {
+        pass5_at(1, s, false, wr, wi, re, im, mut yr, mut yi)
+        return
+    }
+    match s {
+        4 => pass5_at(m, 4, true, wr, wi, re, im, mut yr, mut yi)
+        16 => pass5_at(m, 16, true, wr, wi, re, im, mut yr, mut yi)
+        _ => pass5_at(m, s, true, wr, wi, re, im, mut yr, mut yi)
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn pass5_at(m: u64, s: u64, turn: bool, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    let n = m * s
+    let (xr, xi, ur, ui) = (re[..5 * n], im[..5 * n], wr[..4 * m], wi[..4 * m])
+    for p in 0..m {
+        let t = 4 * p
+        let (w1, w2) = (V.splat(ur[t], ui[t]), V.splat(ur[t + 1], ui[t + 1]))
+        let (w3, w4) = (V.splat(ur[t + 2], ui[t + 2]), V.splat(ur[t + 3], ui[t + 3]))
+        let q: u64 = 0
+        while q + 4 <= s {
+            join5(p * s + q, n, 5 * p * s + q, s, 4, turn, w1, w2, w3, w4, xr, xi, mut yr[..5 * n], mut yi[..5 * n])
+            q += 4
+        }
+        if q < s { join5(p * s + q, n, 5 * p * s + q, s, s - q, turn, w1, w2, w3, w4, xr, xi, mut yr[..5 * n], mut yi[..5 * n]) }
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn join5(
+    from: u64, gap: u64, to: u64, s: u64, n: u64, turn: bool, w1: V, w2: V, w3: V, w4: V,
+    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
+) {
+    let a = V.load(re[..gap], im[..gap], from, n)
+    let b = V.load(re[gap..2 * gap], im[gap..2 * gap], from, n)
+    let c = V.load(re[2 * gap..3 * gap], im[2 * gap..3 * gap], from, n)
+    let d = V.load(re[3 * gap..4 * gap], im[3 * gap..4 * gap], from, n)
+    let e = V.load(re[4 * gap..5 * gap], im[4 * gap..5 * gap], from, n)
+    let (be, eb, cd, dc) = (b.add(e), b.sub(e), c.add(d), c.sub(d))
+    let near = a.add(be.scale(COS1)).add(cd.scale(COS2))
+    let far = a.add(be.scale(COS2)).add(cd.scale(COS1))
+    let near_i = eb.scale(SIN1).add(dc.scale(SIN2))
+    let far_i = eb.scale(SIN2).sub(dc.scale(SIN1))
+    a.add(be).add(cd).store(mut yr, mut yi, to, n)
+    near.sub_i(near_i).turned(turn, w1).store(mut yr, mut yi, to + s, n)
+    far.sub_i(far_i).turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
+    far.add_i(far_i).turned(turn, w3).store(mut yr, mut yi, to + 3 * s, n)
+    near.add_i(near_i).turned(turn, w4).store(mut yr, mut yi, to + 4 * s, n)
+}
+
+/// Cosines and sines of `2 pi / 7`, `4 pi / 7` and `6 pi / 7`.
+priv const COS7_1: f64 = 0.6234898018587336
+priv const COS7_2: f64 = -0.2225209339563144
+priv const COS7_3: f64 = -0.9009688679024191
+priv const SIN7_1: f64 = 0.7818314824680298
+priv const SIN7_2: f64 = 0.9749279121818236
+priv const SIN7_3: f64 = 0.4338837391175581
+
+priv fn pass7(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    if m == 1 {
+        pass7_at(1, s, false, wr, wi, re, im, mut yr, mut yi)
+        return
+    }
+    match s {
+        4 => pass7_at(m, 4, true, wr, wi, re, im, mut yr, mut yi)
+        16 => pass7_at(m, 16, true, wr, wi, re, im, mut yr, mut yi)
+        _ => pass7_at(m, s, true, wr, wi, re, im, mut yr, mut yi)
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn pass7_at(m: u64, s: u64, turn: bool, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    let n = m * s
+    let (xr, xi, ur, ui) = (re[..7 * n], im[..7 * n], wr[..6 * m], wi[..6 * m])
+    for p in 0..m {
+        let t = 6 * p
+        let (w1, w2) = (V.splat(ur[t], ui[t]), V.splat(ur[t + 1], ui[t + 1]))
+        let (w3, w4) = (V.splat(ur[t + 2], ui[t + 2]), V.splat(ur[t + 3], ui[t + 3]))
+        let (w5, w6) = (V.splat(ur[t + 4], ui[t + 4]), V.splat(ur[t + 5], ui[t + 5]))
+        let q: u64 = 0
+        while q + 4 <= s {
+            join7(p * s + q, n, 7 * p * s + q, s, 4, turn, w1, w2, w3, w4, w5, w6, xr, xi, mut yr[..7 * n], mut yi[..7 * n])
+            q += 4
+        }
+        if q < s { join7(p * s + q, n, 7 * p * s + q, s, s - q, turn, w1, w2, w3, w4, w5, w6, xr, xi, mut yr[..7 * n], mut yi[..7 * n]) }
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn join7(
+    from: u64, gap: u64, to: u64, s: u64, n: u64, turn: bool, w1: V, w2: V, w3: V, w4: V, w5: V, w6: V,
+    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
+) {
+    let a = V.load(re[..gap], im[..gap], from, n)
+    let b = V.load(re[gap..2 * gap], im[gap..2 * gap], from, n)
+    let c = V.load(re[2 * gap..3 * gap], im[2 * gap..3 * gap], from, n)
+    let d = V.load(re[3 * gap..4 * gap], im[3 * gap..4 * gap], from, n)
+    let e = V.load(re[4 * gap..5 * gap], im[4 * gap..5 * gap], from, n)
+    let f = V.load(re[5 * gap..6 * gap], im[5 * gap..6 * gap], from, n)
+    let g = V.load(re[6 * gap..7 * gap], im[6 * gap..7 * gap], from, n)
+    let (bg, gb, cf, fc, de, ed) = (b.add(g), b.sub(g), c.add(f), c.sub(f), d.add(e), d.sub(e))
+    let (c1, c2, c3) = (std.simd.f64x4.splat(COS7_1), std.simd.f64x4.splat(COS7_2), std.simd.f64x4.splat(COS7_3))
+    let (s1, s2, s3) = (std.simd.f64x4.splat(SIN7_1), std.simd.f64x4.splat(SIN7_2), std.simd.f64x4.splat(SIN7_3))
+    a.add(bg).add(cf).add(de).store(mut yr, mut yi, to, n)
+    let x1 = a.add_scaled(bg, c1).add_scaled(cf, c2).add_scaled(de, c3)
+    let y1 = gb.scale(SIN7_1).add_scaled(fc, s2).add_scaled(ed, s3)
+    x1.sub_i(y1).turned(turn, w1).store(mut yr, mut yi, to + s, n)
+    x1.add_i(y1).turned(turn, w6).store(mut yr, mut yi, to + 6 * s, n)
+    let x2 = a.add_scaled(bg, c2).add_scaled(cf, c3).add_scaled(de, c1)
+    let y2 = gb.scale(SIN7_2).add_scaled(fc, -s3).add_scaled(ed, -s1)
+    x2.sub_i(y2).turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
+    x2.add_i(y2).turned(turn, w5).store(mut yr, mut yi, to + 5 * s, n)
+    let x3 = a.add_scaled(bg, c3).add_scaled(cf, c1).add_scaled(de, c2)
+    let y3 = gb.scale(SIN7_3).add_scaled(fc, -s1).add_scaled(ed, s2)
+    x3.sub_i(y3).turned(turn, w3).store(mut yr, mut yi, to + 3 * s, n)
+    x3.add_i(y3).turned(turn, w4).store(mut yr, mut yi, to + 4 * s, n)
+}
+
+/// A pass of radix 11 or 13.
+@overflow(wrap)
+priv fn pass_odd(
+    radix: u64, m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]
+) {
+    let half = radix / 2
+    let roots: [V; 13] = [V.splat(0.0, 0.0); 13]
+    for k in 0..radix {
+        let z = root(radix, k, [])
+        roots[k] = V.splat(z.re, -z.im)
+    }
+    // Sums and differences of the points `j` and `radix - j`.
+    let sums: [V; 7] = [V.splat(0.0, 0.0); 7]
+    let gaps: [V; 7] = [V.splat(0.0, 0.0); 7]
+    for p in 0..m {
+        let q: u64 = 0
+        while q < s {
+            let n = std.num.min(s - q, 4)
+            let (from, to) = (p * s + q, radix * p * s + q)
+            let first = V.load(re, im, from, n)
+            let total = first
+            for j in 1..half + 1 {
+                let a = V.load(re, im, from + j * m * s, n)
+                let b = V.load(re, im, from + (radix - j) * m * s, n)
+                sums[j] = a.add(b)
+                gaps[j] = a.sub(b)
+                total = total.add(sums[j])
+            }
+            total.store(mut yr, mut yi, to, n)
+            for k in 1..half + 1 {
+                let (even, odd) = (first, V.splat(0.0, 0.0))
+                let at: u64 = 0
+                for j in 1..half + 1 {
+                    at += k
+                    if at >= radix { at -= radix }
+                    let r = roots[at]
+                    even = even.add_scaled(sums[j], r.re)
+                    odd = odd.add_scaled(gaps[j], r.im)
+                }
+                let (w, u) = ((radix - 1) * p + k - 1, (radix - 1) * (p + 1) - k)
+                even.sub_i(odd).mul(V.splat(wr[w], wi[w])).store(mut yr, mut yi, to + k * s, n)
+                even.add_i(odd).mul(V.splat(wr[u], wi[u])).store(mut yr, mut yi, to + (radix - k) * s, n)
+            }
+            q += n
+        }
+    }
+}
+
+/// Multiplies element `k` of every lane by `by[k]`.
+@overflow(wrap)
+priv fn scale_lanes(by: [librosa.Complex], mut re: [f64], mut im: [f64], lanes: u64) {
+    for k in 0..by.len() {
+        let c = by[k]
+        for i in k * lanes..(k + 1) * lanes {
+            let (a, b) = (re[i], im[i])
+            re[i] = a * c.re - b * c.im
+            im[i] = a * c.im + b * c.re
+        }
+    }
+}
+
+/// Separates the transforms of the even and odd samples and joins them again.
+@overflow(wrap)
+priv fn split_bins(tw: Twist, h: u64, s: u64, mut re: [f64], mut im: [f64], gain: f64) {
+    let k: u64 = 1
+    if s == 1 {
+        while 2 * k + 6 < h {
+            let w = tw.four(k)
+            let (a, b) = (V.load(re, im, k, 4).scale(gain), V.load(re, im, h - k - 3, 4).scale(gain).reverse())
+            let (x, y) = split_values(a, b, w)
+            x.store(mut re, mut im, k, 4)
+            y.reverse().store(mut re, mut im, h - k - 3, 4)
+            k += 4
+        }
+    }
+    while k <= h / 2 {
+        let z = tw.at(k)
+        let w = V.splat(z.re, z.im)
+        let q: u64 = 0
+        while q + 4 <= s {
+            split_pair(k * s + q, (h - k) * s + q, 4, w, gain, mut re, mut im)
+            q += 4
+        }
+        if q < s { split_pair(k * s + q, (h - k) * s + q, s - q, w, gain, mut re, mut im) }
+        k += 1
+    }
+}
+/// The bins `k` and `h - k` of a real signal from those of the packed one.
+@inline(always)
+priv fn split_values(a: V, b: V, w: V) -> (V, V) {
+    let even = V { re: a.re + b.re, im: a.im - b.im }
+    let odd = V { re: a.im + b.im, im: b.re - a.re }.mul(w)
+    (V { re: even.re + odd.re, im: even.im + odd.im }, V { re: even.re - odd.re, im: odd.im - even.im })
+}
+@inline(always)
+priv fn split_pair(at: u64, mirror: u64, n: u64, w: V, gain: f64, mut re: [f64], mut im: [f64]) {
+    let a = V.load(re, im, at, n).scale(gain)
+    let b = V.load(re, im, mirror, n).scale(gain)
+    let (x, y) = split_values(a, b, w)
+    x.store(mut re, mut im, at, n)
+    y.store(mut re, mut im, mirror, n)
+}
+
+/// The inverse of `split_bins`.
+@overflow(wrap)
+priv fn join_bins(tw: Twist, h: u64, s: u64, mut re: [f64], mut im: [f64], gain: f64) {
+    let k: u64 = 1
+    if s == 1 {
+        while 2 * k + 6 < h {
+            let w = tw.four(k)
+            let (a, b) = (V.load(re, im, k, 4).scale(gain), V.load(re, im, h - k - 3, 4).scale(gain).reverse())
+            let (x, y) = join_values(a, b, V { re: w.re, im: -w.im })
+            x.store(mut re, mut im, k, 4)
+            y.reverse().store(mut re, mut im, h - k - 3, 4)
+            k += 4
+        }
+    }
+    while k <= h / 2 {
+        let z = tw.at(k)
+        let w = V.splat(z.re, -z.im)
+        let q: u64 = 0
+        while q + 4 <= s {
+            join_pair(k * s + q, (h - k) * s + q, 4, w, gain, mut re, mut im)
+            q += 4
+        }
+        if q < s { join_pair(k * s + q, (h - k) * s + q, s - q, w, gain, mut re, mut im) }
+        k += 1
+    }
+}
+@inline(always)
+priv fn join_values(a: V, b: V, w: V) -> (V, V) {
+    let even = V { re: a.re + b.re, im: a.im - b.im }
+    let odd = V { re: a.re - b.re, im: a.im + b.im }.mul(w)
+    (V { re: even.re - odd.im, im: even.im + odd.re }, V { re: even.re + odd.im, im: odd.re - even.im })
+}
+@inline(always)
+priv fn join_pair(at: u64, mirror: u64, n: u64, w: V, gain: f64, mut re: [f64], mut im: [f64]) {
+    let a = V.load(re, im, at, n).scale(gain)
+    let b = V.load(re, im, mirror, n).scale(gain)
+    let (x, y) = join_values(a, b, w)
+    x.store(mut re, mut im, at, n)
+    y.store(mut re, mut im, mirror, n)
+}
+
+/// Four signals times `win`, with their even samples in `re` and their odd ones in `im`, sample by sample.
+@overflow(wrap)
+priv fn load4(a: [f64], b: [f64], c: [f64], d: [f64], win: [f64], mut re: [f64], mut im: [f64]) {
+    let n = win.len()
+    let (xa, xb, xc, xd) = (a[..n], b[..n], c[..n], d[..n])
+    let i: u64 = 0
+    while i + 4 <= n {
+        let w = std.simd.f64x4.load_slice(win, i)
+        let (p, q, r, s) = transposed(
+            std.simd.f64x4.load_slice(xa, i) * w, std.simd.f64x4.load_slice(xb, i) * w,
+            std.simd.f64x4.load_slice(xc, i) * w, std.simd.f64x4.load_slice(xd, i) * w,
+        )
+        std.simd.f64x4.store_slice(p, mut re, 2 * i)
+        std.simd.f64x4.store_slice(q, mut im, 2 * i)
+        std.simd.f64x4.store_slice(r, mut re, 2 * i + 4)
+        std.simd.f64x4.store_slice(s, mut im, 2 * i + 4)
+        i += 4
+    }
+    while i < n {
+        let (even, odd) = (std.simd.f64x4.splat(win[i]), std.simd.f64x4.splat(win[i + 1]))
+        std.simd.f64x4.store_slice(even * std.simd.f64x4.from_array([xa[i], xb[i], xc[i], xd[i]]), mut re, 2 * i)
+        std.simd.f64x4.store_slice(odd * std.simd.f64x4.from_array([xa[i + 1], xb[i + 1], xc[i + 1], xd[i + 1]]), mut im, 2 * i)
+        i += 2
+    }
+}
+
+
+/// The powers `exp(-2 pi i k / n)` for `k <= n / 4`, as products of powers below `step`, of which there are four
+/// more, and of multiples of it.
+priv struct Twist {
+    step: u64
+    re: Vec<f64>
+    im: Vec<f64>
+    coarse: Vec<librosa.Complex>
+}
+priv fn twist(n: u64) -> Twist {
+    let step: u64 = if n <= 16384 { 4096 } else { 1024 }
+    let roots = roots_of(n)
+    let fine = [power(roots, k % n) for k in 0..std.num.min(step, n / 4 + 1) + 4]
+    Twist {
+        step
+        re: [z.re for z in fine]
+        im: [z.im for z in fine]
+        coarse: [power(roots, k * step) for k in 0..n / 4 / step + 1]
+    }
+}
+@inline(always)
+priv fn Twist.at(t: Twist, k: u64) -> librosa.Complex {
+    let z = librosa.Complex { re: t.re[k % t.step], im: t.im[k % t.step] }
+    if k < t.step { z } else { z.mul(t.coarse[k / t.step]) }
+}
+/// The four powers from `k` on.
+@inline(always)
+priv fn Twist.four(t: Twist, k: u64) -> V {
+    let v = V.load(t.re, t.im, k % t.step, 4)
+    if k < t.step { return v }
+    let c = t.coarse[k / t.step]
+    v.mul(V.splat(c.re, c.im))
+}
+
+/// Element-wise complex product, in place.
+@overflow(wrap)
+priv fn multiply(by_re: [f64], by_im: [f64], mut re: [f64], mut im: [f64]) {
+    let n = re.len()
+    let (wr, wi) = (by_re[..n], by_im[..n])
+    let i: u64 = 0
+    while i + 4 <= n {
+        V.load(re, im, i, 4).mul(V.load(wr, wi, i, 4)).store(mut re, mut im, i, 4)
+        i += 4
+    }
+    if i < n { V.load(re, im, i, n - i).mul(V.load(wr, wi, i, n - i)).store(mut re, mut im, i, n - i) }
+}
+
+/// `first`, whose rows are `lanes` long, a multiple of four, with row `k` multiplied by `base[k]`.
+@overflow(wrap)
+priv fn turn_rows(base: [librosa.Complex], lanes: u64, first_re: [f64], first_im: [f64], mut re: [f64], mut im: [f64]) {
+    for k in 0..base.len() {
+        let w = V.splat(base[k].re, base[k].im)
+        let i = k * lanes
+        while i < (k + 1) * lanes {
+            V.load(first_re, first_im, i, 4).mul(w).store(mut re, mut im, i, 4)
+            i += 4
+        }
+    }
+}
+
+// Copies between long matrices and blocks of `lanes` interleaved signals, `lanes` being a multiple of four. Only
+// the first `count` lanes are used.
+
+/// Lane `b` becomes column `at + b` of the matrix `x`, whose rows are `width` long.
+@overflow(wrap)
+priv fn gather(x: [f64], at: u64, width: u64, lanes: u64, count: u64, mut out: [f64]) {
+    for k in 0..x.len() / width {
+        let from = x[k * width + at..k * width + at + count]
+        let i: u64 = 0
+        while i + 4 <= count {
+            std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(from, i), mut out, k * lanes + i)
+            i += 4
+        }
+        while i < count {
+            out[k * lanes + i] = from[i]
+            i += 1
+        }
+    }
+}
+/// The inverse of `gather`, into the leading rows of `x`.
+@overflow(wrap)
+priv fn scatter(from: [f64], at: u64, width: u64, lanes: u64, count: u64, mut x: [f64]) {
+    for k in 0..x.len() / width {
+        let (row, to) = (from[k * lanes..k * lanes + count], k * width + at)
+        let i: u64 = 0
+        while i + 4 <= count {
+            std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(row, i), mut x, to + i)
+            i += 4
+        }
+        while i < count {
+            x[to + i] = row[i]
+            i += 1
+        }
+    }
+}
+
+/// `count` rows of the matrix `x` from `row` on, each of which holds `width` points of `s` signals, where `s` is
+/// 1 or 4.
+@overflow(wrap)
+priv fn gather_rows(x: [f64], row: u64, width: u64, s: u64, lanes: u64, count: u64, mut out: [f64]) {
+    if s == 4 {
+        for r in 0..count {
+            let from = x[(row + r) * width * 4..(row + r + 1) * width * 4]
+            for k in 0..width {
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(from, 4 * k), mut out, k * lanes + 4 * r)
+            }
+        }
+        return
+    }
+    let r: u64 = 0
+    while r + 4 <= count {
+        let at = (row + r) * width
+        let (a, b) = (x[at..at + width], x[at + width..at + 2 * width])
+        let (c, d) = (x[at + 2 * width..at + 3 * width], x[at + 3 * width..at + 4 * width])
+        let k: u64 = 0
+        while k + 4 <= width {
+            let (p, q, u, v) = transposed(
+                std.simd.f64x4.load_slice(a, k), std.simd.f64x4.load_slice(b, k),
+                std.simd.f64x4.load_slice(c, k), std.simd.f64x4.load_slice(d, k)
+            )
+            std.simd.f64x4.store_slice(p, mut out, k * lanes + r)
+            std.simd.f64x4.store_slice(q, mut out, (k + 1) * lanes + r)
+            std.simd.f64x4.store_slice(u, mut out, (k + 2) * lanes + r)
+            std.simd.f64x4.store_slice(v, mut out, (k + 3) * lanes + r)
+            k += 4
+        }
+        while k < width {
+            std.simd.f64x4.store_slice(std.simd.f64x4.from_array([a[k], b[k], c[k], d[k]]), mut out, k * lanes + r)
+            k += 1
+        }
+        r += 4
+    }
+    while r < count {
+        let from = x[(row + r) * width..(row + r + 1) * width]
+        for k in 0..width { out[k * lanes + r] = from[k] }
+        r += 1
+    }
+}
+
+/// Splits `x` into the elements at even and at odd positions.
+@overflow(wrap)
+priv fn unzip(x: [f64], mut even: [f64], mut odd: [f64]) {
+    let n = x.len() / 2
+    let i: u64 = 0
+    while i + 4 <= n {
+        let (a, b) = (std.simd.f64x4.to_array(std.simd.f64x4.load_slice(x, 2 * i)), std.simd.f64x4.to_array(std.simd.f64x4.load_slice(x, 2 * i + 4)))
+        std.simd.f64x4.store_slice(std.simd.f64x4.from_array([a[0], a[2], b[0], b[2]]), mut even, i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.from_array([a[1], a[3], b[1], b[3]]), mut odd, i)
+        i += 4
+    }
+    while i < n {
+        even[i] = x[2 * i]
+        odd[i] = x[2 * i + 1]
+        i += 1
+    }
+}
+/// The inverse of `unzip`.
+@overflow(wrap)
+priv fn zip(even: [f64], odd: [f64], mut x: [f64]) {
+    let n = x.len() / 2
+    let i: u64 = 0
+    while i + 4 <= n {
+        let (a, b) = (std.simd.f64x4.to_array(std.simd.f64x4.load_slice(even, i)), std.simd.f64x4.to_array(std.simd.f64x4.load_slice(odd, i)))
+        std.simd.f64x4.store_slice(std.simd.f64x4.from_array([a[0], b[0], a[1], b[1]]), mut x, 2 * i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.from_array([a[2], b[2], a[3], b[3]]), mut x, 2 * i + 4)
+        i += 4
+    }
+    while i < n {
+        x[2 * i] = even[i]
+        x[2 * i + 1] = odd[i]
+        i += 1
+    }
+}
+
+/// Four pieces of `x`, which start at `at` and `hop` apart, sample by sample.
+@overflow(wrap)
+priv fn interleave(x: [f64], at: u64, hop: u64, mut out: [f64]) {
+    let n = out.len() / 4
+    let (a, b) = (x[at..at + n], x[at + hop..at + hop + n])
+    let (c, d) = (x[at + 2 * hop..at + 2 * hop + n], x[at + 3 * hop..at + 3 * hop + n])
+    let i: u64 = 0
+    while i + 4 <= n {
+        let (p, q, r, s) = transposed(
+            std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i),
+            std.simd.f64x4.load_slice(c, i), std.simd.f64x4.load_slice(d, i),
+        )
+        std.simd.f64x4.store_slice(p, mut out, 4 * i)
+        std.simd.f64x4.store_slice(q, mut out, 4 * i + 4)
+        std.simd.f64x4.store_slice(r, mut out, 4 * i + 8)
+        std.simd.f64x4.store_slice(s, mut out, 4 * i + 12)
+        i += 4
+    }
+    while i < n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.from_array([a[i], b[i], c[i], d[i]]), mut out, 4 * i)
+        i += 1
+    }
+}
+/// Four interleaved pieces one after another, of which `y` may hold only the beginning.
+@overflow(wrap)
+priv fn separate(x: [f64], mut y: [f64]) {
+    let n = x.len() / 4
+    let i: u64 = 0
+    if y.len() == 4 * n {
+        while i + 4 <= n {
+            let (p, q, r, s) = transposed(
+                std.simd.f64x4.load_slice(x, 4 * i), std.simd.f64x4.load_slice(x, 4 * i + 4),
+                std.simd.f64x4.load_slice(x, 4 * i + 8), std.simd.f64x4.load_slice(x, 4 * i + 12),
+            )
+            std.simd.f64x4.store_slice(p, mut y, i)
+            std.simd.f64x4.store_slice(q, mut y, n + i)
+            std.simd.f64x4.store_slice(r, mut y, 2 * n + i)
+            std.simd.f64x4.store_slice(s, mut y, 3 * n + i)
+            i += 4
+        }
+    }
+    while i < n {
+        for lane in 0..4 { if lane * n + i < y.len() { y[lane * n + i] = x[4 * i + lane] } }
+        i += 1
+    }
+}
