@@ -327,6 +327,18 @@ priv fn resample_dot(a: [f64], i: u64, b: [f64], j: u64, count: u64) -> f64 {
     let (p, q) = (a[i..i + count], b[j..j + count])
     let acc = std.simd.f64x4.splat(0.0)
     let k: u64 = 0
+    if count >= 16 {
+        // Independent sums keep the multiply-add units busy.
+        let (s1, s2, s3) = (acc, acc, acc)
+        while k + 16 <= count {
+            acc = std.simd.f64x4.fma(std.simd.f64x4.load_slice(p, k), std.simd.f64x4.load_slice(q, k), acc)
+            s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(p, k + 4), std.simd.f64x4.load_slice(q, k + 4), s1)
+            s2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(p, k + 8), std.simd.f64x4.load_slice(q, k + 8), s2)
+            s3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(p, k + 12), std.simd.f64x4.load_slice(q, k + 12), s3)
+            k += 16
+        }
+        acc = (acc + s1) + (s2 + s3)
+    }
     while k + 4 <= count {
         acc = std.simd.f64x4.fma(std.simd.f64x4.load_slice(p, k), std.simd.f64x4.load_slice(q, k), acc)
         k += 4

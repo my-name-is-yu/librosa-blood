@@ -1,0 +1,374 @@
+namespace librosa
+
+/// The arguments of `cqt`, `hybrid_cqt` and `pseudo_cqt`.
+pub struct CqtOptions {
+    pub sr: f64 = 22050.0
+    /// Samples between frames, at least 1. Octaves are analysed at reduced rates for as long as it stays even.
+    pub hop_length: u64 = 512
+    /// The lowest frequency in Hz, before tuning; that of the note C1 by default.
+    pub fmin: Option<f64> = .None
+    /// `.None` takes as many bins as fit below the Nyquist frequency.
+    pub n_bins: Option<u64> = .Some(84)
+    pub bins_per_octave: u64 = 12
+    /// Deviation from A440 in fractions of a bin; `.None` estimates it from the signal.
+    pub tuning: Option<f64> = .Some(0.0)
+    /// Values below 1 shorten the filters, for better time resolution.
+    pub filter_scale: f64 = 1.0
+    /// The norm each filter is scaled by.
+    pub norm: Option<f64> = .Some(1.0)
+    /// The share of each filter's spectrum to drop, in `0..1`.
+    pub sparsity: f64 = 0.01
+    pub window: librosa.signal.Window = .Hann
+    /// Divide each bin by the square root of its filter's length, which makes white noise flat.
+    pub scale: bool = true
+    /// `Constant`, `Edge`, `Reflect`, `Symmetric` or `LinearRamp`.
+    pub pad_mode: librosa.util.PadMode = .Constant
+    /// How the signal is downsampled between octaves; `pseudo_cqt` never does.
+    pub res_type: ResampleType = .SoxrHq
+}
+
+pub struct VqtOptions {
+    pub sr: f64 = 22050.0
+    /// See `CqtOptions.hop_length`.
+    pub hop_length: u64 = 512
+    /// The lowest frequency in Hz, before tuning; that of the note C1 by default.
+    pub fmin: Option<f64> = .None
+    /// `.None` takes as many bins as fit below the Nyquist frequency.
+    pub n_bins: Option<u64> = .Some(84)
+    pub intervals: IntervalSet = .Equal
+    /// Bandwidth offset in Hz: 0 gives the constant-Q transform, and `.None` picks one that approximates
+    /// equivalent rectangular bandwidths.
+    pub gamma: Option<f64> = .None
+    /// Ignored for `IntervalSet.Ratios`, which has as many bins as ratios.
+    pub bins_per_octave: u64 = 12
+    /// Deviation from A440 in fractions of a bin; `.None` estimates it from the signal.
+    pub tuning: Option<f64> = .Some(0.0)
+    /// Values below 1 shorten the filters, for better time resolution.
+    pub filter_scale: f64 = 1.0
+    /// The norm each filter is scaled by.
+    pub norm: Option<f64> = .Some(1.0)
+    /// The share of each filter's spectrum to drop, in `0..1`.
+    pub sparsity: f64 = 0.01
+    pub window: librosa.signal.Window = .Hann
+    /// Divide each bin by the square root of its filter's length, which makes white noise flat.
+    pub scale: bool = true
+    /// `Constant`, `Edge`, `Reflect`, `Symmetric` or `LinearRamp`.
+    pub pad_mode: librosa.util.PadMode = .Constant
+    /// How the signal is downsampled between octaves.
+    pub res_type: ResampleType = .SoxrHq
+}
+
+/// More bins or bins per octave than this are refused.
+priv const CONSTANTQ_MAX_BINS: u64 = 1 << 20
+/// The most elements a filter bank may have before it is made sparse, which is 4 GB.
+priv const CONSTANTQ_MAX_BASIS: f64 = 268435456.0
+
+priv fn constantq_bad(message: str) -> Error { Error.Parameter { message: message.clone() } }
+
+/// What the filters of all octaves have in common.
+priv struct ConstantqFilters {
+    filter_scale: f64
+    norm: Option<f64>
+    sparsity: f64
+    window: librosa.signal.Window
+    gamma: Option<f64>
+}
+
+/// The filters of one octave in the frequency domain, one per row.
+priv struct ConstantqBasis {
+    basis: librosa.util.CCsr
+    n_fft: u64
+}
+
+/// The lowest frequency after tuning, checked along with the other numbers all transforms share.
+priv fn constantq_fmin(
+    fmin: Option<f64>, tuning: f64, sr: f64, bins_per_octave: u64, hop_length: u64
+) -> f64 fails { Error } {
+    if !(sr > 0.0 && sr.is_finite()) { fail constantq_bad("sr=$sr must be a positive number") }
+    if bins_per_octave == 0 || bins_per_octave > CONSTANTQ_MAX_BINS {
+        fail constantq_bad("bins_per_octave=$bins_per_octave must be a positive integer")
+    }
+    if hop_length == 0 || hop_length > SPECTRUM_MAX {
+        fail constantq_bad("hop_length=$hop_length must be a positive integer")
+    }
+    let base = fmin ?? note_to_hz("C1")?
+    let f = base * (tuning / bins_per_octave.to_f64()).exp2()
+    if !(f > 0.0 && f.is_finite()) { fail constantq_bad("fmin=$base with tuning=$tuning must be a positive number") }
+    f
+}
+
+priv fn constantq_tuning(y: Array, tuning: Option<f64>, sr: f64, bins_per_octave: u64) -> f64 fails { Error } {
+    if tuning is .Some(t) { return t }
+    fail .Unsupported { message: "tuning=None is not implemented yet" }
+}
+
+/// The number of bins to start from, and whether those that reach too high have to be clipped.
+priv fn constantq_bins(n_bins: Option<u64>, fmin: f64, sr: f64, bins_per_octave: u64) -> (u64, bool) fails { Error } {
+    if fmin >= sr / 2.0 { fail constantq_bad("fmin=$fmin must be less than sr/2=${sr / 2.0}") }
+    let n = match n_bins {
+        .Some(n) => n.to_f64()
+        .None => (bins_per_octave.to_f64() * (sr.log2() - fmin.log2())).ceil()
+    }
+    if n < 1.0 { fail constantq_bad("n_bins=$n must be a positive integer") }
+    if n > CONSTANTQ_MAX_BINS.to_f64() { fail constantq_bad("n_bins=$n is too large") }
+    (n.to_u64(), n_bins.is_none())
+}
+
+/// The leading frequencies whose filters stay below the Nyquist frequency.
+priv fn constantq_clip(
+    freqs: [f64], window: librosa.signal.Window, filter_scale: f64, gamma: Option<f64>, sr: f64
+) -> Vec<f64> fails { Error } {
+    let spread = librosa.filters.window_bandwidth(window)?
+    let logs = [f.log2() for f in freqs]
+    let count: u64 = 0
+    for i in 0..freqs.len() {
+        let step = if i > 0 { logs[i] - logs[i - 1] } else if logs.len() > 1 { logs[1] - logs[0] } else { 1.0 }
+        let r = (2.0 * step).exp2()
+        let alpha = (r - 1.0) / (r + 1.0)
+        let q = filter_scale / alpha
+        if freqs[i] * (1.0 + 0.5 * spread / q) + 0.5 * (gamma ?? alpha * 24.7 / 0.108) >= sr / 2.0 { break }
+        count += 1
+    }
+    if count == 0 { fail constantq_bad("Unable to construct wavelet basis for fmin=${freqs[0]} Hz and sr=$sr Hz.") }
+    freqs[..count].to_vec()
+}
+
+/// Relative bandwidths; a single bin takes that of equal temperament.
+priv fn constantq_alpha(freqs: [f64], bins_per_octave: u64) -> Vec<f64> fails { Error } {
+    if freqs.len() != 1 { return librosa.filters.relative_bandwidth(freqs)? }
+    let r = (2.0 / bins_per_octave.to_f64()).exp2()
+    [(r - 1.0) / (r + 1.0)]
+}
+
+priv fn constantq_lengths(
+    freqs: [f64], alpha: [f64], sr: f64, f: ConstantqFilters
+) -> librosa.filters.WaveletLengths fails { Error } {
+    librosa.filters.wavelet_lengths(freqs, .{
+        sr
+        window: f.window.clone()
+        filter_scale: f.filter_scale
+        gamma: f.gamma
+        alpha: .Some(alpha.to_vec())
+    })?
+}
+
+/// Sparse spectra of the wavelets at `freqs`, whose FFT length is a power of two of at least `min_fft`.
+priv fn constantq_basis(
+    freqs: [f64], alpha: [f64], sr: f64, min_fft: u64, f: ConstantqFilters
+) -> ConstantqBasis fails { Error } {
+    let rows = freqs.len()
+    for n in constantq_lengths(freqs, alpha, sr, f)?.lengths {
+        if !(2.0 * n * rows.to_f64() <= CONSTANTQ_MAX_BASIS) {
+            fail constantq_bad("$rows filters of up to $n samples are too large")
+        }
+    }
+    let wavelets = librosa.filters.wavelet(freqs, .{
+        sr
+        window: f.window.clone()
+        filter_scale: f.filter_scale
+        norm: f.norm
+        gamma: f.gamma
+        alpha: .Some(alpha.to_vec())
+    })?
+    let width = wavelets.filters.cols()
+    let n_fft = std.num.max(width, min_fft)
+    let bins = n_fft / 2 + 1
+    let spectra = CArray.zeros([rows, bins])
+    let plan = librosa.fft.Plan.new(n_fft)
+    let work = plan.work(4)
+    let r: u64 = 0
+    while r < rows {
+        let lanes = std.num.min(rows - r, 4)
+        for x in mut work.re { x = 0.0 }
+        for x in mut work.im { x = 0.0 }
+        for b in 0..lanes {
+            let row = wavelets.filters.row(r + b)
+            let gain = wavelets.lengths[r + b] / n_fft.to_f64()
+            for k in 0..width {
+                work.re[4 * k + b] = row[k].re * gain
+                work.im[4 * k + b] = row[k].im * gain
+            }
+        }
+        plan.forward_work(mut work)
+        for b in 0..lanes {
+            for k in 0..bins {
+                spectra.data[(r + b) * bins + k] = Complex { re: work.re[4 * k + b], im: work.im[4 * k + b] }
+            }
+        }
+        r += lanes
+    }
+    ConstantqBasis { basis: librosa.util.sparsify_rows_complex(spectra, f.sparsity)?, n_fft }
+}
+
+/// How often 2 divides `n > 0`.
+priv fn constantq_twos(n: u64) -> u64 {
+    loop (k: u64 = 0, m: u64 = n) {
+        if m % 2 == 1 { break k }
+        continue(k + 1, m / 2)
+    }
+}
+
+/// The filters of one octave, and the hop length they are applied with.
+priv struct ConstantqOctave {
+    basis: librosa.util.CCsr
+    n_fft: u64
+    hop: u64
+    /// Whether the signal is reduced to half its rate after this octave.
+    halve: bool
+    /// Its lowest bin.
+    first: u64
+}
+
+/// Everything a variable-Q transform works out before it touches the signal.
+priv struct ConstantqAnalysis {
+    /// From the highest octave down.
+    octaves: Vec<ConstantqOctave>
+    n_bins: u64
+    /// The signal is first reduced to one sample in `factor`.
+    factor: u64
+    /// What the signal is multiplied by after that.
+    gain: f64
+    /// What each bin is multiplied by.
+    scales: Vec<f64>
+    pad_mode: librosa.util.PadMode
+    res_type: ResampleType
+}
+
+/// `tuning` must have been estimated if it was `.None`.
+priv fn constantq_analysis(o: VqtOptions, tuning: f64) -> ConstantqAnalysis fails { Error } {
+    let per_octave = if o.intervals is .Ratios(r) { r.len() } else { o.bins_per_octave }
+    let sr = o.sr
+    let fmin = constantq_fmin(o.fmin, tuning, sr, per_octave, o.hop_length)?
+    let (wanted, clip) = constantq_bins(o.n_bins, fmin, sr, per_octave)?
+    let freqs = interval_frequencies(wanted, fmin, o.intervals, .{ bins_per_octave: per_octave })?
+    if clip { freqs = constantq_clip(freqs, o.window, o.filter_scale, o.gamma, sr)? }
+    let n = freqs.len()
+    let alpha = constantq_alpha(freqs, per_octave)?
+    let filters = ConstantqFilters {
+        filter_scale: o.filter_scale
+        norm: o.norm
+        sparsity: o.sparsity
+        window: o.window.clone()
+        gamma: o.gamma
+    }
+    let cutoff = constantq_lengths(freqs, alpha, sr, filters)?.f_cutoff
+    let nyquist = sr / 2.0
+    if !(cutoff <= nyquist) {
+        fail constantq_bad(
+            "Wavelet basis with max frequency=${freqs[n - 1]} would exceed the Nyquist frequency=$nyquist. Try reducing the number of frequency bins."
+        )
+    }
+    let n_octaves = (n + per_octave - 1) / per_octave
+    let twos = constantq_twos(o.hop_length)
+    let spare = if twos + 1 > n_octaves { twos + 1 - n_octaves } else { 0 }
+    let early = (nyquist / cutoff).log2().ceil() - 2.0
+    let steps = if early > 0.0 { std.num.min(early.to_u64(), spare) } else { 0 }
+    let factor = 1u64 << steps
+    let base_sr = sr / factor.to_f64()
+    let octaves: Vec<ConstantqOctave> = Vec.with_capacity(n_octaves)
+    let (my_sr, my_hop, end) = (base_sr, o.hop_length / factor, n)
+    while end > 0 {
+        let first = if end > per_octave { end - per_octave } else { 0 }
+        let ConstantqBasis { basis, n_fft } =
+            constantq_basis(freqs.view_of()[first..end], alpha.view_of()[first..end], my_sr, 1, filters)?
+        let gain = (base_sr / my_sr).sqrt()
+        for z in mut basis.data { z = z.scale(gain) }
+        // The rolloff of the downsampling filter starts at about 80% of the new Nyquist frequency.
+        let halve = first > 0 && my_hop % 2 == 0 && freqs[first - 1] <= my_sr / 5.0
+        octaves.push(ConstantqOctave { basis: move basis, n_fft, hop: my_hop, halve, first })
+        if halve {
+            my_hop /= 2
+            my_sr /= 2.0
+        }
+        end = first
+    }
+    let scales = if o.scale {
+        [1.0 / x.sqrt() for x in constantq_lengths(freqs, alpha, base_sr, filters)?.lengths]
+    } else { Vec.filled<f64>(n, 1.0) }
+    ConstantqAnalysis {
+        octaves: move octaves
+        n_bins: n
+        factor
+        gain: if o.scale { 1.0 } else { factor.to_f64().sqrt() }
+        scales: move scales
+        pad_mode: o.pad_mode
+        res_type: o.res_type
+    }
+}
+
+priv fn constantq_downsample(y: Array, factor: u64, res_type: ResampleType) -> Array fails { Error } {
+    resample(y, .{ orig_sr: factor.to_f64(), target_sr: 1.0, res_type, scale: true })?
+}
+
+/// Applies the filters of `a` to `y`.
+priv fn constantq_analyze(a: ConstantqAnalysis, y: Array) -> CArray fails { Error } {
+    librosa.util.valid_audio(y)?
+    let signal = if a.factor > 1 {
+        if y.cols() < a.factor {
+            fail constantq_bad("Input signal length=${y.cols()} is too short for ${a.octaves.len()}-octave CQT")
+        }
+        constantq_downsample(y, a.factor, a.res_type)?
+    } else { y.clone() }
+    if a.gain != 1.0 { for v in mut signal.data { v *= a.gain } }
+    let parts: Vec<CArray> = Vec.with_capacity(a.octaves.len())
+    let frames = std.u64.MAX
+    for o in a.octaves {
+        let d = stft(signal, .{
+            n_fft: o.n_fft
+            hop_length: .Some(o.hop)
+            window: .Boxcar
+            pad_mode: a.pad_mode
+        })?
+        frames = std.num.min(frames, d.cols())
+        parts.push(o.basis.matmul(d)?)
+        if o.halve { signal = constantq_downsample(signal, 2, a.res_type)? }
+    }
+    let shape = y.shape.view_of()[..y.ndim() - 1].to_vec()
+    shape.push(a.n_bins)
+    shape.push(frames)
+    let out = CArray.zeros(move shape)
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let first = a.octaves[i].first
+        let rows = part.rows()
+        for b in 0..part.batches() {
+            for r in 0..rows {
+                let (from, gain) = (part.row(b * rows + r), a.scales[first + r])
+                let to = (b * a.n_bins + first + r) * frames
+                for t in 0..frames { out.data[to + t] = from[t].scale(gain) }
+            }
+        }
+    }
+    out
+}
+
+/// The variable-Q transform of `y`, of shape `(.., n_bins, n_frames)`.
+pub fn vqt(y: Array, options: VqtOptions = VqtOptions {}) -> CArray fails { Error } {
+    let bins = if options.intervals is .Ratios(r) { r.len() } else { options.bins_per_octave }
+    let tuning = constantq_tuning(y, options.tuning, options.sr, bins)?
+    constantq_analyze(constantq_analysis(options, tuning)?, y)?
+}
+
+priv fn constantq_as_vqt(o: CqtOptions) -> VqtOptions {
+    VqtOptions {
+        sr: o.sr
+        hop_length: o.hop_length
+        fmin: o.fmin
+        n_bins: o.n_bins
+        gamma: .Some(0.0)
+        bins_per_octave: o.bins_per_octave
+        tuning: o.tuning
+        filter_scale: o.filter_scale
+        norm: o.norm
+        sparsity: o.sparsity
+        window: o.window.clone()
+        scale: o.scale
+        pad_mode: o.pad_mode
+        res_type: o.res_type
+    }
+}
+
+/// The constant-Q transform of `y`, of shape `(.., n_bins, n_frames)`.
+pub fn cqt(y: Array, options: CqtOptions = CqtOptions {}) -> CArray fails { Error } {
+    vqt(y, constantq_as_vqt(options))?
+}
