@@ -389,6 +389,12 @@ test "matrix convolution and rotation match scipy" {
         assert compare(librosa.signal.convolve_nd(m, big)?, "ndconvolve_big")? == ""
         assert compare(librosa.signal.convolve_nd(g, even)?, "ndconvolve_even")? == ""
         assert compare(librosa.signal.convolve_nd(m, h, .{ mode: .Constant })?, "ndconvolve_cens")? == ""
+        // Weights that are NaN or negligible do not count, even against NaN and infinity.
+        let gaps = g.clone()
+        gaps.data[3 * 11 + 4] = std.f64.NAN
+        gaps.data[9 * 11 + 7] = std.f64.INFINITY
+        let holes = librosa.Array.new([3, 3], [0.0, 1.5, std.f64.NAN, 1e-17, 0.0, 2.0, 0.0, 0.0, 0.0])
+        assert compare(librosa.signal.convolve_nd(gaps, holes)?, "ndconvolve_ignored")? == ""
         for r in [(9u64, 20.0f64), (10, -13.5), (7, 45.0), (6, 90.0)] {
             assert compare(librosa.signal.rotate(real("rotate_in_${r.0}")?, r.1)?, "rotate_${r.0}")? == ""
         }

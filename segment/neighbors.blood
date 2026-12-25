@@ -205,6 +205,11 @@ priv fn nearest(
                     },
                     index: j,
                 } for j in 0..n]
+                // NaN has no place in the order that the selection uses.
+                if wanted < n && !all.any({ r => r.value.is_nan() }) {
+                    nth_element(mut all, wanted - 1)
+                    all.truncate(wanted)
+                }
                 all.sort_by { a, b => sort_order(a, b) }
                 for j in 0..wanted {
                     heap.values[j] = all[j].value

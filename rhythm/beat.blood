@@ -47,7 +47,7 @@ pub struct DenseBeats {
 
 /// The tempo and the beats of a single-channel signal or onset envelope.
 ///
-/// Where two sequences of beats score the same up to rounding, as can happen with perfectly regular impulses,
+/// Where two sequences of beats score the same up to rounding, as can happen with regular or integer envelopes,
 /// Python may choose the other one.
 ///
 /// The envelope must have at least as many frames as two beats, plus one, unless the tempo is given per frame.

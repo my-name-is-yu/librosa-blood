@@ -10,8 +10,36 @@ pub fn median(xs: [f64]) -> f64 {
     let n = xs.len()
     if n == 0 || numeric_has_nan(xs) { return std.f64.NAN }
     let s = xs.to_vec()
-    std.slice.sort_f64(mut s)
-    if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
+    let mid = n / 2
+    numeric_select(mut s, mid)
+    if n % 2 == 1 { return s[mid] }
+    let below = s[0]
+    for v in s.view_of()[1..mid] { below = below.max(v) }
+    (below + s[mid]) / 2.0
+}
+
+/// Moves the element of rank `k` to position `k`, with none larger before it and none smaller after it.
+/// `s` must not hold NaN.
+priv fn numeric_select(mut s: [f64], k: u64) {
+    let (from, to) = (0u64, s.len())
+    // Halving the range each time takes far fewer rounds than this.
+    for _ in 0..64 {
+        if to - from < 16 { break }
+        let (a, b, c) = (s[from], s[from + (to - from) / 2], s[to - 1])
+        let pivot = a.min(b).max(a.max(b).min(c))
+        let (i, j) = (from, to)
+        loop {
+            while s[i] < pivot { i += 1 }
+            while s[j - 1] > pivot { j -= 1 }
+            if i + 1 >= j { break }
+            s.swap(i, j - 1)
+            i += 1
+            j -= 1
+        }
+        // Up to `j` nothing exceeds the pivot; from `i` on nothing is below it.
+        if k < j { to = j } else if k >= i { from = i } else { return }
+    }
+    std.slice.sort_f64(mut s[from..to])
 }
 
 /// The `q`-th percentile (`0 <= q <= 100`), interpolating linearly between ranks like
