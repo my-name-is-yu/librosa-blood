@@ -104,7 +104,7 @@ priv fn resample_append(mut data: Vec<f64>, move x: Vec<f64>, width: u64, gain: 
     if gain != 1.0 { for v in mut x { v *= gain } }
     if x.len() > width { x.truncate(width) }
     if x.len() < width { x.append_move(Vec.filled<f64>(width - x.len(), 0.0)) }
-    data.append_move(move x)
+    if data.is_empty() { data = x } else { data.append_move(move x) }
 }
 
 /// libsamplerate's linear and hold converters: output `t` reads the input around `t - 1`, and the

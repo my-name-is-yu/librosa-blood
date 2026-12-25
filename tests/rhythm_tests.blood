@@ -607,3 +607,42 @@ test "tempograms scale their columns like normalize" {
     let broken = env.map { v => if v == 4.0 { std.f64.INFINITY } else { v } }
     assert (try librosa.feature.tempogram(.Envelope(broken), .{ win_length: 9 })) is .Err(.Parameter { .. })
 }
+
+test "tempograms equal the sums they stand for, whatever the frames next to them hold" {
+    let rng = std.rand.seeded(9)
+    for (win_length, n) in [(1u64, 9u64), (2, 8), (5, 13), (7, 3), (16, 40), (33, 41), (100, 17)] {
+        for kind in 0..4u64 {
+            // Noise; loud and quiet parts; silence before something loud; faint noise.
+            let y = [rng.unit() * (if kind == 1 && i % 24 < 12 { 1e12 } else if kind == 2 && 2 * i < n { 0.0 } else if kind == 3 { 1e-150 } else { 1.0 }) for i in 0..n]
+            let env = librosa.Array.from_vec(move y)
+            let half = win_length / 2
+            let padded = librosa.util.pad(env, half, half, .{ mode: .LinearRamp })?
+            let window = librosa.filters.get_window(.Hann, win_length)?
+            let raw = librosa.feature.tempogram(.Envelope(env), .{ win_length, norm: .None })?
+            assert raw.shape.view_of() == [win_length, n]
+            for t in 0..n {
+                let frame = [padded.data[t + i] * window[i] for i in 0..win_length]
+                let energy = frame.fold(0.0f64) { a, v => a + v * v }
+                for lag in 0..win_length {
+                    let sum: f64 = 0.0
+                    for i in 0..win_length - lag { sum += frame[i] * frame[i + lag] }
+                    assert (raw.data[lag * n + t] - sum).abs() <= 1e-14 * energy
+                }
+            }
+        }
+    }
+}
+
+test "tempo adds up frames like the mean of a tempogram" {
+    let rng = std.rand.seeded(10)
+    for n in [30u64, 90, 301] {
+        // The second channel starts with silence.
+        let env = librosa.Array.new([2, n], [if i >= n && i < n + n / 3 { 0.0 } else { 100.0 * rng.unit() } for i in 0..2 * n])
+        let tg = librosa.feature.tempogram(.Envelope(env), .{ win_length: 344 })?
+        assert librosa.feature.tempo(.Envelope(env))? == librosa.feature.tempo(.Tempogram(tg))?
+        let mean = librosa.feature.tempo(.Envelope(env), .{ aggregate: .Some(.Median) })?
+        assert mean == librosa.feature.tempo(.Tempogram(tg), .{ aggregate: .Some(.Median) })?
+    }
+    let broken = librosa.Array.from_vec([if i == 20 { std.f64.NAN } else { 1.0 } for i in 0..50u64])
+    assert (try librosa.feature.tempo(.Envelope(broken))) is .Err(.Parameter { .. })
+}

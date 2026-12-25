@@ -89,3 +89,112 @@ test "convolution_len returns smooth multiples of four that are long enough" {
         assert m <= 4 || m < 2 * least
     }
 }
+
+/// The first `size` lags of `x` from transforms that are long enough for all of them.
+priv fn plain_lags(x: [f64], size: u64) -> Vec<f64> {
+    let p = librosa.fft.RealPlan.new(librosa.fft.next_pow2(2 * x.len()))
+    let w = p.work()
+    p.load_padded(mut w, x)
+    p.forward(mut w)
+    for k in 0..p.bins() {
+        w.re[k] = w.re[k] * w.re[k] + w.im[k] * w.im[k]
+        w.im[k] = 0.0
+    }
+    p.inverse(mut w)
+    let out = Vec.filled<f64>(size, 0.0)
+    p.unload(w, 0, 0, mut out)
+    out
+}
+
+test "Autocorrelations of long signals agree with plain ones for any number of lags" {
+    let rng = std.rand.seeded(5)
+    for n in [4096u64, 9000, 10007, 30011] {
+        let x = [rng.unit() - 0.4 for _ in 0..n]
+        let want = plain_lags(x, n)
+        for size in [1u64, 2, 5, 1000, n / 2, n - 1, n] {
+            let got = librosa.autocorrelate(librosa.Array.from_slice(x), .Some(size))
+            let error: f64 = 0.0
+            for i in 0..size { error = error.maximum((got.data[i] - want[i]).abs()) }
+            assert got.len() == size && error < 1e-14 * want[0] || "$n, $size lags: $error of ${want[0]}" == ""
+        }
+    }
+}
+
+/// `x` resampled to `num` samples by plain transforms, as SciPy does it.
+priv fn plain_resample(x: [f64], num: u64) -> Vec<f64> {
+    let n = x.len()
+    let bins = librosa.fft.Plan.new(n).rfft(x)
+    let (less, kept) = (std.num.min(n, num), std.num.min(n, num) / 2 + 1)
+    bins.truncate(kept)
+    if less % 2 == 0 && n != num { bins[kept - 1] = bins[kept - 1].scale(if num < n { 2.0 } else { 0.5 }) }
+    [v * num.to_f64() / n.to_f64() for v in librosa.fft.Plan.new(num).irfft(bins)]
+}
+
+test "Resampling long signals agrees with plain transforms" {
+    let rng = std.rand.seeded(6)
+    let fused: u64 = 0
+    for (n, num) in [
+        (13230u64, 9600u64), (9600, 13230), (22050, 16000), (16000, 22050), (22050, 11025), (11025, 22050), (18000, 18000)
+        (20250, 16875), (16875, 20250), (16875, 16875), (18375, 13125), (65536, 256), (256, 65536), (18432, 6144), (18000, 17999)
+        (22050, 21000), (30870, 1470)
+    ] {
+        // Noise fills all bins, the Nyquist frequency included.
+        let x = [rng.unit() - 0.4 for _ in 0..n]
+        if librosa.fft.LongResample.new(n, num) is .Some(_) { fused += 1 }
+        let (got, want) = (librosa.signal.resample_line(x, num), plain_resample(x, num))
+        let error: f64 = 0.0
+        for i in 0..num { error = error.maximum((got[i] - want[i]).abs()) }
+        assert got.len() == num && error < 2e-14 || "$n to $num: $error" == ""
+    }
+    assert fused >= 14
+}
+
+test "Batches of four agree with single transforms" {
+    let rng = std.rand.seeded(4)
+    for n in [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 14, 16, 25, 32, 35, 49, 64, 105, 128, 210, 256, 420, 512, 640, 1000, 1323, 2048, 5040] {
+        let p = librosa.fft.Batch.new(n)
+        let (x, y, z) = (p.room(), p.room(), p.room())
+        for k in 0..n {
+            let (a, b): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
+            for q in 0..4 {
+                a[q] = rng.unit() - 0.5
+                b[q] = rng.unit() - 0.5
+            }
+            x[k] = librosa.fft.V { re: std.simd.f64x4.from_array(a), im: std.simd.f64x4.from_array(b) }
+        }
+        let want = [librosa.fft.fft([batch_at(x, k, q) for k in 0..n]) for q in 0..4u64]
+        p.run_from(x, mut y, mut z)
+        p.run(mut x, mut z)
+        let error: f64 = 0.0
+        for k in 0..n {
+            for q in 0..4 {
+                error = error.maximum(batch_at(x, k, q).sub(want[q][k]).abs()).maximum(batch_at(y, k, q).sub(want[q][k]).abs())
+            }
+        }
+        assert error < 1e-15 * (n + 8).to_f64().sqrt() * 2.0 || "$n: $error" == ""
+    }
+}
+priv fn batch_at(x: [librosa.fft.V], k: u64, q: u64) -> librosa.Complex {
+    librosa.Complex.new(std.simd.f64x4.lane(x[k].re, q), std.simd.f64x4.lane(x[k].im, q))
+}
+
+test "Cosine transforms of a few coefficients agree with those of whole columns" {
+    let rng = std.rand.seeded(8)
+    for (few, n, cols) in [(1u64, 2u64, 4u64), (3, 7, 5), (5, 8, 16), (20, 128, 67), (13, 40, 131), (32, 33, 18), (20, 21, 64)] {
+        let x = librosa.Array.new([2, few, cols], [100.0 * (rng.unit() - 0.5) for _ in 0..2 * few * cols])
+        for norm in [librosa.signal.DctNorm.Backward, .Ortho, .Forward] {
+            let got = librosa.signal.idct(x, .{ norm, n: .Some(n), axis: 1 })?
+            assert got.shape.view_of() == [2, n, cols]
+            let size: f64 = 0.0
+            for v in got.data { size = size.maximum(v.abs()) }
+            for b in 0..2u64 {
+                for c in 0..cols {
+                    // A single line goes through a Fourier transform.
+                    let line = librosa.Array.from_vec([x.data[(b * few + k) * cols + c] for k in 0..few])
+                    let want = librosa.signal.idct(line, .{ norm, n: .Some(n) })?
+                    for i in 0..n { assert (got.data[(b * n + i) * cols + c] - want.data[i]).abs() < 2e-14 * size }
+                }
+            }
+        }
+    }
+}

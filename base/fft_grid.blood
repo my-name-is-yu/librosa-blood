@@ -1,0 +1,414 @@
+// Transforms of long signals with few trips through memory. A signal of `cols.n * rows.n` points is a matrix whose rows
+// follow each other in memory. First its columns are transformed and multiplied by powers of a root of unity, then its
+// rows, after which bin `k + cols.n * l` is in row `k` at column `l`. Inverse transforms go the other way. Nothing sorts
+// the bins, since whoever multiplies them can do so where they are.
+namespace librosa.fft
+
+/// The matrix between the two steps holds four rows side by side: point `j` of rows `4 g` to `4 g + 3` is `V` number
+/// `g * width + j`.
+priv struct Grid {
+    cols: Batch
+    rows: Batch
+    /// Bin `k` stands for the frequency `(k + 1 / per) / n`, where `per` is 1 or 4; 1 means a shift of 0.
+    per: u64
+    /// Powers of `exp(-2 pi i / (n per))`.
+    roots: Roots
+    /// `exp(-2 pi i j (k + shift) / n)` for `j < GRID_TILE` and the rows `k` in use, laid out like the matrix.
+    near: Vec<V>
+}
+
+/// How many columns of the matrix are visited at a time: a cache line full of samples.
+priv const GRID_TILE: u64 = 8
+/// Shorter transforms of real signals fit in the cache as they are.
+priv const GRID_FROM: u64 = 8192
+
+/// Tables for `cols` times `rows` points, of which the first `groups` groups of four rows are used.
+priv fn grid_new(cols: u64, rows: u64, per: u64, groups: u64) -> Grid {
+    let g = Grid { cols: Batch.new(cols), rows: Batch.new(rows), per, roots: roots_of(cols * rows * per), near: Vec.with_capacity(groups * GRID_TILE) }
+    for at in 0..groups { for j in 0..GRID_TILE { g.near.push(grid_powers(g, 4 * at, j)) } }
+    g
+}
+/// `exp(-2 pi i j (k + shift) / n)` for four rows from `k` on.
+priv fn grid_powers(g: Grid, k: u64, j: u64) -> V {
+    let (re, im): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
+    for q in 0..4 {
+        let z = power(g.roots, grid_place(g, k + q, j))
+        re[q] = z.re
+        im[q] = z.im
+    }
+    V { re: std.simd.f64x4.from_array(re), im: std.simd.f64x4.from_array(im) }
+}
+/// The power of the root that belongs to row `k` and column `j`.
+priv fn grid_place(g: Grid, k: u64, j: u64) -> u64 {
+    let shift = if g.per == 1 { 0 } else { 1 }
+    j * (g.per * k + shift) % (g.cols.n * g.rows.n * g.per)
+}
+/// Sets `far` to `exp(-2 pi i j (k + shift) / n)` for every row `k` in use, four at a time.
+priv fn grid_turn_to(g: Grid, j: u64, mut far: Vec<V>) {
+    far.clear()
+    let groups = g.near.len() / GRID_TILE
+    let steps = [grid_powers(g, 4 * i, j) for i in 0..std.num.min(groups, 16)]
+    // Each 16 groups differ from the first ones by a common factor.
+    while far.len() < groups {
+        let z = power(g.roots, j * g.per * 4 * far.len() % (g.cols.n * g.rows.n * g.per))
+        let by = V.splat(z.re, z.im)
+        for v in steps { far.push(v.mul(by)) }
+    }
+}
+
+/// Rows `a` to `d` become columns: element `q` of each goes to `V` number `q`.
+@inline(always)
+priv fn v_transposed(a: V, b: V, c: V, d: V) -> (V, V, V, V) {
+    let (p, q, r, s) = transposed(a.re, b.re, c.re, d.re)
+    let (t, u, v, w) = transposed(a.im, b.im, c.im, d.im)
+    (V { re: p, im: t }, V { re: q, im: u }, V { re: r, im: v }, V { re: s, im: w })
+}
+@inline(always)
+priv fn v_conj(a: V) -> V { V { re: a.re, im: -a.im } }
+
+/// Stores four columns, the first of which is number `j` of its tile and starts at `to`, for one group of rows.
+@inline(always)
+priv fn grid_put(a: V, b: V, c: V, d: V, near: [V], j: u64, far: V, mut to: [V]) {
+    let (p, q, r, s) = v_transposed(a, b, c, d)
+    to[j] = p.mul(near[j].mul(far))
+    to[j + 1] = q.mul(near[j + 1].mul(far))
+    to[j + 2] = r.mul(near[j + 2].mul(far))
+    to[j + 3] = s.mul(near[j + 3].mul(far))
+}
+/// The inverse of `grid_put`.
+@inline(always)
+priv fn grid_take(from: [V], near: [V], j: u64, far: V) -> (V, V, V, V) {
+    v_transposed(
+        from[j].mul(v_conj(near[j].mul(far))), from[j + 1].mul(v_conj(near[j + 1].mul(far))),
+        from[j + 2].mul(v_conj(near[j + 2].mul(far))), from[j + 3].mul(v_conj(near[j + 3].mul(far))),
+    )
+}
+
+/// Tables for autocorrelations of long signals.
+///
+/// The spectrum of `x[i] exp(-i pi i / 2n)` consists of `n` of the `2 n` bins that a real signal has with zeros up to
+/// length `2 n`, taken halfway between the usual frequencies, and the others are their conjugates. So one complex
+/// transform of `n` points finds a power spectrum in which lags below `n` do not wrap around, and since that is real,
+/// the way back takes half as much work.
+pub struct LongLags { n: u64, size: u64, len: u64, grid: Grid, turn: Vec<librosa.Complex> }
+
+/// Tables for the first `size` lags of signals of `len` samples; `.None` if the signals are too short for this to pay off.
+pub fn LongLags.new(len: u64, size: u64) -> Option<LongLags> {
+    // Lag `t` may only coincide with lag `2 n - t`.
+    let least = std.num.max(size, (len + size) / 2)
+    if size == 0 || least < GRID_FROM / 2 { return .None }
+    let (best, cost) = ((0u64, 0u64), std.f64.INFINITY)
+    let a: u64 = 16
+    while a <= 8192 && a <= least {
+        if is_batch_len(a) {
+            let b = (least + 8 * a - 1) / (8 * a) * 8
+            while !is_batch_len(b) { b += 8 }
+            let c = (a * b).to_f64() * (batch_cost(a) + batch_cost(b) + 1.0)
+            if b >= 16 && b <= 8192 && c < cost {
+                best = (a, b)
+                cost = c
+            }
+        }
+        a += 8
+    }
+    if best.0 == 0 { return .None }
+    let (a, b) = best
+    .Some(LongLags { n: a * b, size, len, grid: grid_new(a, b, 4, a / 4), turn: quarter_shift(a) })
+}
+
+/// Writes the first lags of `x` to `out`.
+pub fn LongLags.run(p: LongLags, x: [f64], mut out: [f64]) {
+    assert x.len() == p.len && out.len() == p.size
+    let (a, b) = (p.grid.cols.n, p.grid.rows.n)
+    let mid = Vec.filled<V>(p.n / 4, V.splat(0.0, 0.0))
+    p.columns(x, mut mid)
+    let (w, v, both) = (p.grid.rows.room(), p.grid.rows.room(), p.grid.rows.room())
+    let g: u64 = 0
+    while g < a / 4 {
+        let pair = g + 1 < a / 4
+        p.grid.rows.run_from(mid.view_of()[g * b..(g + 1) * b], mut w, mut v)
+        // The transform that goes back is the forward one with real and imaginary parts swapped.
+        let gain = 0.5 / p.n.to_f64()
+        lags_power(w, gain, false, mut both)
+        if pair {
+            p.grid.rows.run_from(mid.view_of()[(g + 1) * b..(g + 2) * b], mut w, mut v)
+            lags_power(w, gain, true, mut both)
+        }
+        p.grid.rows.run(mut both, mut v)
+        lags_part(both, mut mid.items.slice_mut(g * b, (g + (if pair { 2 } else { 1 })) * b))
+        g += 2
+    }
+    p.back(mid, mut out)
+}
+
+/// Transforms the columns of the shifted signal.
+@overflow(wrap)
+priv fn LongLags.columns(p: LongLags, x: [f64], mut mid: [V]) {
+    let (a, b) = (p.grid.cols.n, p.grid.rows.n)
+    let (w, v, far) = (p.grid.cols.room(), p.grid.cols.room(), Vec.with_capacity<V>(a / 4 + 16))
+    let j: u64 = 0
+    while j < b {
+        if j % GRID_TILE == 0 { grid_turn_to(p.grid, j, mut far) }
+        for k in 0..a {
+            let i = k * b + j
+            let (c, s) = (std.simd.f64x4.splat(p.turn[k].re), std.simd.f64x4.splat(p.turn[k].im))
+            let y = four_from(x, i)
+            // Samples from `n` on are a quarter of a turn behind.
+            w[k] = if i + p.n < p.len {
+                V { re: y, im: -four_from(x, i + p.n) }.mul(V { re: c, im: s })
+            } else { V { re: y * c, im: y * s } }
+        }
+        p.grid.cols.run(mut w, mut v)
+        for g in 0..a / 4 {
+            let r = w.view_of()[4 * g..4 * g + 4]
+            let (t, tile) = (g * b + j / GRID_TILE * GRID_TILE, g * GRID_TILE)
+            grid_put(r[0], r[1], r[2], r[3], p.grid.near.view_of()[tile..tile + GRID_TILE], j % GRID_TILE, far[g], mut mid[t..t + GRID_TILE])
+        }
+        j += 4
+    }
+}
+
+/// The four samples from `i` on, zero past the end.
+@inline(always)
+priv fn four_from(x: [f64], i: u64) -> simd<f64, 4> {
+    if i + 4 <= x.len() { std.simd.f64x4.load_slice(x, i) } else { few_from(x, i) }
+}
+@inline(never)
+priv fn few_from(x: [f64], i: u64) -> simd<f64, 4> {
+    let a: [f64; 4] = [0.0; 4]
+    for q in 0..4 { if i + q < x.len() { a[q] = x[i + q] } }
+    std.simd.f64x4.from_array(a)
+}
+
+/// Puts the squared magnitudes of `x` times `gain` in the imaginary parts of `out`, or in the real ones if they are the second.
+priv fn lags_power(x: [V], gain: f64, second: bool, mut out: [V]) {
+    let n = x.len()
+    let by = std.simd.f64x4.splat(gain)
+    for k in 0..n {
+        let z = x[k]
+        let power = std.simd.f64x4.fma(z.re, z.re, z.im * z.im) * by
+        out[k] = if second { V { re: power, im: out[k].im } } else { V { re: std.simd.f64x4.splat(0.0), im: power } }
+    }
+}
+
+/// Twice the transforms of the two sets of real rows that were transformed as one, for the lower half of the columns.
+/// The upper half are their conjugates.
+@overflow(wrap)
+priv fn lags_part(both: [V], mut mid: [V]) {
+    let n = both.len()
+    for j in 0..n / 2 + 4 {
+        // Swapped back.
+        let (y, z) = (both[j], both[if j == 0 { 0 } else { n - j }])
+        mid[j] = V { re: y.im + z.im, im: y.re - z.re }
+        if mid.len() > n { mid[n + j] = V { re: y.re + z.re, im: z.im - y.im } }
+    }
+}
+
+/// Transforms the columns back and writes the lags.
+@overflow(wrap)
+priv fn LongLags.back(p: LongLags, mid: [V], mut out: [f64]) {
+    let (a, b) = (p.grid.cols.n, p.grid.rows.n)
+    let (w, v, far) = (p.grid.cols.room(), p.grid.cols.room(), Vec.with_capacity<V>(a / 4 + 16))
+    let j: u64 = 0
+    while j <= b / 2 {
+        if j % GRID_TILE == 0 { grid_turn_to(p.grid, j, mut far) }
+        for g in 0..a / 4 {
+            let (t, tile) = (g * b + j / GRID_TILE * GRID_TILE, g * GRID_TILE)
+            let (c0, c1, c2, c3) = grid_take(mid[t..t + GRID_TILE], p.grid.near.view_of()[tile..tile + GRID_TILE], j % GRID_TILE, far[g])
+            let i = 4 * g
+            w[i] = V { re: c0.im, im: c0.re }
+            w[i + 1] = V { re: c1.im, im: c1.re }
+            w[i + 2] = V { re: c2.im, im: c2.re }
+            w[i + 3] = V { re: c3.im, im: c3.re }
+        }
+        p.grid.cols.run(mut w, mut v)
+        for k in 0..a {
+            let (i, y) = (k * b + j, w[k])
+            // `y` is swapped; undoing the shift gives lag `i` and, as the imaginary part, lag `n - i`.
+            let u = V { re: y.im, im: y.re }.mul(V { re: std.simd.f64x4.splat(p.turn[k].re), im: std.simd.f64x4.splat(-p.turn[k].im) })
+            if i + 4 <= p.size { std.simd.f64x4.store_slice(u.re, mut out, i) } else if i < p.size { few_to(u.re, mut out, i) }
+            let top = p.n - i
+            if top < p.size && top >= 3 { std.simd.f64x4.store_slice(turned(u.im), mut out, top - 3) } else if top < p.size + 3 {
+                few_down(u.im, mut out, top)
+            }
+        }
+        j += 4
+    }
+}
+/// Writes `v` from `at` on, as far as `out` goes.
+@inline(never)
+priv fn few_to(v: simd<f64, 4>, mut out: [f64], at: u64) {
+    for q in 0..4 { if at + q < out.len() { out[at + q] = std.simd.f64x4.lane(v, q) } }
+}
+/// Writes `v` from `top` down, where there is room.
+@inline(never)
+priv fn few_down(v: simd<f64, 4>, mut out: [f64], top: u64) {
+    for q in 0..4 { if q <= top && top - q < out.len() { out[top - q] = std.simd.f64x4.lane(v, q) } }
+}
+
+/// Tables for resampling a long real signal from `from` to `to` samples through its spectrum.
+///
+/// The two lengths share the factor `both`, the height of both matrices. Then a row holds the same frequencies in either,
+/// so it is transformed, cut or extended, and transformed back while it is in the cache. Of the rows, whose spectrum is
+/// that of real columns, only the lower half is needed.
+pub struct LongResample { from: u64, to: u64, there: Grid, back: Grid }
+
+/// `.None` if the lengths have no factor that makes this pay off.
+pub fn LongResample.new(from: u64, to: u64) -> Option<LongResample> {
+    if from + to < 2 * GRID_FROM { return .None }
+    let (best, cost) = (0u64, std.f64.INFINITY)
+    for c in 16..std.num.min(4096, std.num.min(from, to) / 8) + 1 {
+        if from % c != 0 || to % c != 0 || !is_batch_len(c) { continue }
+        let (a, b) = (from / c, to / c)
+        if std.num.max(a, b) > 8192 || !is_batch_len(a) || !is_batch_len(b) { continue }
+        let now = from.to_f64() * (batch_cost(c) + batch_cost(a)) + to.to_f64() * (batch_cost(c) + batch_cost(b))
+        if now < cost {
+            best = c
+            cost = now
+        }
+    }
+    if best == 0 { return .None }
+    // Rows 0 to `best / 2`, rounded up to a whole group.
+    let groups = best / 8 + 1
+    .Some(LongResample { from, to, there: grid_new(best, from / best, 1, groups), back: grid_new(best, to / best, 1, groups) })
+}
+
+/// Writes the resampled `x` to `out`.
+pub fn LongResample.run(p: LongResample, x: [f64], mut out: [f64]) {
+    assert x.len() == p.from && out.len() == p.to
+    let (a, b) = (p.there.rows.n, p.back.rows.n)
+    // Whole tiles.
+    let width = (std.num.max(a, b) + GRID_TILE - 1) / GRID_TILE * GRID_TILE
+    let groups = p.there.near.len() / GRID_TILE
+    let mid = Vec.filled<V>(groups * width, V.splat(0.0, 0.0))
+    p.columns(x, width, mut mid)
+    let (w, v) = (p.there.rows.room(), p.there.rows.room())
+    let (y, z) = (p.back.rows.room(), p.back.rows.room())
+    for g in 0..groups {
+        let row = mid.items.slice_mut(g * width, (g + 1) * width)
+        p.there.rows.run_from(row, mut w, mut v)
+        p.recut(w, 4 * g, mut y)
+        p.back.rows.run(mut y, mut z)
+        for j in 0..b { row[j] = y[j] }
+        // Columns share a transform with others of their tile, so there must be nothing behind the last one.
+        for j in b..(b + GRID_TILE - 1) / GRID_TILE * GRID_TILE { row[j] = V.splat(0.0, 0.0) }
+    }
+    p.write(mid, width, mut out)
+}
+
+/// Transforms the columns of `x`, eight at a time, as the real and imaginary parts of four.
+@overflow(wrap)
+priv fn LongResample.columns(p: LongResample, x: [f64], width: u64, mut mid: [V]) {
+    let (c, a, groups) = (p.there.cols.n, p.there.rows.n, p.there.near.len() / GRID_TILE)
+    let (w, v, far) = (p.there.cols.room(), p.there.cols.room(), Vec.with_capacity<V>(groups + 16))
+    let j: u64 = 0
+    while j < a {
+        for k in 0..c {
+            let row = x[k * a..(k + 1) * a]
+            w[k] = V { re: four_from(row, j), im: four_from(row, j + 4) }
+        }
+        p.there.cols.run(mut w, mut v)
+        grid_turn_to(p.there, j, mut far)
+        for g in 0..groups {
+            let ((a0, b0), (a1, b1)) = (real_parts(w, 4 * g), real_parts(w, 4 * g + 1))
+            let ((a2, b2), (a3, b3)) = (real_parts(w, 4 * g + 2), real_parts(w, 4 * g + 3))
+            let near = p.there.near.view_of()[g * GRID_TILE..(g + 1) * GRID_TILE]
+            let at = g * width + j
+            grid_put(a0, a1, a2, a3, near, 0, far[g], mut mid[at..at + GRID_TILE])
+            grid_put(b0, b1, b2, b3, near, 4, far[g], mut mid[at..at + GRID_TILE])
+        }
+        j += GRID_TILE
+    }
+}
+/// Twice bin `k` of the real and of the imaginary parts that were transformed as `w`.
+@overflow(wrap)
+@inline(always)
+priv fn real_parts(w: [V], k: u64) -> (V, V) {
+    let (y, z) = (w[k], w[if k == 0 { 0 } else { w.len() - k }])
+    (V { re: y.re + z.re, im: y.im - z.im }, V { re: y.im + z.im, im: z.re - y.re })
+}
+
+/// Turns four rows of the spectrum from `k` on into those of the other length, scaled, with real and imaginary parts swapped.
+priv fn LongResample.recut(p: LongResample, x: [V], k: u64, mut y: [V]) {
+    let (c, a, b) = (p.there.cols.n, p.there.rows.n, p.back.rows.n)
+    // Everything is twice too large.
+    let gain = 0.5 / p.from.to_f64()
+    let less = std.num.min(p.from, p.to)
+    // Column `j` holds the bins `f = k + q + j c` or, from the other end, `f - to`. Those with `2 |f| < less` stay.
+    let low = count_below(less, 2 * (k + 3), 2 * c)
+    let high = std.num.min(count_below(less + 2 * k, 2 * c, 2 * c), b)
+    let by = std.simd.f64x4.splat(gain)
+    for j in 0..low { y[j] = V { re: x[j].im * by, im: x[j].re * by } }
+    for i in 1..high + 1 { y[b - i] = V { re: x[a - i].im * by, im: x[a - i].re * by } }
+    for j in low..b - high {
+        let (re, im): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
+        for q in 0..4 {
+            let bin = k + q + j * c
+            let up = 2 * bin <= p.to
+            let size = if up { bin } else { p.to - bin }
+            if 2 * size > less { continue }
+            let from = x[if up { j } else { a - (b - j) }]
+            let (r, i) = (std.simd.f64x4.lane(from.re, q), std.simd.f64x4.lane(from.im, q))
+            // The bin at the lower Nyquist frequency stands for a pair on the other side.
+            let weight = if 2 * size < less || p.from == p.to { gain } else if p.to < p.from { 2.0 * gain } else { 0.5 * gain }
+            re[q] = weight * (if 2 * size == p.to { 0.0 } else { i })
+            im[q] = weight * r
+        }
+        y[j] = V { re: std.simd.f64x4.from_array(re), im: std.simd.f64x4.from_array(im) }
+    }
+}
+/// How many `i >= 0` satisfy `first + i step < limit`.
+priv fn count_below(limit: u64, first: u64, step: u64) -> u64 { if first >= limit { 0 } else { (limit - first - 1) / step + 1 } }
+
+/// Transforms the columns back and writes them to `out`.
+@overflow(wrap)
+priv fn LongResample.write(p: LongResample, mid: [V], width: u64, mut out: [f64]) {
+    let (c, b, groups) = (p.back.cols.n, p.back.rows.n, p.back.near.len() / GRID_TILE)
+    let (w, v, far) = (p.back.cols.room(), p.back.cols.room(), Vec.with_capacity<V>(groups + 16))
+    let half = c / 2 + 1
+    let j: u64 = 0
+    while j < b {
+        grid_turn_to(p.back, j, mut far)
+        for g in 0..groups {
+            let near = p.back.near.view_of()[g * GRID_TILE..(g + 1) * GRID_TILE]
+            let from = mid[g * width + j..g * width + j + GRID_TILE]
+            let (a0, a1, a2, a3) = grid_take_swapped(from, near, 0, far[g])
+            let (b0, b1, b2, b3) = grid_take_swapped(from, near, 4, far[g])
+            join_parts(a0, b0, 4 * g, half, mut w)
+            join_parts(a1, b1, 4 * g + 1, half, mut w)
+            join_parts(a2, b2, 4 * g + 2, half, mut w)
+            join_parts(a3, b3, 4 * g + 3, half, mut w)
+        }
+        p.back.cols.run(mut w, mut v)
+        for k in 0..c {
+            let z = w[k]
+            let at = k * b + j
+            if j + GRID_TILE <= b {
+                std.simd.f64x4.store_slice(z.im, mut out, at)
+                std.simd.f64x4.store_slice(z.re, mut out, at + 4)
+            } else {
+                few_to(z.im, mut out[..(k + 1) * b], at)
+                few_to(z.re, mut out[..(k + 1) * b], at + 4)
+            }
+        }
+        j += GRID_TILE
+    }
+}
+/// `grid_take` of numbers whose real and imaginary parts are swapped, which stay so.
+@inline(always)
+priv fn grid_take_swapped(from: [V], near: [V], j: u64, far: V) -> (V, V, V, V) {
+    // Swapping turns the product with a conjugate into one with the number itself.
+    v_transposed(
+        from[j].mul(near[j].mul(far)), from[j + 1].mul(near[j + 1].mul(far)),
+        from[j + 2].mul(near[j + 2].mul(far)), from[j + 3].mul(near[j + 3].mul(far)),
+    )
+}
+/// Sets bins `k < half` and `n - k` so that the inverse transform has that of `a` as its real part and that of `b` as its
+/// imaginary part. All have their real and imaginary parts swapped.
+@inline(always)
+priv fn join_parts(a: V, b: V, k: u64, half: u64, mut w: [V]) {
+    if k >= half { return }
+    // With (ai, ar) for `a` and (bi, br) for `b`, `a + i b` swapped is (ai + br, ar - bi).
+    w[k] = V { re: a.re + b.im, im: a.im - b.re }
+    if k > 0 { w[w.len() - k] = V { re: b.im - a.re, im: a.im + b.re } }
+}

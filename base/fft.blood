@@ -118,6 +118,12 @@ priv fn power(r: Roots, k: u64) -> librosa.Complex {
     librosa.Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
 }
 
+/// `exp(-pi i k / 2 n)` for `k <= n`, which moves the bins of a transform of `n` points by a quarter.
+pub fn quarter_shift(n: u64) -> Vec<librosa.Complex> {
+    let roots = roots_of(4 * n)
+    [power(roots, k) for k in 0..n + 1]
+}
+
 priv fn Plan.empty(n: u64) -> Plan {
     Plan { n, stages: [], tw_re: [], tw_im: [], inner: [], split: [], chirp: [], kernel: [] }
 }
@@ -185,11 +191,26 @@ priv fn stage_radices(n: u64) -> Vec<u64> {
         fours += 1
     }
     let out: Vec<u64> = []
-    // Long transforms gain from fewer passes, although their points are too many places apart for the cache.
-    let sixteens = if n > 65536 && fours > 0 { (fours - 1) / 2 } else { 0 }
-    // Radix 4 comes first, since the first pass is the hardest to vectorize for a single transform.
-    for _ in 0..fours - 2 * sixteens { out.push(4) }
-    for _ in 0..sixteens { out.push(16) }
+    if n > 65536 {
+        // Long transforms gain from fewer passes, although their points are too many places apart for the cache.
+        let sixteens = if fours > 0 { (fours - 1) / 2 } else { 0 }
+        for _ in 0..fours - 2 * sixteens { out.push(4) }
+        for _ in 0..sixteens { out.push(16) }
+    } else if fours > 0 {
+        // Radix 4 comes first, since the first pass is the hardest to vectorize for a single transform.
+        out.push(4)
+        let twos = 2 * fours - 2
+        if left % 2 == 0 {
+            left /= 2
+            twos += 1
+        }
+        while twos % 3 != 0 && twos > 1 {
+            out.push(4)
+            twos -= 2
+        }
+        for _ in 0..twos / 3 { out.push(8) }
+        if twos % 3 == 1 { out.push(2) }
+    }
     // Without a radix 4, a long first pass makes room for vectors in the next one.
     for radix in if fours > 0 { [2u64, 3, 5, 7, 11, 13] } else { [7u64, 5, 3, 2, 11, 13] } {
         while left % radix == 0 {
@@ -281,21 +302,7 @@ priv fn Plan.run(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>, mut re2: Vec<f64>,
     if p.inner.is_empty() {
         let s = lanes
         for g in p.stages {
-            let (wr, wi) = (p.tw_re.view_of()[g.tw..], p.tw_im.view_of()[g.tw..])
-            match g.radix {
-                2 | 3 | 5 | 7 if s == 1 => pass_first(g.radix, g.m, wr, wi, re, im, mut re2, mut im2)
-                4 => if s == 1 {
-                    pass4_first(g.m, wr, wi, re, im, mut re2, mut im2)
-                } else {
-                    pass4(g.m, s, s == lanes, wr, wi, re, im, mut re2, mut im2)
-                }
-                16 => pass16(g.m, s, wr, wi, re, im, mut re2, mut im2)
-                2 => pass2(g.m, s, wr, wi, re, im, mut re2, mut im2)
-                3 => pass3(g.m, s, wr, wi, re, im, mut re2, mut im2)
-                5 => pass5(g.m, s, wr, wi, re, im, mut re2, mut im2)
-                7 => pass7(g.m, s, wr, wi, re, im, mut re2, mut im2)
-                _ => pass_odd(g.radix, g.m, s, wr, wi, re, im, mut re2, mut im2)
-            }
+            p.pass(g, s, lanes, re, im, mut re2, mut im2)
             std.mem.swap(mut re, mut re2)
             std.mem.swap(mut im, mut im2)
             s *= g.radix
@@ -312,6 +319,27 @@ priv fn Plan.run(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>, mut re2: Vec<f64>,
     scale_lanes(p.kernel, mut re, mut im, lanes)
     p.inner[0].run(mut im, mut re, mut im2, mut re2, lanes)
     scale_lanes(p.chirp, mut re, mut im, lanes)
+}
+
+/// The pass `g` of `lanes` transforms, after ones that join `s / lanes` points in total.
+@inline
+priv fn Plan.pass(p: Plan, g: Stage, s: u64, lanes: u64, re: [f64], im: [f64], mut re2: [f64], mut im2: [f64]) {
+    let (wr, wi) = (p.tw_re.view_of()[g.tw..], p.tw_im.view_of()[g.tw..])
+    match g.radix {
+        2 | 3 | 5 | 7 if s == 1 => pass_first(g.radix, g.m, wr, wi, re, im, mut re2, mut im2)
+        4 => if s == 1 {
+            pass4_first(g.m, wr, wi, re, im, mut re2, mut im2)
+        } else {
+            pass4(g.m, s, s == lanes, wr, wi, re, im, mut re2, mut im2)
+        }
+        8 => pass8(g.m, s, wr, wi, re, im, mut re2, mut im2)
+        16 => pass16(g.m, s, wr, wi, re, im, mut re2, mut im2)
+        2 => pass2(g.m, s, wr, wi, re, im, mut re2, mut im2)
+        3 => pass3(g.m, s, wr, wi, re, im, mut re2, mut im2)
+        5 => pass5(g.m, s, wr, wi, re, im, mut re2, mut im2)
+        7 => pass7(g.m, s, wr, wi, re, im, mut re2, mut im2)
+        _ => pass_odd(g.radix, g.m, s, wr, wi, re, im, mut re2, mut im2)
+    }
 }
 
 /// Unnormalised forward transform, in place. `x` must hold `n` values.

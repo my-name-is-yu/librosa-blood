@@ -44,6 +44,11 @@ priv fn cosine_transform(x: librosa.Array, opts: DctOptions, kind: u64, inverse:
         .Forward => if inverse { 1.0 } else { 1.0 / period.to_f64() }
     }
     let root2 = 2.0f64.sqrt()
+    let along = librosa.util.axis_index(opts.axis, x.ndim())?
+    let few = std.num.min(n, have)
+    if kind == 3 && few <= DCT_FEW && few < n && librosa.shape_size(x.shape.view_of()[along + 1..]) >= DCT_LANES {
+        return dct_of_few(x, along, n, few, if ortho { scale * root2 } else { scale }, 2.0 * scale)
+    }
     // exp(-i pi k / 2n), or exp(-i pi (k + 1/4) / 2n) for type 4.
     let shift = if kind == 4 { 0.25 } else { 0.0 }
     let turn = [librosa.Complex.from_polar(1.0, -std.f64.PI * (k.to_f64() + shift) / (2 * n).to_f64()) for k in 0..n]
@@ -74,6 +79,80 @@ priv fn cosine_transform(x: librosa.Array, opts: DctOptions, kind: u64, inverse:
 }
 
 priv const DCT_LANES: u64 = 4
+
+/// Up to this many coefficients, adding up cosines takes fewer steps than a Fourier transform.
+priv const DCT_FEW: u64 = 32
+
+/// The transform of type 3 of length `n` along `axis`, of which only the first `few` inputs are not zero: the first times
+/// `gain0` and the others times `gain` are the weights of cosines, which are even or odd about the middle.
+priv fn dct_of_few(x: librosa.Array, axis: u64, n: u64, few: u64, gain0: f64, gain: f64) -> librosa.Array {
+    let lines = DctLines.new(x.shape, axis, n)
+    let half = (n + 1) / 2
+    // exp(-i pi m / 2n) for `m <= n`.
+    let turn = librosa.fft.quarter_shift(n)
+    let cosines: Vec<f64> = Vec.with_capacity(half * few)
+    for i in 0..half {
+        for k in 0..few {
+            let m = k * (2 * i + 1) % (4 * n)
+            let near = if m > 2 * n { 4 * n - m } else { m }
+            let c = if near > n { -turn[2 * n - near].re } else { turn[near].re }
+            cosines.push(c * (if k == 0 { gain0 } else { gain }))
+        }
+    }
+    let out = Vec.filled<f64>(lines.count * n, 0.0)
+    let inner = lines.inner
+    for b in 0..lines.count / inner {
+        let from = x.data.view_of()[b * lines.have * inner..(b + 1) * lines.have * inner]
+        dct_cosines(cosines, from, inner, few, n, mut out.slice_mut(b * n * inner, (b + 1) * n * inner))
+    }
+    librosa.Array.new(move lines.shape, move out)
+}
+
+/// One matrix of `dct_of_few`, whose columns are `inner >= 4` lines.
+@overflow(wrap)
+priv fn dct_cosines(cosines: [f64], x: [f64], inner: u64, few: u64, n: u64, mut out: [f64]) {
+    let first: u64 = 0
+    while first < inner {
+        // So many columns that their part of `x` stays in the nearest cache.
+        let last = std.num.min(first + 64, inner)
+        for i in 0..(n + 1) / 2 {
+            let (row, mirror) = (cosines[i * few..(i + 1) * few], n - 1 - i)
+            let c = first
+            while c + 16 <= last {
+                let none = std.simd.f64x4.splat(0.0)
+                let even: [simd<f64, 4>; 4] = [none; 4]
+                let odd: [simd<f64, 4>; 4] = [none; 4]
+                // Backwards, because the first coefficients tend to be the largest: little is rounded before they come in.
+                for back in 1..few + 1 {
+                    let k = few - back
+                    let (w, from) = (std.simd.f64x4.splat(row[k]), x[k * inner + c..k * inner + c + 16])
+                    if k % 2 == 0 {
+                        for v in 0..4 { even[v] = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(from, 4 * v), even[v]) }
+                    } else {
+                        for v in 0..4 { odd[v] = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(from, 4 * v), odd[v]) }
+                    }
+                }
+                for v in 0..4 { std.simd.f64x4.store_slice(even[v] - odd[v], mut out, mirror * inner + c + 4 * v) }
+                for v in 0..4 { std.simd.f64x4.store_slice(even[v] + odd[v], mut out, i * inner + c + 4 * v) }
+                c += 16
+            }
+            while c < last {
+                // The last four columns overlap with those before.
+                let at = std.num.min(c, inner - 4)
+                let (even, odd) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+                for back in 1..few + 1 {
+                    let k = few - back
+                    let (w, v) = (std.simd.f64x4.splat(row[k]), std.simd.f64x4.load_slice(x, k * inner + at))
+                    if k % 2 == 0 { even = std.simd.f64x4.fma(w, v, even) } else { odd = std.simd.f64x4.fma(w, v, odd) }
+                }
+                std.simd.f64x4.store_slice(even - odd, mut out, mirror * inner + at)
+                std.simd.f64x4.store_slice(even + odd, mut out, i * inner + at)
+                c += 4
+            }
+        }
+        first = last
+    }
+}
 
 /// Where the lines along one axis lie in an array and in its transform.
 priv struct DctLines {
