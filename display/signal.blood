@@ -31,6 +31,8 @@ pub struct WaveshowOptions {
     /// The colour of an inverted wave; the background's former colour by default.
     pub invert_color: Option<Color> = .None
     pub highlight: Option<Highlight> = .None
+    /// Which samples the envelope covers, one flag per sample. As in Python, samples drawn one by one all show.
+    pub mask: Option<Vec<bool>> = .None
 }
 
 /// Plots a signal of shape `(n,)`, or `(channels, n)` with the first channel above zero and the last below.
@@ -38,8 +40,17 @@ pub struct WaveshowOptions {
 /// samples, only the first channel shows.
 pub fn waveshow(mut ax: Axes, y: librosa.Array, options: WaveshowOptions = .{}) fails { librosa.Error } {
     let style = signal_time_style(options.axis)?
-    signal_wave(mut ax, y, options, .Plain, .None)?
+    signal_wave(mut ax, y, options, .Plain, signal_mask(options, y)?)?
     if options.transpose { ax.y.style = move style } else { ax.x.style = move style }
+}
+
+/// The flags of the first sample of every envelope frame.
+priv fn signal_mask(o: WaveshowOptions, y: librosa.Array) -> Option<Vec<bool>> fails { librosa.Error } {
+    let .Some(mask) = o.mask else { return .None }
+    librosa.util.valid_audio(y)?
+    if mask.len() != y.cols() { fail text_bad("mask has ${mask.len()} values for ${y.cols()} samples") }
+    let hop = std.num.max(1, y.cols() / std.num.max(1, o.max_points))
+    .Some([mask[i * hop] for i in 0..y.cols() / hop])
 }
 
 priv fn signal_time_style(kind: AxisType) -> AxisStyle fails { librosa.Error } { axis_style(kind)? }
@@ -139,6 +150,7 @@ pub fn wavef0(mut ax: Axes, y: librosa.Array, f0: [f64], options: Wavef0Options 
             let frames = y.cols() / hop
             let at = map.f0_at([o.offset + (i * hop).to_f64() / o.sr for i in 0..frames])?
             let mask = [f.is_finite() for f in at]
+            if signal_mask(plot, y)? is .Some(kept) { for i in 0..mask.len() { mask[i] = mask[i] && kept[i] } }
             let bent = WaveshowOptions { sr: o.sr, offset: o.offset, transpose: o.transpose, ..plot.clone() }
             signal_wave(mut ax, y, bent, .F0(move map), .Some(move mask))?
         }
@@ -217,7 +229,7 @@ pub fn waveloop(mut ax: Axes, y: librosa.Array, options: WaveloopOptions = .{}) 
     match o.method {
         .Waveshow(plot) => {
             let bent = WaveshowOptions { sr: o.sr, offset: o.offset, ..plot.clone() }
-            signal_wave(mut ax, scaled, bent, move map, .None)?
+            signal_wave(mut ax, scaled, bent, move map, signal_mask(bent, y)?)?
         }
         .Wavebars(plot) => {
             let bent = WavebarsOptions { sr: o.sr, offset: o.offset, ..plot.clone() }

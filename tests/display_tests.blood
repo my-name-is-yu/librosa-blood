@@ -523,6 +523,18 @@ test "figure text" {
     assert (try librosa.display.colorbar_db(mut fig.axes[0])) is .Err(librosa.Error.Parameter { .. })
 }
 
+test "masked waves" {
+    let y = librosa.Array.from_slice([1.0f64; 100])
+    let fig = librosa.display.Figure.new(.{ rows: 2 })?
+    librosa.display.waveshow(mut fig.axes[0], y, .{ max_points: 20 })?
+    librosa.display.waveshow(mut fig.axes[1], y, .{ max_points: 20, mask: .Some([i < 30 || i >= 60 for i in 0..100]) })?
+    let areas: Vec<u64> = []
+    for part in fig.to_svg()?.split("<path d=\"") { if std.text.count(part, "Z\" fill=") == 1 { areas.push(std.text.count(part, "Z")) } }
+    assert areas == [1, 2]
+    let short = librosa.display.WaveshowOptions { mask: .Some([true]) }
+    assert (try librosa.display.waveshow(mut fig.axes[0], y, short)) is .Err(librosa.Error.Parameter { .. })
+}
+
 test "loops" {
     provide { std.sys.Host } {
         let y = librosa.testkit.real("display/wave")?
