@@ -1,0 +1,124 @@
+namespace librosa.linalg
+
+/// Stands in for smaller products and zero denominators; scikit-learn's `EPSILON`.
+priv const MU_FLOOR: f64 = 1.1920928955078125e-7
+
+/// The exponent of the beta-divergence that `loss` names.
+priv fn mu_beta(loss: BetaLoss) -> f64 {
+    match loss {
+        .Frobenius => 2.0
+        .KullbackLeibler => 1.0
+        .ItakuraSaito => 0.0
+        .Beta(beta) => beta
+    }
+}
+
+/// Parts of an update that stay the same while the other factor does.
+priv struct MuTerms { numerator: Vec<f64>, gram: Vec<f64> }
+
+/// Alternates multiplicative updates of `w` and, when `update_h` is set, of `ht`. Returns the number of iterations.
+priv fn multiplicative_updates(
+    x: librosa.Array, mut w: librosa.Array, mut ht: librosa.Array, o: NmfOptions, update_h: bool
+) -> u64 {
+    let (m, n) = (x.shape[0].to_f64(), x.shape[1].to_f64())
+    let beta = mu_beta(o.beta_loss)
+    let xt = if update_h { x.transpose() } else { librosa.Array.zeros([0]) }
+    let start = beta_divergence(x, w, ht, beta)
+    let previous = start
+    let terms = MuTerms { numerator: [], gram: [] }
+    let alpha_h = o.alpha_h ?? o.alpha_w
+    for it in 1..=o.max_iter {
+        mu_update(x, mut w, ht, beta, n * o.alpha_w, o.l1_ratio, mut terms)
+        if beta < 1.0 { mu_clear(mut w.data) }
+        if update_h {
+            let other = MuTerms { numerator: [], gram: [] }
+            mu_update(xt, mut ht, w, beta, m * alpha_h, o.l1_ratio, mut other)
+            if beta <= 1.0 { mu_clear(mut ht.data) }
+            terms = MuTerms { numerator: [], gram: [] }
+        }
+        if o.tol > 0.0 && it % 10 == 0 {
+            let error = beta_divergence(x, w, ht, beta)
+            if (previous - error) / start < o.tol { return it }
+            previous = error
+        }
+    }
+    o.max_iter
+}
+
+priv fn mu_clear(mut xs: [f64]) { for v in mut xs { if v < std.f64.EPSILON { v = 0.0 } } }
+
+/// One multiplicative update of `w` towards `x = w @ ht.T`.
+priv fn mu_update(
+    x: librosa.Array, mut w: librosa.Array, ht: librosa.Array, beta: f64, penalty: f64, l1_ratio: f64, mut terms: MuTerms
+) {
+    let (rows, k, cols) = (w.shape[0], w.shape[1], ht.shape[0])
+    let below = Vec.filled<f64>(rows * k, 0.0)
+    if beta == 2.0 {
+        if terms.gram.is_empty() {
+            terms.gram = Vec.filled<f64>(k * k, 0.0)
+            gemm(k, k, cols, ht.data, 1, k, ht.data, mut terms.gram)
+            terms.numerator = Vec.filled<f64>(rows * k, 0.0)
+            gemm(rows, k, cols, x.data, cols, 1, ht.data, mut terms.numerator)
+        }
+        gemm(rows, k, k, w.data, k, 1, terms.gram, mut below)
+    } else {
+        let fit = mu_product(w, ht)
+        let ratio: Vec<f64> = Vec.with_capacity(fit.len())
+        for i in 0..fit.len() {
+            let p = if beta < 2.0 { MU_FLOOR.maximum(fit[i]) } else { fit[i] }
+            ratio.push(x.data[i] * (if beta == 1.0 { 1.0 / p } else if beta == 0.0 { 1.0 / (p * p) } else { p.pow(beta - 2.0) }))
+        }
+        terms.numerator = Vec.filled<f64>(rows * k, 0.0)
+        gemm(rows, k, cols, ratio, cols, 1, ht.data, mut terms.numerator)
+        if beta == 1.0 {
+            for j in 0..cols { axpy(1.0, ht.data.view_of()[j * k..(j + 1) * k], mut below.slice_mut(0, k)) }
+            for i in k..below.len() { below[i] = below[i - k] }
+        } else {
+            for p in mut fit { p = (if beta < 1.0 { MU_FLOOR.maximum(p) } else { p }).pow(beta - 1.0) }
+            gemm(rows, k, cols, fit, cols, 1, ht.data, mut below)
+        }
+    }
+    let (l1, l2) = (penalty * l1_ratio, penalty * (1.0 - l1_ratio))
+    // The exponent that keeps the loss from rising (Fevotte and Idier, 2011).
+    let gamma = if beta < 1.0 { 1.0 / (2.0 - beta) } else if beta > 2.0 { 1.0 / (beta - 1.0) } else { 1.0 }
+    for i in 0..rows * k {
+        let d = below[i] + l1 + l2 * w.data[i]
+        let step = terms.numerator[i] / (if d == 0.0 { MU_FLOOR } else { d })
+        w.data[i] *= if gamma == 1.0 { step } else { step.pow(gamma) }
+    }
+}
+
+/// The elements of `w @ ht.T`.
+priv fn mu_product(w: librosa.Array, ht: librosa.Array) -> Vec<f64> {
+    let (rows, k, cols) = (w.shape[0], w.shape[1], ht.shape[0])
+    let out = Vec.filled<f64>(rows * cols, 0.0)
+    gemm(rows, cols, k, w.data, k, 1, ht.transpose().data, mut out)
+    out
+}
+
+/// `sqrt(2 * d)` for the beta-divergence `d` of `x` from `w @ ht.T`: for `beta == 2` the Frobenius norm of the residual.
+priv fn beta_divergence(x: librosa.Array, w: librosa.Array, ht: librosa.Array, beta: f64) -> f64 {
+    let fit = mu_product(w, ht)
+    if beta == 2.0 {
+        axpy(-1.0, x.data, mut fit)
+        return dot(fit, fit).sqrt()
+    }
+    let acc = 0.0
+    for i in 0..fit.len() {
+        let (v, raw) = (x.data[i], fit[i])
+        let p = MU_FLOOR.maximum(raw)
+        let counts = v > MU_FLOOR
+        if beta == 1.0 {
+            acc += raw
+            if counts { acc += v * (v / p).ln() - v }
+        } else if beta == 0.0 {
+            acc -= 1.0
+            if counts { acc += v / p - (v / p).ln() }
+        } else {
+            acc += raw.pow(beta) * (beta - 1.0)
+            if counts { acc += v.pow(beta) - beta * v * p.pow(beta - 1.0) }
+        }
+    }
+    if beta != 1.0 && beta != 0.0 { acc /= beta * (beta - 1.0) }
+    (2.0 * acc.max(0.0)).sqrt()
+}
