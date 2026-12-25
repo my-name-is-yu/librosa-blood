@@ -451,3 +451,19 @@ test "interp1d refuses invalid input" {
     let wide = librosa.Array.zeros([4])
     assert (try librosa.util.interp1d([0.0, 1.0, 2.0], y, q, .{ fill_value: .Arrays { below: wide.clone(), above: move wide } })).is_err()
 }
+
+test "large products match the definition" {
+    // Sizes off the block and tile boundaries of the packed kernel, and a mostly zero factor that bypasses it.
+    let sizes: Vec<(u64, u64, u64)> = [(4, 4, 512), (5, 13, 300), (97, 25, 20), (193, 12, 257), (6, 8, 171), (101, 31, 258)]
+    for (m, n, k) in sizes {
+        for keep in [1u64, 7] {
+            let a = librosa.Array.new([m, k], Vec.from_fn(m * k) { i => if i % keep == 0 { (i * 7919 % 1009).to_f64() - 500.0 } else { 0.0 } })
+            let b = librosa.Array.new([k, n], Vec.from_fn(k * n) { i => (i * 6007 % 997).to_f64() - 400.0 })
+            let want = librosa.Array.zeros([m, n])
+            for i in 0..m { for p in 0..k { for j in 0..n { want.data[i * n + j] += a.data[i * k + p] * b.data[p * n + j] } } }
+            // Whole numbers, so the sums are exact.
+            assert librosa.linalg.matmul(a, b)? == want
+            assert librosa.linalg.matmul_tn(a.transpose(), b)? == want
+        }
+    }
+}

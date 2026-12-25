@@ -80,7 +80,7 @@ priv fn pow_int(x: f64, n: u64) -> f64 {
 pub fn savgol_filter(x: librosa.Array, window: u64, polyorder: u64, opts: SavgolOptions = .{}) -> librosa.Array fails { librosa.Error } {
     require_samples(x)?
     if polyorder >= window { fail bad_parameter("polyorder must be less than the window length") }
-    let n = x.shape[resolve_axis(x, opts.axis)?]
+    let n = x.shape[librosa.util.axis_index(opts.axis, x.ndim())?]
     let interp = opts.mode is .Interp
     if interp && window > n {
         fail bad_parameter("when mode='interp', the window length $window cannot exceed the $n samples of the axis")
@@ -107,11 +107,11 @@ pub fn savgol_filter(x: librosa.Array, window: u64, polyorder: u64, opts: Savgol
     }
     let ends = along(x, opts.axis, 2 * half) { line, mut out =>
         for i in 0..half {
-            out[i] = dot(line[0..window], edge.row(i))
-            out[half + i] = dot(line[n - window..n], edge.row(half + i))
+            out[i] = librosa.linalg.dot(line[0..window], edge.row(i))
+            out[half + i] = librosa.linalg.dot(line[n - window..n], edge.row(half + i))
         }
     }?
-    let ax = resolve_axis(x, opts.axis)?
+    let ax = librosa.util.axis_index(opts.axis, x.ndim())?
     let inner = librosa.shape_size(x.shape.view_of()[ax + 1..])
     for r in 0..y.data.len() / (n * inner) {
         for i in 0..half * inner {

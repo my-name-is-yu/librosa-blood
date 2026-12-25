@@ -57,8 +57,8 @@ pub struct SyncOptions {
     pub axis: i64 = -1,
 }
 
-/// Max, min and the mean, median and deviation of no elements are undefined; the last three give NaN.
-priv fn sync_real(xs: [f64], how: Aggregate) -> f64 fails { librosa.Error } {
+/// `xs` reduced to one value. Of no elements, max and min fail while mean, median and deviation are NaN.
+pub fn aggregate(xs: [f64], how: Aggregate) -> f64 fails { librosa.Error } {
     let n = xs.len().to_f64()
     match how {
         .Sum => sync_sum(xs)
@@ -86,7 +86,8 @@ priv fn sync_order(a: librosa.Complex, b: librosa.Complex) -> Ordering {
     if a.re == b.re { a.im.cmp(b.im) } else { a.re.cmp(b.re) }
 }
 
-priv fn sync_complex_lane(xs: [librosa.Complex], how: Aggregate) -> librosa.Complex fails { librosa.Error } {
+/// `aggregate` for complex numbers. Median, max and min order them by real part, then imaginary part.
+pub fn aggregate_complex(xs: [librosa.Complex], how: Aggregate) -> librosa.Complex fails { librosa.Error } {
     let n = xs.len()
     let sum = librosa.COMPLEX_ZERO
     for z in xs { sum = sum.add(z) }
@@ -152,7 +153,7 @@ pub fn sync(data: librosa.Array, idx: [u64], options: SyncOptions = .{}) -> libr
 pub fn sync_slices(
     data: librosa.Array, slices: [Slice], options: SyncOptions = .{}
 ) -> librosa.Array fails { librosa.Error } {
-    sync_with(data, slices, options.axis, { v => sync_real(v, options.aggregate)? })?
+    sync_with(data, slices, options.axis, { v => aggregate(v, options.aggregate)? })?
 }
 
 /// `sync` over explicit slices with a caller-supplied aggregate.
@@ -180,6 +181,6 @@ pub fn sync_slices_complex(
     let shape = axis_resized(data.shape, axis_index(options.axis, data.ndim())?, slices.len())
     let how = options.aggregate
     librosa.CArray.new(
-        move shape, sync_apply(data.data, l, slices, librosa.COMPLEX_ZERO, { v => sync_complex_lane(v, how)? })?
+        move shape, sync_apply(data.data, l, slices, librosa.COMPLEX_ZERO, { v => aggregate_complex(v, how)? })?
     )
 }

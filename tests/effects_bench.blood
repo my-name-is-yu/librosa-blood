@@ -43,3 +43,60 @@ pub fn bench_split(mut b: std.perf.Bencher) -> u64 {
     while b.step() { if (try librosa.effects.split(y)) is .Ok(r) { n = n.wrapping_add(r.len()) } }
     n
 }
+pub fn bench_hpss_signal(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.effects.hpss(y)) is .Ok(r) { n = n.wrapping_add(r.0.len()) } }
+    n
+}
+pub fn bench_time_stretch(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.effects.time_stretch(y, .{ rate: 1.3 })) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_pitch_shift(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    let options = librosa.effects.PitchShiftOptions { sr: 22050.0, n_steps: 2.0 }
+    while b.step() { if (try librosa.effects.pitch_shift(y, options)) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_tremolo(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.effects.tremolo(y, .{ sr: 22050.0 })) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+/// Two hundred intervals, moved to zero crossings.
+pub fn bench_remix(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let cuts: Vec<(u64, u64)> = [(i * 7919 % 600000, i * 7919 % 600000 + 3000) for i in 0u64..200]
+    let n: u64 = 0
+    while b.step() { if (try librosa.effects.remix(y, cuts)) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_preemphasis(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.effects.preemphasis(y)) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_deemphasis(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.effects.deemphasis(y)) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+/// Coordinate descent with sixteen components from given ones.
+pub fn bench_decompose(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(bench_signal()) else { return 0 }
+    let s = d.abs()
+    let start = librosa.Array.new([1025, 16], [1.0 + (i * 7919 % 1009).to_f64() / 1009.0 for i in 0u64..16400])
+    let options = librosa.decompose.DecomposeOptions {
+        components: .Some(move start), transformer: .Nmf(librosa.linalg.NmfOptions { max_iter: 20, tol: 0.0 }),
+    }
+    while b.step() { if (try librosa.decompose.decompose(s, options)) is .Ok(r) { n = n.wrapping_add(r.0.len()) } }
+    n
+}

@@ -63,27 +63,6 @@ priv fn per_line(y: librosa.Array, f: [f64] -> f64) -> librosa.Array {
 /// `zi` repeated to the shape `(.., 1)` for the lines of `y`.
 priv fn line_states(zi: librosa.Array, y: librosa.Array) -> librosa.Array fails { librosa.Error } {
     let shape = y.shape.clone()
-    let d = shape.len()
-    shape[d - 1] = 1
-    let extra = if zi.ndim() > d { d + 1 } else { d - zi.ndim() }
-    if extra > d { fail bad("zi has more axes than the signal") }
-    for k in extra..d {
-        if zi.shape[k - extra] != 1 && zi.shape[k - extra] != shape[k] {
-            fail bad("zi does not broadcast to one value for each channel")
-        }
-    }
-    let out: Vec<f64> = Vec.with_capacity(librosa.shape_size(shape))
-    for line in 0..librosa.shape_size(shape) {
-        let rest = line
-        let stride: u64 = 1
-        let at: u64 = 0
-        for back in 1..=d - extra {
-            let size = zi.shape[zi.ndim() - back]
-            if size > 1 { at += rest % shape[d - back] * stride }
-            stride *= size
-            rest /= shape[d - back]
-        }
-        out.push(zi.data[at])
-    }
-    librosa.Array.new(move shape, move out)
+    shape[shape.len() - 1] = 1
+    librosa.util.broadcast_to(zi, shape)?
 }

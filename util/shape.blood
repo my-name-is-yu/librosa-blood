@@ -99,6 +99,14 @@ pub fn pad(
     x: librosa.Array, before: u64, after: u64, options: PadOptions = .{}
 ) -> librosa.Array fails { librosa.Error } {
     let l = lanes(x.shape, options.axis)?
+    if options.mode == .Constant && l.inner == 1 {
+        let wide = before + l.n + after
+        let data = Vec.filled<f64>(l.outer * wide, options.constant_value)
+        for o in 0..l.outer {
+            let _ = std.slice.copy_from(mut data.slice_mut(o * wide + before, o * wide + before + l.n), x.data.view_of()[o * l.n..(o + 1) * l.n])
+        }
+        return librosa.Array.new(axis_resized(x.shape, axis_index(options.axis, x.ndim())?, wide), move data)
+    }
     let index = pad_indices(l.n, before, after, options.mode)?
     let shape = axis_resized(x.shape, axis_index(options.axis, x.ndim())?, index.len())
     let out = librosa.Array.new(move shape, axis_select(x.data, l, index, options.constant_value))

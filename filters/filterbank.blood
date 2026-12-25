@@ -20,7 +20,7 @@ priv fn bin_freqs(b: Bins) -> Vec<f64> fails { librosa.Error } {
 
 priv fn fft_freqs(sr: f64, n_fft: u64) -> Vec<f64> fails { librosa.Error } {
     if n_fft == 0 { fail bad("n_fft must be positive") }
-    [k.to_f64() * (sr / n_fft.to_f64()) for k in 0..1 + n_fft / 2]
+    librosa.fft_frequencies(.{ sr, n_fft })
 }
 
 @derive(Copy)
@@ -35,30 +35,15 @@ pub struct MelOptions {
     pub norm: Norm = .Slaney
 }
 
-priv const MEL_HZ: f64 = 66.66666666666667
-priv const MEL_LOG_HZ: f64 = 1000.0
-/// `ln(6.4) / 27`.
-priv const MEL_LOG_STEP: f64 = 0.06875177742094912
-
-priv fn hz_to_mel(f: f64, htk: bool) -> f64 {
-    if htk { return 2595.0 * (1.0 + f / 700.0).log10() }
-    if f >= MEL_LOG_HZ { MEL_LOG_HZ / MEL_HZ + (f / MEL_LOG_HZ).ln() / MEL_LOG_STEP } else { f / MEL_HZ }
-}
-priv fn mel_to_hz(m: f64, htk: bool) -> f64 {
-    if htk { return 700.0 * (10.0f64.pow(m / 2595.0) - 1.0) }
-    let knee = MEL_LOG_HZ / MEL_HZ
-    if m >= knee { MEL_LOG_HZ * (MEL_LOG_STEP * (m - knee)).exp() } else { MEL_HZ * m }
-}
-
 /// The `(n_mels, 1 + n_fft / 2)` matrix that turns FFT bins into mel bands. Bands narrower than a bin
 /// come out empty; unlike Python this gives no warning.
 pub fn mel(sr: f64, n_fft: u64, options: MelOptions = .{}) -> librosa.Array fails { librosa.Error } {
     let bins = fft_freqs(sr, n_fft)?
     let n = options.n_mels
-    let lo = hz_to_mel(options.fmin, options.htk)
-    let hi = hz_to_mel(options.fmax ?? sr / 2.0, options.htk)
+    let lo = librosa.hz_to_mel(options.fmin, options.htk)
+    let hi = librosa.hz_to_mel(options.fmax ?? sr / 2.0, options.htk)
     let step = (hi - lo) / (n + 1).to_f64()
-    let edges = [mel_to_hz(if k == n + 1 { hi } else { k.to_f64() * step + lo }, options.htk) for k in 0..n + 2]
+    let edges = [librosa.mel_to_hz(if k == n + 1 { hi } else { k.to_f64() * step + lo }, options.htk) for k in 0..n + 2]
     let out = triangles(edges, bins)
     match options.norm {
         .None => {}

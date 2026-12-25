@@ -89,31 +89,10 @@ pub fn split(y: librosa.Array, options: TrimOptions = .{}) -> Vec<(u64, u64)> fa
 /// Which frames of the zero-padded signal, centred on multiples of the hop length, are not silent. Python measures
 /// them in single precision.
 priv fn non_silent(y: librosa.Array, o: TrimOptions) -> Vec<bool> fails { librosa.Error } {
-    librosa.util.valid_audio(y)?
-    let (n, size, hop) = (y.cols(), o.frame_length, o.hop_length)
-    let limit: u64 = 1 << 40
-    if size == 0 || size > limit { fail bad("frame_length=$size must be a positive integer") }
-    if hop == 0 || hop > limit { fail bad("hop_length=$hop must be a positive integer") }
-    let half = size / 2
-    if n + 2 * half < size { fail bad("the signal is too short for frame_length=$size") }
-    let frames = 1 + (n + 2 * half - size) / hop
+    let rms = librosa.feature.rms(.Audio(y), .{ frame_length: o.frame_length, hop_length: o.hop_length })?
     let shape = y.shape.clone()
-    shape[shape.len() - 1] = frames
-    let rms: Vec<f64> = Vec.with_capacity(librosa.shape_size(shape))
-    for r in 0..librosa.shape_size(shape.view_of()[..shape.len() - 1]) {
-        let row = y.row(r)
-        for t in 0..frames {
-            let at = t * hop
-            let from = std.num.min(if at < half { 0 } else { at - half }, n)
-            let to = std.num.max(from, std.num.min(if at + size < half { 0 } else { at + size - half }, n))
-            rms.push((librosa.linalg.dot(row[from..to], row[from..to]) / size.to_f64()).sqrt())
-        }
-    }
-    let db = librosa.amplitude_to_db(librosa.Array.new(move shape, move rms), .{ ref: o.ref, top_db: .None })?
-    while db.ndim() > 1 {
-        let whole = librosa.util.Slice { start: 0, end: db.shape[0] }
-        let level = librosa.util.sync_slices(db, [whole], .{ aggregate: o.aggregate, axis: 0 })?
-        db = level.reshape(db.shape.view_of()[1..].to_vec())
-    }
+    shape[shape.len() - 1] = rms.cols()
+    let db = librosa.amplitude_to_db(rms.reshape(move shape), .{ ref: o.ref, top_db: .None })?
+    while db.ndim() > 1 { db = librosa.util.reduce_axis(db, 0, { v => librosa.util.aggregate(v, o.aggregate)? })? }
     [v > -o.top_db for v in db.data]
 }

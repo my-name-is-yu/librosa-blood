@@ -73,10 +73,7 @@ pub fn interp1d_complex(x: [f64], y: librosa.CArray, x_new: librosa.Array, optio
 
 priv fn interp_axis(axis: i64, shape: [u64], n: u64) -> u64 fails { librosa.Error } {
     if n == 0 { fail interp_bad("x must contain at least 1 element") }
-    let nd = shape.len().to_i64()
-    if nd == 0 { fail interp_bad("y must have at least 1 dimension") }
-    if axis < 0 - nd || axis >= nd { fail interp_bad("axis=$axis is out of bounds for ndim=$nd") }
-    let k = (if axis < 0 { axis + nd } else { axis }).to_u64()
+    let k = axis_index(axis, shape.len())?
     if shape[k] != n { fail interp_bad("len(x)=$n does not match y.shape[$k]=${shape[k]}") }
     k
 }
@@ -230,10 +227,10 @@ priv fn interp_fill(
         if interp_less(v, lo) { lo = v }
         if interp_less(hi, v) { hi = v }
     } }
-    if o.fill_value is .Arrays { below, above } {
-        if !interp_broadcasts(below.shape, shape) || !interp_broadcasts(above.shape, shape) {
-            fail interp_bad("fill values do not broadcast to the output shape")
-        }
+    let (low, high) = if o.fill_value is .Arrays { below, above } {
+        (broadcast_to(below, shape)?.data, broadcast_to(above, shape)?.data)
+    } else {
+        (Vec.new<f64>(), Vec.new<f64>())
     }
     let inner = parts * librosa.shape_size(shape[axis + x_new.shape.len()..])
     if out.is_empty() { return }
@@ -252,9 +249,7 @@ priv fn interp_fill(
                     match o.fill_value {
                         .Constant(c) => { value = c }
                         .Pair { below, above } => { value = if under { below } else { above } }
-                        .Arrays { below, above } => {
-                            value = if under { interp_broadcast_at(below, shape, at / parts) } else { interp_broadcast_at(above, shape, at / parts) }
-                        }
+                        .Arrays { .. } => { value = if under { low[at / parts] } else { high[at / parts] } }
                         .Extrapolate => {}
                     }
                 }
@@ -262,22 +257,4 @@ priv fn interp_fill(
             }
         }
     }
-}
-priv fn interp_broadcasts(from: [u64], to: [u64]) -> bool {
-    if from.len() > to.len() { return false }
-    let skip = to.len() - from.len()
-    for i in 0..from.len() { if from[i] != 1 && from[i] != to[skip + i] { return false } }
-    true
-}
-/// The element of `a` that lands on flat position `at` of an array of `shape`.
-priv fn interp_broadcast_at(a: librosa.Array, shape: [u64], at: u64) -> f64 {
-    let (rest, stride, pos) = (at, 1u64, 0u64)
-    for step in 0..a.shape.len() {
-        let size = a.shape[a.shape.len() - 1 - step]
-        let i = rest % shape[shape.len() - 1 - step]
-        rest /= shape[shape.len() - 1 - step]
-        if size != 1 { pos += i * stride }
-        stride *= size
-    }
-    a.data[pos]
 }

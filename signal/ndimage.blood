@@ -30,7 +30,7 @@ priv fn windowed(x: librosa.Array, size: u64, op: WindowOp, opts: FilterOptions)
     if opts.origin < -centre || opts.origin >= size.to_i64() - centre { fail bad_parameter("invalid filter origin ${opts.origin}") }
     let before = centre + opts.origin
     require_samples(x)?
-    let n = x.shape[resolve_axis(x, opts.axis)?]
+    let n = x.shape[librosa.util.axis_index(opts.axis, x.ndim())?]
     // Output `i` sees `ext[i..i + size]`.
     let ext = Vec.filled<f64>(n + size - 1, 0.0)
     along(x, opts.axis, n) { line, mut out =>
@@ -39,7 +39,7 @@ priv fn windowed(x: librosa.Array, size: u64, op: WindowOp, opts: FilterOptions)
             .Rank(rank) => rank_line(ext, size, rank, mut out)
             .Extreme(sign) => extreme_line(ext, size, sign, mut out)
             .Mean => mean_line(ext, size, mut out)
-            .Weights(w) => { for i in 0..n { out[i] = dot(ext[i..i + size], w) } }
+            .Weights(w) => { for i in 0..n { out[i] = librosa.linalg.dot(ext[i..i + size], w) } }
         }
     }?
 }
@@ -305,7 +305,7 @@ priv fn quintic_outer(d: f64) -> f64 { d * d * d * d * d / 120.0 }
 /// Marks with 1 the elements strictly greater than both neighbours along `axis`, the peaks that
 /// `scipy.signal.argrelmax` lists; the ends never qualify.
 pub fn relative_maxima(x: librosa.Array, axis: i64 = -1) -> librosa.Array fails { librosa.Error } {
-    let n = x.shape[resolve_axis(x, axis)?]
+    let n = x.shape[librosa.util.axis_index(axis, x.ndim())?]
     along(x, axis, n) { line, mut out =>
         for i in 1..std.num.max(n, 2) - 1 {
             if line[i] > line[i - 1] && line[i] > line[i + 1] { out[i] = 1.0 }

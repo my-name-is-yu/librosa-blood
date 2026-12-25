@@ -62,18 +62,10 @@ priv fn extend_line(x: [f64], before: u64, mode: Boundary, cval: f64, mut out: [
     }
 }
 
-/// Resolves a NumPy axis number, where negative numbers count from the end.
-priv fn resolve_axis(x: librosa.Array, axis: i64) -> u64 fails { librosa.Error } {
-    let d = x.shape.len().to_i64()
-    let a = if axis < 0 { axis + d } else { axis }
-    if a < 0 || a >= d { fail bad_parameter("axis=$axis is out of bounds for an array of $d dimensions") }
-    a.to_u64()
-}
-
 /// Calls `f(line, out)` for every line of `x` along `axis`, where `out` holds `n_out` samples
 /// that become the matching line of the result.
 pub fn along(x: librosa.Array, axis: i64, n_out: u64, f: ([f64], mut [f64]) -> () from {}) -> librosa.Array fails { librosa.Error } {
-    let ax = resolve_axis(x, axis)?
+    let ax = librosa.util.axis_index(axis, x.ndim())?
     let n = x.shape[ax]
     let inner = librosa.shape_size(x.shape.view_of()[ax + 1..])
     let outer = librosa.shape_size(x.shape.view_of()[..ax])
@@ -105,24 +97,8 @@ priv fn require_samples(x: librosa.Array) fails { librosa.Error } {
     if x.shape.is_empty() || x.data.is_empty() { fail bad_parameter("the input has no samples") }
 }
 
-priv fn dot(a: [f64], b: [f64]) -> f64 {
-    let n = a.len()
-    let wide = n / 8 * 8
-    let s = std.simd.f64x4.splat(0.0)
-    let t = std.simd.f64x4.splat(0.0)
-    let i: u64 = 0
-    while i < wide {
-        s = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), s)
-        t = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 4), std.simd.f64x4.load_slice(b, i + 4), t)
-        i += 8
-    }
-    let acc = std.simd.f64x4.reduce_add(s + t)
-    for k in wide..n { acc += a[k] * b[k] }
-    acc
-}
-
 /// `sin(pi x) / (pi x)`.
-priv fn sinc(x: f64) -> f64 {
+pub fn sinc(x: f64) -> f64 {
     if x == 0.0 { return 1.0 }
     let p = std.f64.PI * x
     p.sin() / p
@@ -136,6 +112,8 @@ priv fn asinh(x: f64) -> f64 {
     let a = x.abs()
     (a + a * a / (1.0 + (1.0 + a * a).sqrt())).log1p().copysign(x)
 }
+/// The modified Bessel function of the first kind and order zero.
+pub fn bessel_i0(x: f64) -> f64 { bessel_i0_of(x * x / 4.0) }
 /// The Bessel function `I0(2 sqrt(q))`, summed from its power series.
 priv fn bessel_i0_of(q: f64) -> f64 {
     let term: f64 = 1.0
