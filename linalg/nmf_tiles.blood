@@ -1,0 +1,462 @@
+// Kernel: rows_times, cols_times and add_gram multiply small tiles in f64x4 lanes.
+// Reference: tests/linalg_tests.blood#ref_product
+// Test: tests/linalg_tests.blood#nmf on strips matches plain updates for every remainder of the tile sizes
+namespace librosa.linalg
+
+/// Rows of the data, and samples of a factor, that lie side by side.
+priv const STRIP: u64 = 12
+/// Strips that `sweep` handles together, so that they stay in the second-level cache between its two products.
+priv const SWEEP_STRIPS: u64 = 8
+/// Parts of a strip that `rows_times` and `cols_times` combine with all components at a time, for the first-level cache.
+priv const ROWS_PARTS: u64 = 11
+priv const COLS_PARTS: u64 = 3
+
+/// `STRIP x STRIP` elements. They start at a cache line, which spares half of all vector loads from crossing two.
+@align(64)
+@derive(Copy)
+priv struct Part { v: [f64; 144] }
+
+priv fn Part.zero() -> Part { Part { v: [0.0f64; 144] } }
+
+/// A matrix in strips of `STRIP` rows, each in parts of `STRIP` columns, stored column by column. The last strip and the
+/// last part of each strip are filled up with zeros.
+///
+/// One such copy serves the products with both factors of `nmf`. A factor with `n` samples, which are rows or columns
+/// of the data and filled up like them, and `k` components, filled up to `pad_components(k)`, comes in two forms:
+/// - as lanes: for each strip of samples, `STRIP` values of the first component, then of the second and so on;
+/// - as panels: groups of 12 or 8 components (`panel_width`) with a part for each strip of samples, which holds one
+///   sample after the other. Parts of a group of 8 are not used to the end.
+priv struct Strips {
+    rows: u64
+    cols: u64
+    /// The number of strips, and of parts in each.
+    high: u64
+    wide: u64
+    data: Vec<Part>
+}
+
+priv fn strips_of(n: u64) -> u64 { (n + STRIP - 1) / STRIP }
+priv fn pad_components(k: u64) -> u64 { std.num.max((k + 3) / 4 * 4, 8) }
+
+/// The width of the next panel when `left` components are left.
+@inline
+priv fn panel_width(left: u64) -> u64 { if left == 8 || left == 16 { 8 } else { 12 } }
+/// Two groups of 8 stand for one of 12 and one of 4.
+priv fn panel_count(kk: u64) -> u64 { (kk + STRIP - 1) / STRIP }
+
+priv fn zero_panels(kk: u64, strips: u64) -> Vec<Part> { Vec.filled(panel_count(kk) * strips, Part.zero()) }
+priv fn zero_lanes(kk: u64, strips: u64) -> Vec<f64> { Vec.filled<f64>(kk * strips * STRIP, 0.0) }
+priv fn clear(mut parts: [Part]) { for p in mut parts { p = Part.zero() } }
+
+/// Packs `a`, or its transpose when `flipped` is set.
+priv fn pack_data(a: librosa.Array, flipped: bool) -> Strips {
+    let (rows, cols) = if flipped { (a.shape[1], a.shape[0]) } else { (a.shape[0], a.shape[1]) }
+    let (high, wide) = (strips_of(rows), strips_of(cols))
+    let data: Vec<Part> = Vec.with_capacity(high * wide)
+    let (all, line) = (a.data.view_of(), a.shape[1])
+    for s in 0..high {
+        for p in 0..wide {
+            let part = Part.zero()
+            let (top, left) = (s * STRIP, p * STRIP)
+            let full = top + STRIP <= rows && left + STRIP <= cols
+            if full && flipped {
+                for j in 0..STRIP {
+                    let from = all[(left + j) * line + top..(left + j) * line + top + STRIP]
+                    for g in 0..3u64 { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(from, 4 * g), mut part.v, j * STRIP + 4 * g) }
+                }
+            } else if full {
+                for g in 0..3u64 {
+                    let at = (top + 4 * g) * line + left
+                    let (r0, r1) = (all[at..at + STRIP], all[at + line..at + line + STRIP])
+                    let (r2, r3) = (all[at + 2 * line..at + 2 * line + STRIP], all[at + 3 * line..at + 3 * line + STRIP])
+                    for j in 0..STRIP {
+                        std.simd.f64x4.store_slice(std.simd.f64x4.from_array([r0[j], r1[j], r2[j], r3[j]]), mut part.v, j * STRIP + 4 * g)
+                    }
+                }
+            } else {
+                for i in top..std.num.min(top + STRIP, rows) {
+                    for j in left..std.num.min(left + STRIP, cols) {
+                        part.v[(j - left) * STRIP + i - top] = all[if flipped { j * line + i } else { i * line + j }]
+                    }
+                }
+            }
+            data.push(part)
+        }
+    }
+    Strips { rows, cols, high, wide, data: move data }
+}
+
+/// The lanes of the factor whose components are the rows of `a`.
+priv fn lanes_of(a: librosa.Array) -> Vec<f64> {
+    let (k, n) = (a.shape[0], a.shape[1])
+    let kk = pad_components(k)
+    let out = zero_lanes(kk, strips_of(n))
+    for c in 0..k {
+        let row = a.row(c)
+        for s in 0..strips_of(n) {
+            let (from, to) = (row[s * STRIP..std.num.min((s + 1) * STRIP, n)], (s * kk + c) * STRIP)
+            for i in 0..from.len() { out[to + i] = from[i] }
+        }
+    }
+    out
+}
+
+/// The first `k` components and `n` samples of `lanes`, one component per row.
+priv fn from_lanes(lanes: [f64], k: u64, n: u64) -> librosa.Array {
+    let kk = pad_components(k)
+    let out: Vec<f64> = Vec.with_capacity(k * n)
+    for c in 0..k {
+        for s in 0..strips_of(n) {
+            let from = (s * kk + c) * STRIP
+            for v in lanes[from..from + std.num.min(STRIP, n - s * STRIP)] { out.push(v) }
+        }
+    }
+    librosa.Array.new([k, n], move out)
+}
+
+/// The panels of the factor whose components are the rows of `a`.
+priv fn panels_of(a: librosa.Array) -> Vec<Part> {
+    let (kk, strips) = (pad_components(a.shape[0]), strips_of(a.shape[1]))
+    let out = zero_panels(kk, strips)
+    spread(kk, strips, lanes_of(a), mut out)
+    out
+}
+
+/// The first `k` components and `n` samples of `panels`, one component per row.
+priv fn from_panels(panels: [Part], k: u64, n: u64) -> librosa.Array {
+    let (kk, strips) = (pad_components(k), strips_of(n))
+    let lanes = zero_lanes(kk, strips)
+    let size = kk * STRIP
+    for s in 0..strips { unspread(kk, strips, s, panels, mut lanes.slice_mut(s * size, (s + 1) * size)) }
+    from_lanes(lanes, k, n)
+}
+
+/// Writes the `lanes` of `strips` strips of samples as panels.
+priv fn spread(kk: u64, strips: u64, lanes: [f64], mut out: [Part]) {
+    for s in 0..strips {
+        let (from, panel): (u64, u64) = (0, 0)
+        while from < kk {
+            let width = panel_width(kk - from)
+            let part = Part.zero()
+            let c: u64 = 0
+            while c < width {
+                let u = lanes[(s * kk + from + c) * STRIP..(s * kk + from + c + 4) * STRIP]
+                for i in 0..STRIP {
+                    let four = std.simd.f64x4.from_array([u[i], u[STRIP + i], u[2 * STRIP + i], u[3 * STRIP + i]])
+                    std.simd.f64x4.store_slice(four, mut part.v, i * width + c)
+                }
+                c += 4
+            }
+            out[panel * strips + s] = part
+            from += width
+            panel += 1
+        }
+    }
+}
+
+/// The lanes of strip `s` of panels of `strips` strips: undoes `spread`.
+priv fn unspread(kk: u64, strips: u64, s: u64, from: [Part], mut lanes: [f64]) {
+    let (left, panel): (u64, u64) = (0, 0)
+    while left < kk {
+        let width = panel_width(kk - left)
+        let u = from[panel * strips + s].v[..STRIP * width]
+        for c in 0..width {
+            for g in 0..3u64 {
+                let i = 4 * g * width + c
+                let four = std.simd.f64x4.from_array([u[i], u[i + width], u[i + 2 * width], u[i + 3 * width]])
+                std.simd.f64x4.store_slice(four, mut lanes, (left + c) * STRIP + 4 * g)
+            }
+        }
+        left += width
+        panel += 1
+    }
+}
+
+/// `out = x[first..end] @ h.T` as lanes, for some strips of `x` and the panels `h` of `k` components.
+priv fn rows_times(x: Strips, first: u64, end: u64, k: u64, h: [Part], mut out: [f64]) {
+    for v in mut out { v = 0.0 }
+    let kk = pad_components(k)
+    let from: u64 = 0
+    while from < x.wide {
+        let to = std.num.min(from + ROWS_PARTS, x.wide)
+        for s in first..end {
+            let strip = x.data.view_of()[s * x.wide + from..s * x.wide + to]
+            let (left, panel): (u64, u64) = (0, 0)
+            while left < kk {
+                let width = panel_width(kk - left)
+                let other = h[panel * x.wide + from..panel * x.wide + to]
+                let (c, end) = (left, std.num.min(left + width, k))
+                while c < end {
+                    let at = ((s - first) * kk + c) * STRIP
+                    // Fours and threes together leave out most of the components that only fill up the panel.
+                    let rest = end - c
+                    if rest <= 3 || rest == 5 || rest == 6 || rest == 9 {
+                        if width == 12 { rows_of_3(other, 12, c - left, strip, mut out[at..at + 36]) } else {
+                            rows_of_3(other, 8, c - left, strip, mut out[at..at + 36])
+                        }
+                        c += 3
+                    } else {
+                        if width == 12 { rows_of_4(other, 12, c - left, strip, mut out[at..at + 48]) } else {
+                            rows_of_4(other, 8, c - left, strip, mut out[at..at + 48])
+                        }
+                        c += 4
+                    }
+                }
+                left += width
+                panel += 1
+            }
+        }
+        from = to
+    }
+}
+
+/// `out += w.T @ x[first..end]` as panels, for some strips of `x` and the panels `w` of their rows.
+priv fn cols_times(x: Strips, first: u64, end: u64, kk: u64, w: [Part], mut out: [Part]) {
+    let (data, strips) = (x.data.view_of()[first * x.wide..end * x.wide], end - first)
+    let from: u64 = 0
+    while from < x.wide {
+        let to = std.num.min(from + COLS_PARTS, x.wide)
+        let (left, panel): (u64, u64) = (0, 0)
+        while left < kk {
+            let width = panel_width(kk - left)
+            let other = w[panel * strips..(panel + 1) * strips]
+            for p in from..to {
+                if width == 12 {
+                    for q in 0..3u64 { cols_by_12(data, p, x.wide, q * 48, other, mut out[panel * x.wide + p].v[q * 48..q * 48 + 48]) }
+                } else {
+                    for q in 0..2u64 { cols_by_8(data, p, x.wide, q * 72, other, mut out[panel * x.wide + p].v[q * 48..q * 48 + 48]) }
+                }
+            }
+            left += width
+            panel += 1
+        }
+        from = to
+    }
+}
+
+/// Adds the products of all pairs of components in the panels `w` of `strips` strips to `gram`, a `kk x kk` matrix.
+/// Below its diagonal the result is only complete after `mirror`.
+priv fn add_gram(kk: u64, strips: u64, w: [Part], mut gram: [f64]) {
+    let from: u64 = 0
+    while from < strips {
+        let to = std.num.min(from + SWEEP_STRIPS, strips)
+        let (right, i): (u64, u64) = (0, 0)
+        while right < kk {
+            let width = panel_width(kk - right)
+            let b = w[i * strips + from..i * strips + to]
+            let (left, j): (u64, u64) = (0, 0)
+            while left <= right {
+                let other = panel_width(kk - left)
+                let a = w[j * strips + from..j * strips + to]
+                let c: u64 = 0
+                while c < other {
+                    let at = (left + c) * kk + right
+                    if width == 8 { gram_by_8(a, other, c, b, mut gram, at, kk) }
+                    else if other == 12 { gram_by_12(a, 12, c, b, mut gram, at, kk) } else { gram_by_12(a, 8, c, b, mut gram, at, kk) }
+                    c += 4
+                }
+                left += other
+                j += 1
+            }
+            right += width
+            i += 1
+        }
+        from = to
+    }
+}
+priv fn mirror(kk: u64, mut gram: [f64]) { for i in 0..kk { for j in 0..i { gram[i * kk + j] = gram[j * kk + i] } } }
+
+/// The sum of the squares of `x - w @ h` for the lanes `w` and the panels `h`.
+priv fn squared_error(x: Strips, kk: u64, w: [f64], h: [Part]) -> f64 {
+    let total = 0.0
+    for s in 0..x.high {
+        let lanes = w[s * kk * STRIP..(s + 1) * kk * STRIP]
+        for p in 0..x.wide {
+            let product = Part.zero()
+            let (left, panel): (u64, u64) = (0, 0)
+            while left < kk {
+                let width = panel_width(kk - left)
+                let u = h[panel * x.wide + p].v[..STRIP * width]
+                let v = lanes[left * STRIP..(left + width) * STRIP]
+                for q in 0..3u64 {
+                    let sums = [std.simd.f64x4.splat(0.0); 12]
+                    for c in 0..width { step_12(u, 4 * q * width + c, width, v, c * STRIP, mut sums) }
+                    finish_12(sums, mut product.v[48 * q..48 * q + 48])
+                }
+                left += width
+                panel += 1
+            }
+            let sum = std.simd.f64x4.splat(0.0)
+            for i in 0..36u64 {
+                let rest = std.simd.f64x4.load_slice(x.data[s * x.wide + p].v, 4 * i) - std.simd.f64x4.load_slice(product.v, 4 * i)
+                sum = std.simd.f64x4.fma(rest, rest, sum)
+            }
+            total += std.simd.f64x4.reduce_add(sum)
+        }
+    }
+    total
+}
+
+/// `out = gram @ f` for one strip of the lanes `f`.
+priv fn gram_times(kk: u64, gram: [f64], f: [f64], mut out: [f64]) {
+    for v in mut out { v = 0.0 }
+    let c: u64 = 0
+    while c < kk {
+        let rows = gram[c * kk..(c + 4) * kk]
+        let sums = [std.simd.f64x4.splat(0.0); 12]
+        for p in 0..kk / 4 {
+            let (u, v) = (rows[4 * p..4 * p + 3 * kk + 4], f[p * 48..p * 48 + 48])
+            for i in 0..4u64 { step_12(u, i, kk, v, 12 * i, mut sums) }
+        }
+        finish_12(sums, mut out[c * STRIP..c * STRIP + 48])
+        c += 4
+    }
+}
+
+/// Adds the components `c..c + 4` of `rows_times` for one strip and the panel `h`, which is `width` wide, to `out`.
+@inline(always)
+priv fn rows_of_4(h: [Part], width: u64, c: u64, x: [Part], mut out: [f64]) {
+    finish_12(parts_product(h, width, c, x), mut out)
+}
+/// The same for the components `c..c + 3`.
+@inline(always)
+priv fn rows_of_3(h: [Part], width: u64, c: u64, x: [Part], mut out: [f64]) {
+    assert h.len() == x.len() && c + 3 <= width && out.len() == 36
+    let sums = [std.simd.f64x4.splat(0.0); 9]
+    for p in 0..x.len() {
+        let u = h[p].v[c..c + 11 * width + 3]
+        for i in 0..STRIP {
+            let a = std.simd.f64x4.load_slice(x[p].v, 12 * i)
+            let b = std.simd.f64x4.load_slice(x[p].v, 12 * i + 4)
+            let d = std.simd.f64x4.load_slice(x[p].v, 12 * i + 8)
+            let q = std.simd.f64x4.splat(u[i * width])
+            sums[0] = std.simd.f64x4.fma(q, a, sums[0])
+            sums[1] = std.simd.f64x4.fma(q, b, sums[1])
+            sums[2] = std.simd.f64x4.fma(q, d, sums[2])
+            q = std.simd.f64x4.splat(u[i * width + 1])
+            sums[3] = std.simd.f64x4.fma(q, a, sums[3])
+            sums[4] = std.simd.f64x4.fma(q, b, sums[4])
+            sums[5] = std.simd.f64x4.fma(q, d, sums[5])
+            q = std.simd.f64x4.splat(u[i * width + 2])
+            sums[6] = std.simd.f64x4.fma(q, a, sums[6])
+            sums[7] = std.simd.f64x4.fma(q, b, sums[7])
+            sums[8] = std.simd.f64x4.fma(q, d, sums[8])
+        }
+    }
+    for r in 0..9u64 { add_at(sums[r], mut out, 4 * r) }
+}
+/// Four components from `c` on against the 12 of `b` in `add_gram`: rows of `out` that start at `at` and lie `ld` apart.
+priv fn gram_by_12(a: [Part], width: u64, c: u64, b: [Part], mut out: [f64], at: u64, ld: u64) {
+    let sums = if width == 12 { parts_product(a, 12, c, b) } else { parts_product(a, 8, c, b) }
+    for r in 0..4u64 { for g in 0..3u64 { add_at(sums[3 * r + g], mut out, at + r * ld + 4 * g) } }
+}
+
+/// The sums over all samples of the components `c..c + 4` of `a`, in parts `width` wide, times the 12 values of `b`.
+@inline(always)
+priv fn parts_product(a: [Part], width: u64, c: u64, b: [Part]) -> [simd<f64, 4>; 12] {
+    assert a.len() == b.len() && c + 4 <= width
+    let sums = [std.simd.f64x4.splat(0.0); 12]
+    for p in 0..b.len() {
+        let u = a[p].v[c..c + 11 * width + 4]
+        for i in 0..STRIP { step_12(u, i * width, 1, b[p].v, 12 * i, mut sums) }
+    }
+    sums
+}
+
+/// Four samples of twelve components of `cols_times`: the columns of the parts `p`, `p + step` and so on of `x` whose
+/// elements start at `from`.
+@inline(always)
+priv fn cols_by_12(x: [Part], p: u64, step: u64, from: u64, w: [Part], mut out: [f64]) {
+    let sums = [std.simd.f64x4.splat(0.0); 12]
+    for s in 0..w.len() {
+        let u = x[p + s * step].v[from..from + 48]
+        for i in 0..STRIP { step_12(u, i, STRIP, w[s].v, 12 * i, mut sums) }
+    }
+    finish_12(sums, mut out)
+}
+
+/// Adds four elements of `a`, `gap` apart from `i` on, times twelve of `b` from `j` on to the rows of `sums`.
+@inline(always)
+priv fn step_12(a: [f64], i: u64, gap: u64, b: [f64], j: u64, mut sums: [simd<f64, 4>; 12]) {
+    let x = std.simd.f64x4.load_slice(b, j)
+    let y = std.simd.f64x4.load_slice(b, j + 4)
+    let z = std.simd.f64x4.load_slice(b, j + 8)
+    let q = std.simd.f64x4.splat(a[i])
+    sums[0] = std.simd.f64x4.fma(q, x, sums[0])
+    sums[1] = std.simd.f64x4.fma(q, y, sums[1])
+    sums[2] = std.simd.f64x4.fma(q, z, sums[2])
+    q = std.simd.f64x4.splat(a[i + gap])
+    sums[3] = std.simd.f64x4.fma(q, x, sums[3])
+    sums[4] = std.simd.f64x4.fma(q, y, sums[4])
+    sums[5] = std.simd.f64x4.fma(q, z, sums[5])
+    q = std.simd.f64x4.splat(a[i + 2 * gap])
+    sums[6] = std.simd.f64x4.fma(q, x, sums[6])
+    sums[7] = std.simd.f64x4.fma(q, y, sums[7])
+    sums[8] = std.simd.f64x4.fma(q, z, sums[8])
+    q = std.simd.f64x4.splat(a[i + 3 * gap])
+    sums[9] = std.simd.f64x4.fma(q, x, sums[9])
+    sums[10] = std.simd.f64x4.fma(q, y, sums[10])
+    sums[11] = std.simd.f64x4.fma(q, z, sums[11])
+}
+@inline(always)
+priv fn finish_12(sums: [simd<f64, 4>; 12], mut out: [f64]) {
+    // With the length known, the stores need no checks.
+    assert out.len() == 48
+    add_at(sums[0], mut out, 0)
+    add_at(sums[1], mut out, 4)
+    add_at(sums[2], mut out, 8)
+    add_at(sums[3], mut out, 12)
+    add_at(sums[4], mut out, 16)
+    add_at(sums[5], mut out, 20)
+    add_at(sums[6], mut out, 24)
+    add_at(sums[7], mut out, 28)
+    add_at(sums[8], mut out, 32)
+    add_at(sums[9], mut out, 36)
+    add_at(sums[10], mut out, 40)
+    add_at(sums[11], mut out, 44)
+}
+@inline(always)
+priv fn add_at(v: simd<f64, 4>, mut out: [f64], at: u64) {
+    std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(out, at) + v, mut out, at)
+}
+
+/// Six samples of eight components, like `cols_by_12`.
+@inline(always)
+priv fn cols_by_8(x: [Part], p: u64, step: u64, from: u64, w: [Part], mut out: [f64]) {
+    let sums = [std.simd.f64x4.splat(0.0); 12]
+    for s in 0..w.len() {
+        let (u, v) = (x[p + s * step].v[from..from + 72], w[s].v[..96])
+        for i in 0..STRIP {
+            pair_8(u[i], v, 8 * i, mut sums, 0)
+            pair_8(u[i + 12], v, 8 * i, mut sums, 2)
+            pair_8(u[i + 24], v, 8 * i, mut sums, 4)
+            pair_8(u[i + 36], v, 8 * i, mut sums, 6)
+            pair_8(u[i + 48], v, 8 * i, mut sums, 8)
+            pair_8(u[i + 60], v, 8 * i, mut sums, 10)
+        }
+    }
+    finish_12(sums, mut out)
+}
+/// The components `c..c + 4` of `a` against the 8 of `b` in `add_gram`.
+priv fn gram_by_8(a: [Part], width: u64, c: u64, b: [Part], mut out: [f64], at: u64, ld: u64) {
+    let sums = [std.simd.f64x4.splat(0.0); 12]
+    for p in 0..b.len() {
+        let (u, v) = (a[p].v[c..c + 11 * width + 4], b[p].v[..96])
+        for i in 0..STRIP {
+            pair_8(u[i * width], v, 8 * i, mut sums, 0)
+            pair_8(u[i * width + 1], v, 8 * i, mut sums, 2)
+            pair_8(u[i * width + 2], v, 8 * i, mut sums, 4)
+            pair_8(u[i * width + 3], v, 8 * i, mut sums, 6)
+        }
+    }
+    for r in 0..4u64 {
+        add_at(sums[2 * r], mut out, at + r * ld)
+        add_at(sums[2 * r + 1], mut out, at + r * ld + 4)
+    }
+}
+@inline(always)
+priv fn pair_8(a: f64, b: [f64], j: u64, mut sums: [simd<f64, 4>; 12], r: u64) {
+    let q = std.simd.f64x4.splat(a)
+    sums[r] = std.simd.f64x4.fma(q, std.simd.f64x4.load_slice(b, j), sums[r])
+    sums[r + 1] = std.simd.f64x4.fma(q, std.simd.f64x4.load_slice(b, j + 4), sums[r + 1])
+}

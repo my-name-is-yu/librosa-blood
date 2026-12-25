@@ -36,9 +36,10 @@ pub struct DecomposeOptions {
     pub activations: Option<librosa.Array> = .None
 }
 
-/// The input of `decompose` in scikit-learn's orientation.
+/// The input of `decompose` with all axes but the last in one.
 priv struct Problem {
-    x: librosa.Array
+    n_features: u64
+    n_samples: u64
     /// The axes of the input except the last.
     lead: Vec<u64>
     n_components: u64
@@ -54,26 +55,27 @@ pub fn decompose(
     match options.transformer {
         .Custom(model) => {
             let p = problem(s, options)?
-            let from = if options.fit { start(p, options)? } else { Option<Factors>.None }
-            arrange(p, model(p.x, from), options.sort)?
+            let from = if options.fit { start(p, s, options)? } else { Option<Factors>.None }
+            arrange(p, model(samples(p, s), from), options.sort)?
         }
         .Nmf(nmf) => {
             let p = problem(s, options)?
             if !options.fit {
                 let .Some(basis) = p.basis else { fail bad("fit must be true if transformer and components are None") }
-                let activations = librosa.linalg.nmf_transform(p.x, basis, nmf)?
+                let activations = librosa.linalg.nmf_transform(samples(p, s), basis, nmf)?
                 return arrange(p, Factors { activations: move activations, components: basis.clone() }, options.sort)?
             }
-            let init = match move start(p, options)? {
+            let init = match move start(p, s, options)? {
                 .Some(f) => {
                     let Factors { activations, components } = move f
                     librosa.linalg.NmfInit.Custom { w: move activations, h: move components }
                 }
                 .None => nmf.init.clone()
             }
-            let librosa.linalg.Nmf { w, h, .. } = librosa.linalg.nmf(
-                p.x, p.n_components, librosa.linalg.NmfOptions { init: move init, ..nmf }
-            )?
+            let fit = librosa.linalg.NmfOptions { init: move init, ..nmf }
+            let librosa.linalg.Nmf { w, h, .. } = if s.ndim() == 2 {
+                librosa.linalg.nmf_transposed(s, p.n_components, fit)?
+            } else { librosa.linalg.nmf(samples(p, s), p.n_components, fit)? }
             arrange(p, Factors { activations: move w, components: move h }, options.sort)?
         }
     }
@@ -86,8 +88,8 @@ pub fn decompose_with(
     model: (librosa.Array, Option<Factors>) -> Factors from { model } fails E
 ) -> (librosa.Array, librosa.Array) fails { librosa.Error, E } {
     let p = problem(s, options)?
-    let from = if options.fit { start(p, options)? } else { Option<Factors>.None }
-    arrange(p, model(p.x, from)?, options.sort)?
+    let from = if options.fit { start(p, s, options)? } else { Option<Factors>.None }
+    arrange(p, model(samples(p, s), from)?, options.sort)?
 }
 
 priv fn problem(s: librosa.Array, o: DecomposeOptions) -> Problem fails { librosa.Error } {
@@ -96,9 +98,9 @@ priv fn problem(s: librosa.Array, o: DecomposeOptions) -> Problem fails { libros
     if d > 2 && o.sort { fail bad("Parameter sort=true is unsupported for input with more than two dimensions") }
     let lead = s.shape.view_of()[..d - 1].to_vec()
     let n_features = librosa.shape_size(lead)
-    let x = if d == 2 { s.transpose() } else { s.clone().reshape([n_features, s.cols()]).transpose() }
+    let n_samples = s.cols()
     let .Some(c) = o.components else {
-        return Problem { x: move x, lead: move lead, n_components: o.n_components ?? n_features, basis: .None }
+        return Problem { n_features, n_samples, lead: move lead, n_components: o.n_components ?? n_features, basis: .None }
     }
     let k = c.cols()
     if (o.n_components ?? k) != k {
@@ -114,26 +116,31 @@ priv fn problem(s: librosa.Array, o: DecomposeOptions) -> Problem fails { libros
         flat = c.data.clone()
     }
     let basis = librosa.Array.new([n_features, k], move flat).transpose()
-    Problem { x: move x, lead: move lead, n_components: k, basis: .Some(move basis) }
+    Problem { n_features, n_samples, lead: move lead, n_components: k, basis: .Some(move basis) }
+}
+
+/// The input in scikit-learn's orientation, `(n_samples, n_features)`.
+priv fn samples(p: Problem, s: librosa.Array) -> librosa.Array {
+    if s.ndim() == 2 { s.transpose() } else { s.clone().reshape([p.n_features, p.n_samples]).transpose() }
 }
 
 /// Where fitting given components starts. Without activations, all of them get the same value.
-priv fn start(p: Problem, o: DecomposeOptions) -> Option<Factors> fails { librosa.Error } {
+priv fn start(p: Problem, s: librosa.Array, o: DecomposeOptions) -> Option<Factors> fails { librosa.Error } {
     let .Some(basis) = p.basis else { return .None }
-    let (n, k) = (p.x.shape[0], p.n_components)
+    let (n, k) = (p.n_samples, p.n_components)
     if o.activations is .Some(a) {
         if a.shape != [k, n] { fail bad("activations must have shape (n_components, n_samples) = ($k, $n)") }
         return .Some(Factors { activations: a.transpose(), components: basis.clone() })
     }
     let sum = 0.0
-    for v in p.x.data { sum += v }
-    let level = (sum / p.x.len().to_f64() / k.to_f64()).sqrt()
+    for v in s.data { sum += v }
+    let level = (sum / s.len().to_f64() / k.to_f64()).sqrt()
     .Some(Factors { activations: librosa.Array.filled([n, k], level), components: basis.clone() })
 }
 
 /// The factors in librosa's orientation.
 priv fn arrange(p: Problem, f: Factors, sort: bool) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
-    let (n, n_features) = (p.x.shape[0], p.x.shape[1])
+    let (n, n_features) = (p.n_samples, p.n_features)
     let k = f.components.rows()
     if f.components.shape != [k, n_features] || f.activations.shape != [n, k] {
         fail bad("the transformer must return activations ($n, k) and components (k, $n_features)")

@@ -64,17 +64,30 @@ pub struct Nmf {
 /// factors, following scikit-learn's `NMF`. Random numbers come from another generator
 /// than NumPy's, so results that depend on them differ from Python for the same seed.
 pub fn nmf(x: librosa.Array, n_components: u64, options: NmfOptions) -> Nmf fails { librosa.Error } {
-    check_nmf_input(x, n_components, options)?
+    nmf_fit(x, false, n_components, options)?
+}
+
+/// `nmf` of the transpose of `xt`, which has shape `(n_features, n_samples)`, without forming it.
+pub fn nmf_transposed(xt: librosa.Array, n_components: u64, options: NmfOptions) -> Nmf fails { librosa.Error } {
+    nmf_fit(xt, true, n_components, options)?
+}
+
+/// Factors `a`, or its transpose when `flipped` is set.
+priv fn nmf_fit(a: librosa.Array, flipped: bool, k: u64, options: NmfOptions) -> Nmf fails { librosa.Error } {
+    let seen = check_nmf_input(a, k, options)?
     let rng = std.rand.seeded(options.seed)
-    let p = pack_data(x)
-    let (w, h) = nmf_start(x, p, n_components, options.init, mut rng)?
+    let p = pack_data(a, flipped)
+    let (w, h) = nmf_start(seen.mean, p, k, options.init, mut rng)?
     let beta = mu_beta(options.beta_loss)
     if beta == 2.0 {
         let wt = w.transpose()
-        let n_iter = frobenius_iterate(x, p, mut wt, mut h, options, true, mut rng)
-        let reconstruction_err = frobenius_error(x, wt, h)
+        let (n_iter, reconstruction_err) = frobenius_iterate(p, seen.squares, mut wt, mut h, options, true, mut rng)
         return Nmf { w: wt.transpose(), h: move h, n_iter, reconstruction_err }
     }
+    if flipped { mu_fit(a.transpose(), move w, h, options, beta) } else { mu_fit(a, move w, h, options, beta) }
+}
+
+priv fn mu_fit(x: librosa.Array, move w: librosa.Array, h: librosa.Array, options: NmfOptions, beta: f64) -> Nmf {
     let ht = h.transpose()
     let n_iter = multiplicative_updates(x, mut w, mut ht, options, true)
     let reconstruction_err = beta_divergence(x, w, ht, beta)
@@ -85,16 +98,17 @@ pub fn nmf(x: librosa.Array, n_components: u64, options: NmfOptions) -> Nmf fail
 /// scikit-learn's `NMF.transform`. `options.init` is not used.
 pub fn nmf_transform(x: librosa.Array, h: librosa.Array, options: NmfOptions) -> librosa.Array fails { librosa.Error } {
     let (k, nh) = dims2(h, "h")?
-    let (m, n) = check_nmf_input(x, k, options)?
+    let seen = check_nmf_input(x, k, options)?
+    let (m, n) = (x.shape[0], x.shape[1])
     if nh != n { fail bad("h has $nh features but x has $n") }
     check_factor(h, "h")?
     // Multiplicative updates cannot leave zero.
-    let level = if options.solver == .MultiplicativeUpdate { (mean(x.data) / k.to_f64()).sqrt() } else { 0.0 }
+    let level = if options.solver == .MultiplicativeUpdate { (seen.mean / k.to_f64()).sqrt() } else { 0.0 }
     if mu_beta(options.beta_loss) == 2.0 {
         let wt = librosa.Array.filled([k, m], level)
         let fixed = h.clone()
         let rng = std.rand.seeded(options.seed)
-        let _ = frobenius_iterate(x, pack_data(x), mut wt, mut fixed, options, false, mut rng)
+        let _ = frobenius_iterate(pack_data(x, false), seen.squares, mut wt, mut fixed, options, false, mut rng)
         return wt.transpose()
     }
     let w = librosa.Array.filled([m, k], level)
@@ -103,7 +117,7 @@ pub fn nmf_transform(x: librosa.Array, h: librosa.Array, options: NmfOptions) ->
     w
 }
 
-priv fn check_nmf_input(x: librosa.Array, k: u64, o: NmfOptions) -> (u64, u64) fails { librosa.Error } {
+priv fn check_nmf_input(x: librosa.Array, k: u64, o: NmfOptions) -> Survey fails { librosa.Error } {
     let (m, n) = dims2(x, "x")?
     if m == 0 || n == 0 { fail bad("x must not be empty") }
     if k == 0 { fail bad("n_components must be positive") }
@@ -111,48 +125,55 @@ priv fn check_nmf_input(x: librosa.Array, k: u64, o: NmfOptions) -> (u64, u64) f
     if !(o.tol >= 0.0) { fail bad("tol must not be negative") }
     if !(o.alpha_w >= 0.0) || !((o.alpha_h ?? 0.0) >= 0.0) { fail bad("alpha_w and alpha_h must not be negative") }
     if !(o.l1_ratio >= 0.0 && o.l1_ratio <= 1.0) { fail bad("l1_ratio must lie in [0, 1]") }
-    let (finite, least) = range_check(x.data)
-    if !finite { fail bad("x must be finite") }
-    if least < 0.0 { fail bad("x must not be negative") }
+    let seen = survey(x.data)
+    if !seen.finite { fail bad("x must be finite") }
+    if seen.least < 0.0 { fail bad("x must not be negative") }
     let beta = mu_beta(o.beta_loss)
     if !beta.is_finite() { fail bad("beta_loss=$beta must be finite") }
     if o.solver == .CoordinateDescent && beta != 2.0 { fail bad("coordinate descent does not handle beta_loss=$beta") }
-    if beta <= 0.0 && least == 0.0 { fail bad("x must not contain zeros when beta_loss <= 0") }
-    (m, n)
+    if beta <= 0.0 && seen.least == 0.0 { fail bad("x must not contain zeros when beta_loss <= 0") }
+    seen
 }
-/// Whether all elements are finite, and then the smallest one.
-priv fn range_check(xs: [f64]) -> (bool, f64) {
+/// What `nmf` needs to know about all elements of its input.
+priv struct Survey { finite: bool, least: f64, mean: f64, squares: f64 }
+
+priv fn survey(xs: [f64]) -> Survey {
     let zero = std.simd.f64x4.splat(0.0)
     // Infinities and NaN leave a NaN in `probe`.
-    let probe = zero
+    let (probe, sum, squares) = (zero, zero, zero)
     let least = std.simd.f64x4.splat(std.f64.INFINITY)
     let i: u64 = 0
     while i + 4 <= xs.len() {
         let v = std.simd.f64x4.load_slice(xs, i)
         probe = probe + (v - v)
         least = std.simd.f64x4.min(least, v)
+        sum = sum + v
+        squares = std.simd.f64x4.fma(v, v, squares)
         i += 4
     }
     let rest = xs[i..]
-    let low = std.simd.f64x4.reduce_min(least)
-    for x in rest { if x < low { low = x } }
-    (std.simd.f64x4.reduce_add(probe) == 0.0 && all_finite(rest), low)
+    let (low, total) = (std.simd.f64x4.reduce_min(least), std.simd.f64x4.reduce_add(sum))
+    for x in rest {
+        if x < low { low = x }
+        total += x
+    }
+    Survey {
+        finite: std.simd.f64x4.reduce_add(probe) == 0.0 && all_finite(rest)
+        least: low
+        mean: total / xs.len().to_f64()
+        squares: std.simd.f64x4.reduce_add(squares) + dot(rest, rest)
+    }
 }
 priv fn check_factor(a: librosa.Array, what: str) fails { librosa.Error } {
     if !all_finite(a.data) || a.min() < 0.0 { fail bad("initial $what must be finite and non-negative") }
     if a.max() == 0.0 { fail bad("initial $what must not be all zeros") }
 }
 
-priv fn mean(xs: [f64]) -> f64 {
-    let s = 0.0
-    for x in xs { s += x }
-    s / xs.len().to_f64()
-}
-
+/// The starting factors for data `p` with the given mean.
 priv fn nmf_start(
-    x: librosa.Array, p: Data, k: u64, init: NmfInit, mut rng: std.rand.Rng
+    mean: f64, p: Strips, k: u64, init: NmfInit, mut rng: std.rand.Rng
 ) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
-    let (m, n) = (x.shape[0], x.shape[1])
+    let (m, n) = (p.rows, p.cols)
     if init is .Custom { w, h } {
         if w.shape != [m, k] || h.shape != [k, n] { fail bad("initial factors must have shapes ($m, $k) and ($k, $n)") }
         check_factor(h, "h")?
@@ -161,7 +182,7 @@ priv fn nmf_start(
     }
     let fits = k <= std.num.min(m, n)
     if init is .Random || (init is .Auto && !fits) {
-        let avg = (mean(x.data) / k.to_f64()).sqrt()
+        let avg = (mean / k.to_f64()).sqrt()
         let h = [(avg * rng.normal()).abs() for _i in 0..k * n]
         let w = [(avg * rng.normal()).abs() for _i in 0..m * k]
         return (librosa.Array.new([m, k], move w), librosa.Array.new([k, n], move h))
@@ -169,17 +190,16 @@ priv fn nmf_start(
     if !fits { fail bad("this init needs n_components <= min(n_samples, n_features)") }
     let (w, h) = nndsvd(p, k, mut rng)?
     if !(init is .Nndsvd) {
-        let avg = mean(x.data)
         let noisy = init is .Nndsvdar
-        for v in mut w.data { if v == 0.0 { v = if noisy { (avg * rng.normal() / 100.0).abs() } else { avg } } }
-        for v in mut h.data { if v == 0.0 { v = if noisy { (avg * rng.normal() / 100.0).abs() } else { avg } } }
+        for v in mut w.data { if v == 0.0 { v = if noisy { (mean * rng.normal() / 100.0).abs() } else { mean } } }
+        for v in mut h.data { if v == 0.0 { v = if noisy { (mean * rng.normal() / 100.0).abs() } else { mean } } }
     }
     (move w, move h)
 }
 
 /// The non-negative parts of the leading `k` singular triplets.
-priv fn nndsvd(x: Data, k: u64, mut rng: std.rand.Rng) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
-    let (m, n) = (x.x.rows, x.x.cols)
+priv fn nndsvd(x: Strips, k: u64, mut rng: std.rand.Rng) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
+    let (m, n) = (x.rows, x.cols)
     let d = randomized_svd(x, k, mut rng)?
     let ut = d.u.transpose()
     let wt = librosa.Array.zeros([k, m])
@@ -212,34 +232,87 @@ priv fn part(x: [f64], sign: f64) -> Vec<f64> { [std.f64.max(sign * v, 0.0) for 
 
 /// Approximate leading `k` singular triplets by randomised range finding with power iterations, with
 /// scikit-learn's defaults. Exact up to rounding when `k + 10 >= min(m, n)`.
-priv fn randomized_svd(x: Data, k: u64, mut rng: std.rand.Rng) -> Svd fails { librosa.Error } {
-    let (m, n) = (x.x.rows, x.x.cols)
-    let small = std.num.min(m, n)
-    let flip = m < n
+priv fn randomized_svd(x: Strips, k: u64, mut rng: std.rand.Rng) -> Svd fails { librosa.Error } {
+    let small = std.num.min(x.rows, x.cols)
+    let flip = x.rows < x.cols
     let l = std.num.min(k + 10, small)
     // Vectors are rows here.
     let q = librosa.Array.new([small, l], [rng.normal() for _i in 0..small * l]).transpose()
     let rounds: u64 = if 10 * k < small { 7 } else { 4 }
-    for _r in 0..rounds {
-        q = orthonormal_rows(tall_product(x, q, true))
-        q = orthonormal_rows(tall_product(x, q, false))
-    }
-    q = orthonormal_rows(tall_product(x, q, true))
-    let d = svd(tall_product(x, q, false))?
+    // Each round applies `x.T @ x`, which takes one pass over the data. When `q` belongs to the rows, a pass over the
+    // columns comes first and one over the rows is left at the end.
+    if flip { q = orthonormal_rows(times_rows(x, q)) }
+    let together = true
+    for _r in 0..rounds { q = square_step(x, move q, mut together) }
+    if !flip { q = orthonormal_rows(times_cols(x, q)) }
+    let d = svd(if flip { times_cols(x, q) } else { times_rows(x, q) })?
     let u = first_columns(matmul_tn(q, d.u)?, k)
     let vt = first_rows(d.vt, k)
     let s = d.s.view_of()[0..k].to_vec()
     if flip { Svd { u: vt.transpose(), s: move s, vt: u.transpose() } } else { Svd { u: move u, s: move s, vt: move vt } }
 }
-/// `q @ a.T` or `q @ a` for the orientation `a` of the data with no more columns than rows.
-priv fn tall_product(x: Data, q: librosa.Array, transposed: bool) -> librosa.Array {
-    // Choosing the matrix first would copy it.
-    if transposed == (x.x.rows >= x.x.cols) { times(q, x.xt) } else { times(q, x.x) }
+
+/// The smallest ratio of diagonal elements in the triangular factor of `q @ x.T @ x` that `square_step` accepts.
+priv const SQUARE_LIMIT: f64 = 1e-5
+
+/// Orthonormal rows that span those of `q @ x.T @ x`, for orthonormal rows `q`.
+///
+/// Orthonormalising between the products does not change that space, but keeps directions that rounding errors would
+/// drown otherwise. So that is only left out, which saves a pass over the data, as long as the result shows that no direction
+/// has become small. After the first failure `together` is false and all rounds take two passes.
+priv fn square_step(x: Strips, move q: librosa.Array, mut together: bool) -> librosa.Array {
+    if together {
+        let y = times_square(x, q)
+        let (l, n) = (y.shape[0], y.shape[1])
+        let taus = [qr_step(mut y.data, n, l, i) for i in 0..l]
+        let (least, most) = (std.f64.INFINITY, 0.0f64)
+        for i in 0..l {
+            let d = y.data[i * n + i].abs()
+            least = std.f64.min(least, d)
+            most = std.f64.max(most, d)
+        }
+        if least > SQUARE_LIMIT * most { return form_qt(y.data, n, taus) }
+        together = false
+    }
+    orthonormal_rows(times_rows(x, orthonormal_rows(times_cols(x, q))))
 }
-priv fn times(q: librosa.Array, x: Panels) -> librosa.Array {
-    let out = librosa.Array.zeros([q.shape[0], x.cols])
-    product(x, q, mut out.data)
-    out
+
+/// `q @ x.T` for `q` with the columns of `x`.
+priv fn times_cols(x: Strips, q: librosa.Array) -> librosa.Array {
+    let kk = pad_components(q.shape[0])
+    let out = zero_lanes(kk, x.high)
+    rows_times(x, 0, x.high, q.shape[0], panels_of(q), mut out)
+    from_lanes(out, q.shape[0], x.rows)
+}
+/// `q @ x` for `q` with the rows of `x`.
+priv fn times_rows(x: Strips, q: librosa.Array) -> librosa.Array {
+    let size = pad_components(q.shape[0]) * STRIP
+    let lanes = lanes_of(q)
+    blocks_times(x, q.shape[0]) { first, end, mut to =>
+        let from = lanes.view_of()[first * size..end * size]
+        for i in 0..from.len() { to[i] = from[i] }
+    }
+}
+/// `q @ x.T @ x` in one pass over the data.
+priv fn times_square(x: Strips, q: librosa.Array) -> librosa.Array {
+    let (l, from) = (q.shape[0], panels_of(q))
+    blocks_times(x, l) { first, end, mut to => rows_times(x, first, end, l, from, mut to) }
+}
+/// `q @ x` for `q` with `l` rows, where `lanes(first, end, to)` computes the lanes of some strips of `q`.
+@inline
+priv fn blocks_times(x: Strips, l: u64, lanes: (u64, u64, mut [f64]) -> () from { lanes }) -> librosa.Array {
+    let kk = pad_components(l)
+    let (block, panels, out) = (zero_lanes(kk, SWEEP_STRIPS), zero_panels(kk, SWEEP_STRIPS), zero_panels(kk, x.wide))
+    let first: u64 = 0
+    while first < x.high {
+        let end = std.num.min(first + SWEEP_STRIPS, x.high)
+        let size = (end - first) * STRIP * kk
+        lanes(first, end, mut block.slice_mut(0, size))
+        spread(kk, end - first, block.view_of()[..size], mut panels)
+        cols_times(x, first, end, kk, panels, mut out)
+        first = end
+    }
+    from_panels(out, l, x.cols)
 }
 priv fn first_rows(a: librosa.Array, k: u64) -> librosa.Array {
     let n = a.shape[1]

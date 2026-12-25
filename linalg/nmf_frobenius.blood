@@ -1,194 +1,220 @@
 namespace librosa.linalg
 
-/// The data of `nmf` and its transpose, packed for the products with the factors that all steps consist of.
-priv struct Data { x: Panels, xt: Panels }
+/// The largest size of `h` for which `sweep` takes one pass, half a megabyte.
+priv const SWEEP_PARTS: u64 = 455
 
-priv fn pack_data(x: librosa.Array) -> Data {
-    let (m, n) = (x.shape[0], x.shape[1])
-    Data { x: pack_panels(m, n, x.data, n, 1), xt: pack_panels(n, m, x.data, 1, n) }
+/// How `nmf` updates one factor.
+priv struct Rule {
+    solver: NmfSolver
+    l1: f64
+    l2: f64
+    /// The number of components, and the order in which coordinate descent visits them.
+    k: u64
+    visit: Vec<u64>
 }
 
-/// Everything about one factor that does not depend on its own values: with the data `x` and the other factor `g`,
-/// `x @ g.T` and `g @ g.T`.
-priv struct Target { numerator: Vec<f64>, gram: Vec<f64> }
+priv fn Rule.new(o: NmfOptions, k: u64, penalty: f64) -> Rule {
+    Rule { solver: o.solver, l1: penalty * o.l1_ratio, l2: penalty * (1.0 - o.l1_ratio), k, visit: [r for r in 0..k] }
+}
 
 /// Minimises the Frobenius norm of `x - wt.T @ h` with the chosen solver. Factors have one row per component here: `wt` is
 /// the transpose of `w`. Starts from `wt` and `h`, which changes only when `update_h` is set. Returns the number
-/// of iterations.
+/// of iterations and, with `update_h`, the norm of the final difference. `squares` is the sum of the squares of `x`.
 priv fn frobenius_iterate(
-    x: librosa.Array, p: Data, mut wt: librosa.Array, mut h: librosa.Array, o: NmfOptions, update_h: bool
+    p: Strips, squares: f64, mut wt: librosa.Array, mut h: librosa.Array, o: NmfOptions, update_h: bool
     mut rng: std.rand.Rng
-) -> u64 {
-    let (k, m, n) = (h.shape[0], x.shape[0], x.shape[1])
-    let (penalty_w, penalty_h) = (n.to_f64() * o.alpha_w, m.to_f64() * (o.alpha_h ?? o.alpha_w))
-    let for_w = Target { numerator: Vec.filled<f64>(k * m, 0.0), gram: Vec.filled<f64>(k * k, 0.0) }
-    let for_h = Target { numerator: Vec.filled<f64>(k * n, 0.0), gram: Vec.filled<f64>(k * k, 0.0) }
-    if o.solver == .CoordinateDescent {
-        let first = 0.0
-        for it in 1..=o.max_iter {
-            if update_h || it == 1 { aim(mut for_w, p.xt, h) }
-            let violation = descend(mut wt, for_w, penalty_w, o, mut rng)
-            if update_h {
-                aim(mut for_h, p.x, wt)
-                violation += descend(mut h, for_h, penalty_h, o, mut rng)
-            }
-            if it == 1 { first = violation }
-            if first == 0.0 || violation / first <= o.tol { return it }
-        }
-        return o.max_iter
-    }
-    let start = frobenius_error(x, wt, h)
+) -> (u64, f64) {
+    let (k, m, n) = (h.shape[0], p.rows, p.cols)
+    let kk = pad_components(k)
+    let rule_w = Rule.new(o, k, n.to_f64() * o.alpha_w)
+    let rule_h = Rule.new(o, k, m.to_f64() * (o.alpha_h ?? o.alpha_w))
+    let (w, hs, hp) = (lanes_of(wt), lanes_of(h), panels_of(h))
+    let gram_h = panel_gram(kk, p.wide, hp)
+    // `w.T @ w` and `w.T @ x`, which the update of `h` needs.
+    let gram_w = Vec.filled<f64>(kk * kk, 0.0)
+    let cross_h = zero_panels(kk, if update_h { p.wide } else { 0 })
+    // With `h` fixed, `x @ h.T` stays the same.
+    let cross_w = zero_lanes(kk, if update_h { 0 } else { p.high })
+    if !update_h { rows_times(p, 0, p.high, k, hp, mut cross_w) }
+    let descent = o.solver == .CoordinateDescent
+    let start = if descent { 0.0 } else { squared_error(p, kk, w, hp).sqrt() }
     let previous = start
-    let squares = dot(x.data, x.data)
-    aim(mut for_w, p.xt, h)
+    let done = o.max_iter
     for it in 1..=o.max_iter {
-        multiply(mut wt, for_w, penalty_w, o.l1_ratio)
-        let check = o.tol > 0.0 && it % 10 == 0
+        if descent && o.shuffle { rng.shuffle(mut rule_w.visit) }
+        let violation = 0.0
         if update_h {
-            aim(mut for_h, p.x, wt)
-            multiply(mut h, for_h, penalty_h, o.l1_ratio)
-            gram_rows(k, n, h.data, mut for_w.gram)
+            violation = sweep(p, rule_w, it % 2 == 0, kk, hp, gram_h, mut w, mut cross_h, mut gram_w)
+            if descent && o.shuffle { rng.shuffle(mut rule_h.visit) }
+            violation += update_columns(rule_h, kk, p.wide, cross_h, gram_w, mut hs)
+            spread(kk, p.wide, hs, mut hp)
+            gram_h = panel_gram(kk, p.wide, hp)
+        } else {
+            violation = update_lanes(rule_w, kk, cross_w, gram_h, mut w)
         }
-        if check {
+        if descent {
+            if it == 1 { start = violation }
+            if start == 0.0 || violation / start <= o.tol {
+                done = it
+                break
+            }
+            continue
+        }
+        if o.tol > 0.0 && it % 10 == 0 {
             // The products at hand give the error without forming `w @ h`.
-            let cross = if update_h { dot(for_h.numerator, h.data) } else { dot(for_w.numerator, wt.data) }
-            if !update_h { gram_rows(k, m, wt.data, mut for_h.gram) }
-            let square = squares - 2.0 * cross + dot(for_h.gram, for_w.gram)
+            let cross = if update_h { dot_panels(cross_h, hp) } else { dot(cross_w, w) }
+            if !update_h {
+                let panels = zero_panels(kk, p.high)
+                spread(kk, p.high, w, mut panels)
+                gram_w = panel_gram(kk, p.high, panels)
+            }
+            let square = squares - 2.0 * cross + dot(gram_w, gram_h)
             // Cancellation would spoil a small difference.
-            let error = if square > 1e-3 * squares { square.sqrt() } else { frobenius_error(x, wt, h) }
-            if (previous - error) / start < o.tol { return it }
+            let error = if square > 1e-3 * squares { square.sqrt() } else { squared_error(p, kk, w, hp).sqrt() }
+            if (previous - error) / start < o.tol {
+                done = it
+                break
+            }
             previous = error
         }
-        if update_h && it < o.max_iter { product(p.xt, h, mut for_w.numerator) }
     }
-    o.max_iter
+    wt = from_lanes(w, k, m)
+    if update_h { h = from_lanes(hs, k, n) }
+    (done, if update_h { squared_error(p, kk, w, hp).sqrt() } else { 0.0 })
 }
 
-/// `out = other @ x` for the `k` rows of `other`.
-priv fn product(x: Panels, other: librosa.Array, mut out: [f64]) {
-    for v in mut out { v = 0.0 }
-    gemm_panels(other.shape[0], other.data, other.shape[1], 1, x, mut out)
+/// Updates `w`, given as lanes, for the fixed panels `h` and their inner products `gram_h`, and computes `cross = w.T @ x` and
+/// `gram_w = w.T @ w` for the new `w`. Returns the violation, like `update_lanes`. Goes through the rows from the end when
+/// `back` is set: calls in turns start with what the one before has left in the cache.
+///
+/// The rows of `w` do not depend on each other. So each block of rows of `x` is used for both products
+/// before the next one is read, and `x` has to come from memory only once. With many components, however, `h` and `cross`
+/// fill the second-level cache, and reading them again for each block would cost more than a second pass over `x`.
+priv fn sweep(
+    x: Strips, rule: Rule, back: bool, kk: u64, h: [Part], gram_h: [f64], mut w: [f64], mut cross: [Part], mut gram_w: [f64]
+) -> f64 {
+    clear(mut cross)
+    for v in mut gram_w { v = 0.0 }
+    let numerator = zero_lanes(kk, SWEEP_STRIPS)
+    let panels = zero_panels(kk, SWEEP_STRIPS)
+    let violation = 0.0
+    let passes: u64 = if h.len() > SWEEP_PARTS { 2 } else { 1 }
+    for pass in 0..passes {
+        let blocks = (x.high + SWEEP_STRIPS - 1) / SWEEP_STRIPS
+        for b in 0..blocks {
+            let first = SWEEP_STRIPS * if back { blocks - 1 - b } else { b }
+            let end = std.num.min(first + SWEEP_STRIPS, x.high)
+            let strips = end - first
+            let (from, size) = (first * STRIP * kk, strips * STRIP * kk)
+            if pass == 0 {
+                rows_times(x, first, end, rule.k, h, mut numerator.slice_mut(0, size))
+                violation += update_lanes(rule, kk, numerator.view_of()[..size], gram_h, mut w[from..from + size])
+            }
+            if pass + 1 == passes {
+                spread(kk, strips, w[from..from + size], mut panels)
+                cols_times(x, first, end, kk, panels, mut cross)
+                add_gram(kk, strips, panels, mut gram_w)
+            }
+        }
+    }
+    mirror(kk, mut gram_w)
+    violation
 }
 
-/// Fills `t` for the other factor `other`.
-priv fn aim(mut t: Target, x: Panels, other: librosa.Array) {
-    product(x, other, mut t.numerator)
-    gram_rows(other.shape[0], other.shape[1], other.data, mut t.gram)
+/// The inner products of all pairs of components in the panels `w`.
+priv fn panel_gram(kk: u64, strips: u64, w: [Part]) -> Vec<f64> {
+    let gram = Vec.filled<f64>(kk * kk, 0.0)
+    add_gram(kk, strips, w, mut gram)
+    mirror(kk, mut gram)
+    gram
 }
 
-/// The norm of `x - wt.T @ h`.
-priv fn frobenius_error(x: librosa.Array, wt: librosa.Array, h: librosa.Array) -> f64 {
-    let (k, m, n) = (h.shape[0], x.shape[0], x.shape[1])
-    let packed = pack_panels(k, n, h.data, n, 1)
-    let rest: Vec<f64> = Vec.filled(std.num.min(TILE_BLOCK, m) * n, 0.0)
+priv fn dot_panels(a: [Part], b: [Part]) -> f64 {
     let sum = 0.0
-    let i: u64 = 0
-    while i < m {
-        let rows = std.num.min(TILE_BLOCK, m - i)
-        let part = rest.slice_mut(0, rows * n)
-        for v in mut part { v = 0.0 }
-        axpy(-1.0, x.data.view_of()[i * n..(i + rows) * n], mut part)
-        gemm_panels(rows, wt.data.view_of()[i..], 1, m, packed, mut part)
-        sum += dot(part, part)
-        i += rows
-    }
-    sum.sqrt()
+    for i in 0..a.len() { sum += dot(a[i].v, b[i].v) }
+    sum
 }
 
-/// One multiplicative update of all elements of `f`, twelve columns at a time.
-priv fn multiply(mut f: librosa.Array, t: Target, penalty: f64, l1_ratio: f64) {
-    let (k, n) = (f.shape[0], f.shape[1])
-    let full = (k + TILE_ROWS - 1) / TILE_ROWS * TILE_ROWS
-    let gram = Vec.filled<f64>(full * k, 0.0)
-    pack_strips(k, k, t.gram, k, 1, mut gram)
-    let old = Vec.filled<f64>(k * TILE_COLS, 0.0)
-    let numerator = [0.0f64; 12]
-    let below = Vec.filled<f64>(full * TILE_COLS, 0.0)
-    let l1 = std.simd.f64x4.splat(penalty * l1_ratio)
-    let l2 = std.simd.f64x4.splat(penalty * (1.0 - l1_ratio))
-    let zero = std.simd.f64x4.splat(0.0)
-    let floor = std.simd.f64x4.splat(MU_FLOOR)
-    let left: u64 = 0
-    while left < n {
-        let wide = std.num.min(TILE_COLS, n - left)
-        for r in 0..k { copy_padded(f.data.view_of()[r * n + left..r * n + left + wide], mut old, r * TILE_COLS) }
-        for v in mut below { v = 0.0 }
-        let i: u64 = 0
-        while i < k {
-            gemm_tile(k, gram.view_of()[i * k..(i + TILE_ROWS) * k], old, mut below, i * TILE_COLS)
-            i += TILE_ROWS
-        }
-        for r in 0..k {
-            let at = r * n + left
-            copy_padded(t.numerator.view_of()[at..at + wide], mut numerator, 0)
-            for j in 0..3u64 {
-                let from = r * TILE_COLS + 4 * j
-                let x = std.simd.f64x4.load_slice(old, from)
-                let d = std.simd.f64x4.load_slice(below, from) + l1 + l2 * x
-                let step = std.simd.f64x4.load_slice(numerator, 4 * j) / std.simd.f64x4.select(d == zero, floor, d)
-                std.simd.f64x4.store_slice(x * step, mut old, from)
-            }
-            let row = old.view_of()[r * TILE_COLS..(r + 1) * TILE_COLS]
-            if wide == TILE_COLS {
-                for j in 0..3u64 { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(row, 4 * j), mut f.data, at + 4 * j) }
-            } else {
-                for j in 0..wide { f.data[at + j] = row[j] }
-            }
-        }
-        left += wide
+/// Updates the lanes `f`, where `numerator` holds the products of the data with the other factor as panels, and `gram` the inner products of the other factor. Returns the violation, like `update_lanes`.
+priv fn update_columns(rule: Rule, kk: u64, strips: u64, numerator: [Part], gram: [f64], mut f: [f64]) -> f64 {
+    let (lanes, scratch) = (zero_lanes(kk, 1), zero_lanes(kk, 1))
+    let violation = 0.0
+    for s in 0..strips {
+        unspread(kk, strips, s, numerator, mut lanes)
+        violation += update_strip(rule, kk, lanes, gram, mut f[s * kk * STRIP..(s + 1) * kk * STRIP], mut scratch)
     }
+    violation
 }
 
-/// Writes `from` and zeros up to `TILE_COLS` elements to `to` at `at`.
+/// Updates the lanes `f` like `update_columns`, with the numerators as lanes too. Returns the total violation of the
+/// optimality conditions for coordinate descent and 0 for multiplicative updates.
+priv fn update_lanes(rule: Rule, kk: u64, numerator: [f64], gram: [f64], mut f: [f64]) -> f64 {
+    let size = kk * STRIP
+    let scratch = Vec.filled<f64>(size, 0.0)
+    let violation = 0.0
+    for s in 0..f.len() / size {
+        violation += update_strip(rule, kk, numerator[s * size..(s + 1) * size], gram, mut f[s * size..(s + 1) * size], mut scratch)
+    }
+    violation
+}
+
 @inline
-priv fn copy_padded(from: [f64], mut to: [f64], at: u64) {
-    if from.len() == TILE_COLS {
-        for j in 0..3u64 { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(from, 4 * j), mut to, at + 4 * j) }
-        return
-    }
-    for j in 0..TILE_COLS { to[at + j] = if j < from.len() { from[j] } else { 0.0 } }
+priv fn update_strip(rule: Rule, kk: u64, numerator: [f64], gram: [f64], mut f: [f64], mut scratch: [f64]) -> f64 {
+    if rule.solver == .CoordinateDescent { return descend(rule, kk, numerator, gram, mut f) }
+    multiply(rule, kk, numerator, gram, mut f, mut scratch)
+    0.0
 }
 
-/// One pass of coordinate descent over `f`, four columns at a time, which do not depend on each other. Returns the total
-/// violation of the optimality conditions.
-priv fn descend(mut f: librosa.Array, t: Target, penalty: f64, o: NmfOptions, mut rng: std.rand.Rng) -> f64 {
-    let (k, n) = (f.shape[0], f.shape[1])
-    let (l1, l2) = (std.simd.f64x4.splat(penalty * o.l1_ratio), penalty * (1.0 - o.l1_ratio))
-    let gram = t.gram.clone()
-    for r in 0..k { gram[r * k + r] += l2 }
-    let visit: Vec<u64> = [r for r in 0..k]
-    if o.shuffle { rng.shuffle(mut visit) }
+/// One multiplicative update of a strip of samples.
+priv fn multiply(rule: Rule, kk: u64, numerator: [f64], gram: [f64], mut f: [f64], mut below: [f64]) {
+    gram_times(kk, gram, f, mut below)
+    let (l1, l2) = (std.simd.f64x4.splat(rule.l1), std.simd.f64x4.splat(rule.l2))
+    let (zero, floor) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(MU_FLOOR))
+    for i in 0..3 * rule.k {
+        let x = std.simd.f64x4.load_slice(f, 4 * i)
+        let d = std.simd.f64x4.load_slice(below, 4 * i) + l1 + l2 * x
+        let step = std.simd.f64x4.load_slice(numerator, 4 * i) / std.simd.f64x4.select(d == zero, floor, d)
+        std.simd.f64x4.store_slice(x * step, mut f, 4 * i)
+    }
+}
+
+/// One pass of coordinate descent over a strip of samples, which do not depend on each other. Returns their violation of the
+/// optimality conditions. Samples that only pad the strip are zero and stay so without a violation.
+priv fn descend(rule: Rule, kk: u64, numerator: [f64], gram: [f64], mut f: [f64]) -> f64 {
     let zero = std.simd.f64x4.splat(0.0)
     let total = zero
-    let old = Vec.filled<f64>(4 * k, 0.0)
-    let numerator = Vec.filled<f64>(4 * k, 0.0)
-    let j: u64 = 0
-    while j < n {
-        let wide = std.num.min(4, n - j)
-        // Missing columns are zero and stay so without a violation.
-        if wide < 4 {
-            for v in mut old { v = 0.0 }
-            for v in mut numerator { v = 0.0 }
+    for r in rule.visit {
+        let row = gram[r * kk..(r + 1) * kk]
+        let (now, above) = (f[r * STRIP..(r + 1) * STRIP], numerator[r * STRIP..(r + 1) * STRIP])
+        let (l1, l2) = (std.simd.f64x4.splat(rule.l1), std.simd.f64x4.splat(rule.l2))
+        let (x0, x1, x2) = (std.simd.f64x4.load_slice(now, 0), std.simd.f64x4.load_slice(now, 4), std.simd.f64x4.load_slice(now, 8))
+        let g0 = l1 - std.simd.f64x4.load_slice(above, 0) + l2 * x0
+        let g1 = l1 - std.simd.f64x4.load_slice(above, 4) + l2 * x1
+        let g2 = l1 - std.simd.f64x4.load_slice(above, 8) + l2 * x2
+        // Even and odd components have their own sums, so that no addition waits for the one before.
+        let (o0, o1, o2) = (zero, zero, zero)
+        for q in 0..kk / 2 {
+            let u = f[2 * q * STRIP..2 * (q + 1) * STRIP]
+            let a = std.simd.f64x4.splat(row[2 * q])
+            g0 = std.simd.f64x4.fma(a, std.simd.f64x4.load_slice(u, 0), g0)
+            g1 = std.simd.f64x4.fma(a, std.simd.f64x4.load_slice(u, 4), g1)
+            g2 = std.simd.f64x4.fma(a, std.simd.f64x4.load_slice(u, 8), g2)
+            a = std.simd.f64x4.splat(row[2 * q + 1])
+            o0 = std.simd.f64x4.fma(a, std.simd.f64x4.load_slice(u, 12), o0)
+            o1 = std.simd.f64x4.fma(a, std.simd.f64x4.load_slice(u, 16), o1)
+            o2 = std.simd.f64x4.fma(a, std.simd.f64x4.load_slice(u, 20), o2)
         }
-        for r in 0..k {
-            for c in 0..wide {
-                old[4 * r + c] = f.data[r * n + j + c]
-                numerator[4 * r + c] = t.numerator[r * n + j + c]
+        let hess = row[r] + rule.l2
+        let xs = [x0, x1, x2]
+        let grads = [g0 + o0, g1 + o1, g2 + o2]
+        for j in 0..3u64 {
+            let (x, grad) = (xs[j], grads[j])
+            total = total + std.simd.f64x4.abs(std.simd.f64x4.select(x == zero, std.simd.f64x4.min(grad, zero), grad))
+            if hess != 0.0 {
+                let next = std.simd.f64x4.max(x - grad / std.simd.f64x4.splat(hess), zero)
+                std.simd.f64x4.store_slice(next, mut f, r * STRIP + 4 * j)
             }
         }
-        for r in visit {
-            let row = gram.view_of()[r * k..(r + 1) * k]
-            let grad = l1 - std.simd.f64x4.load_slice(numerator, 4 * r)
-            for q in 0..k { grad = std.simd.f64x4.fma(std.simd.f64x4.splat(row[q]), std.simd.f64x4.load_slice(old, 4 * q), grad) }
-            let now = std.simd.f64x4.load_slice(old, 4 * r)
-            total = total + std.simd.f64x4.abs(std.simd.f64x4.select(now == zero, std.simd.f64x4.min(grad, zero), grad))
-            if row[r] != 0.0 {
-                let next = std.simd.f64x4.max(now - grad / std.simd.f64x4.splat(row[r]), zero)
-                std.simd.f64x4.store_slice(next, mut old, 4 * r)
-            }
-        }
-        for r in 0..k { for c in 0..wide { f.data[r * n + j + c] = old[4 * r + c] } }
-        j += wide
     }
     std.simd.f64x4.reduce_add(total)
 }
