@@ -1,0 +1,408 @@
+// Kernel: the transforms and products of block convolution handle four phases of the signal at a time.
+// Reference: tests/resample_tests.blood#plain_blocks
+// Test: tests/resample_tests.blood#block filters match the plain sum at every small ratio
+/// Changing the rate of long signals by small ratios, by multiplying spectra block by block.
+///
+/// A block of input is written as `ROWS` rows of `4 down` successive samples, and one of output as rows of `4 up`. Each
+/// column is transformed by itself, so all vector operations are vertical: nothing is ever shuffled. The columns meet in
+/// a matrix product for each bin, whose entries are the spectra of the filter at the distances between the columns. That
+/// product takes the place of the last pass of a full transform, of the first pass back and of the reordering in between.
+/// The filter being real, two blocks fit into the real and the imaginary part of one transform.
+namespace librosa.resampling
+
+/// Four numbers that never straddle two cache lines.
+@derive(Copy)
+@align(32)
+pub struct Four { pub v: [f64; 4] }
+@inline(always)
+priv fn Four.get(a: Four) -> simd<f64, 4> { std.simd.f64x4.from_array(a.v) }
+@inline(always)
+priv fn four(v: simd<f64, 4>) -> Four { Four { v: std.simd.f64x4.to_array(v) } }
+priv fn fours(n: u64) -> Vec<Four> { Vec.filled<Four>(n, Four { v: [0.0; 4] }) }
+
+/// Rows in a block: four passes of radix 4.
+pub const ROWS: u64 = 256
+
+@derive(Copy)
+priv struct Factor { re: Four, im: Four }
+
+/// Filters a signal and changes its rate by `up / down`.
+pub struct Blocks {
+    pub up: u64
+    pub down: u64
+    /// This many rows at each end of a block suffer from the block being treated as periodic.
+    lead: u64
+    /// `exp(-2 pi i j p / 4 q)` for `0 < j < 4`, `p < q` and `q` of 64, 16 and 4. `j` changes fastest.
+    tw_re: Vec<f64>
+    tw_im: Vec<f64>
+    /// Rows of the transform that hold bins `k` and `ROWS - k`.
+    pairs: Vec<(u64, u64)>
+    /// For each pair, at the first of its bins, the matrix of the filter: for each vector of the output and each column of the
+    /// input, the factors by which the column enters that vector.
+    factors: Vec<Factor>
+}
+
+/// The filter with the even impulse response `taps[|t|]`, where `t` is in units of `1 / up` input samples.
+pub fn Blocks.new(taps: [f64], up: u64, down: u64) -> Blocks {
+    let (columns, rows) = (4 * down, ROWS)
+    let period = columns * up * rows
+    assert 2 * taps.len() <= period && columns <= 256
+    let (tw_re, tw_im): (Vec<f64>, Vec<f64>) = ([], [])
+    for q in [64u64, 16, 4] {
+        for p in 0..q {
+            for j in 1..4u64 {
+                let z = librosa.Complex.from_polar(1.0, -std.f64.TAU * (j * p).to_f64() / (4 * q).to_f64())
+                tw_re.push(z.re)
+                tw_im.push(z.im)
+            }
+        }
+    }
+    // Column `i` of the output lies `i down - j up` after column `j` of the input. The spectra for all these distances from
+    // `-shift` on are found in one go.
+    let shift = (columns - 1) * up
+    let width = (shift + 4 * up * down + 3) / 4
+    let (re, im) = (Vec.filled<f64>(4 * rows * width, 0.0), Vec.filled<f64>(4 * rows * width, 0.0))
+    let (zr, zi) = (fours(rows * width), fours(rows * width))
+    let gain = 1.0 / rows.to_f64()
+    for r in 0..rows {
+        for i in 0..4 * width {
+            let t = (r * columns * up + i + period - shift) % period
+            let d = std.num.min(t, period - t)
+            if d < taps.len() { re[4 * r * width + i] = gain * taps[d] }
+        }
+    }
+    forward(tw_re, tw_im, width, width, re, im, mut zr, mut zi)
+    // `bin_row` is its own inverse. Going through the rows from first to last suits the cache.
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity(rows / 2 + 1)
+    for p in 0..rows {
+        let m = bin_row((rows - bin_row(p)) % rows)
+        if p <= m { pairs.push((p, m)) }
+    }
+    let factors: Vec<Factor> = Vec.with_capacity(pairs.len() * up * columns)
+    for (p, _) in pairs {
+        for v in 0..up {
+            for j in 0..columns {
+                let f = Factor { re: Four { v: [0.0; 4] }, im: Four { v: [0.0; 4] } }
+                for i in 0..4 {
+                    let t = (4 * v + i) * down + shift - j * up
+                    f.re.v[i] = zr[p * width + t / 4].v[t % 4]
+                    f.im.v[i] = zi[p * width + t / 4].v[t % 4]
+                }
+                factors.push(f)
+            }
+        }
+    }
+    // How far a row looks beyond itself.
+    let lead = (taps.len() - 1 + columns * up - 1) / (columns * up)
+    assert 2 * lead < ROWS
+    Blocks { up, down, lead, tw_re: move tw_re, tw_im: move tw_im, pairs: move pairs, factors: move factors }
+}
+
+/// The row in which `forward` leaves bin `k`: its four digits to base 4 in the opposite order.
+priv fn bin_row(k: u64) -> u64 { (k & 3) << 6 | (k >> 2 & 3) << 4 | (k >> 4 & 3) << 2 | k >> 6 }
+
+/// The input samples from the start of one block to that of the next.
+pub fn Blocks.stride(b: Blocks) -> u64 { (ROWS - 2 * b.lead) * 4 * b.down }
+/// The most samples that `run` offers at once.
+pub fn Blocks.most(b: Blocks) -> u64 { (ROWS - 2 * b.lead) * 4 * b.up }
+
+/// Computes `count` output samples, the first of which lies `before` rows ahead of the start of `x`, and calls `take(part, n)` for
+/// one run of them after the other, which are the first `n` numbers in `part`. Zeros surround `x`. Returns whether all input was
+/// finite; if it says no, sums may just have overflowed.
+pub fn Blocks.run(b: Blocks, x: [f64], before: u64, count: u64, take: ([Four], u64) -> () from { take }) -> bool {
+    let columns = 4 * b.down
+    let span = ROWS * columns
+    let (re, im) = (fours(ROWS * b.down), fours(ROWS * b.down))
+    let (out_re, out_im) = (fours(ROWS * b.up), fours(ROWS * b.up))
+    // Room for output whose parts have to be put together, and for blocks that reach beyond the signal.
+    let (whole, edge): (Vec<Four>, Vec<f64>) = (if b.up > part_of(b.up) { fours(ROWS * b.up) } else { [] }, [])
+    // A block starts this much before its first useful sample.
+    let front = (b.lead + before) * columns
+    let (from, made, finite) = (0u64, 0u64, true)
+    while made < count {
+        let second = from + b.stride()
+        if from >= front && second - front + span <= x.len() {
+            b.forward(x[from - front..from - front + span], x[second - front..second - front + span], mut re, mut im)
+        } else {
+            edge.clear()
+            for start in [from, second] {
+                for i in start..start + span { edge.push(if i >= front && i - front < x.len() { x[i - front] } else { 0.0 }) }
+            }
+            b.forward(edge.view_of()[..span], edge.view_of()[span..], mut re, mut im)
+        }
+        // The first bins are sums over all samples.
+        for d in 0..b.down {
+            let (u, v) = (re[place(b.down, 0, d)].v, im[place(b.down, 0, d)].v)
+            for i in 0..4 { if !(u[i] - u[i] == 0.0 && v[i] - v[i] == 0.0) { finite = false } }
+        }
+        b.product(re, im, mut out_re, mut out_im)
+        b.backward(mut out_re, mut out_im)
+        let (at, end) = (b.lead * b.up, (ROWS - b.lead) * b.up)
+        for half in 0..2u64 {
+            let n = std.num.min(b.most(), count - made)
+            if n == 0 { break }
+            made += n
+            let y = if half == 0 { out_re.view_of() } else { out_im.view_of() }
+            if whole.is_empty() {
+                take(y[at..end], n)
+            } else {
+                gather(b.up, y, b.lead, ROWS - b.lead, mut whole)
+                take(whole.view_of()[at..end], n)
+            }
+        }
+        from += 2 * b.stride()
+    }
+    finite
+}
+
+// Rows of more than two vectors are taken apart, so that what a transform works on fits into the first-level cache.
+/// How many vectors of a row of `width` stay together: one or two.
+@inline(always)
+priv fn part_of(width: u64) -> u64 { if width % 2 == 0 { 2 } else { 1 } }
+/// Where vector `i` of a row is.
+@overflow(wrap)
+@inline(always)
+priv fn place(width: u64, row: u64, i: u64) -> u64 {
+    let part = part_of(width)
+    i / part * part * ROWS + row * part + i % part
+}
+
+/// Puts the vectors of rows `from..to` side by side.
+@overflow(wrap)
+priv fn gather(width: u64, y: [Four], from: u64, to: u64, mut whole: [Four]) {
+    let part = part_of(width)
+    for g in 0..width / part {
+        let ys = y[g * part * ROWS..(g + 1) * part * ROWS]
+        for r in from..to { for i in 0..part { whole[r * width + g * part + i] = ys[r * part + i] } }
+    }
+}
+
+/// Sets `to` to the first numbers in `from`.
+pub fn unpack(from: [Four], mut to: [f64]) {
+    let (n, i) = (to.len(), 0u64)
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(from[i / 4].get(), mut to, i)
+        i += 4
+    }
+    while i < n {
+        to[i] = from[i / 4].v[i % 4]
+        i += 1
+    }
+}
+
+/// Appends the first `n` numbers in `from` to `out`.
+pub fn append(mut out: Vec<f64>, from: [Four], n: u64) {
+    let end = out.len() + n
+    out.reserve(n + 4)
+    for x in from[..(n + 3) / 4] { out.items.copy_from_slice(out.len(), x.v, 0, 4) }
+    out.truncate(end)
+}
+
+/// Transforms the columns of a block, whose real and imaginary parts are `xr` and `xi`.
+priv fn Blocks.forward(b: Blocks, xr: [f64], xi: [f64], mut re: [Four], mut im: [Four]) {
+    let part = part_of(b.down)
+    let size = ROWS * part
+    for g in 0..b.down / part {
+        forward(b.tw_re, b.tw_im, part, b.down, xr[4 * part * g..], xi[4 * part * g..], mut re[g * size..(g + 1) * size], mut im[g * size..(g + 1) * size])
+    }
+}
+priv fn Blocks.backward(b: Blocks, mut re: [Four], mut im: [Four]) {
+    let part = part_of(b.up)
+    let size = ROWS * part
+    for g in 0..b.up / part {
+        backward(b.tw_re, b.tw_im, part, mut re[g * size..(g + 1) * size], mut im[g * size..(g + 1) * size])
+    }
+}
+
+/// Transforms each column of `ROWS` rows of `width` vectors. In `xr` and `xi`, the real and imaginary parts, a row starts `step`
+/// vectors after the one before. The bins end up in the order of `bin_row`.
+priv fn forward(wr: [f64], wi: [f64], width: u64, step: u64, xr: [f64], xi: [f64], mut re: [Four], mut im: [Four]) {
+    match (width, step) {
+        (1, 1) => forward_at(1, 1, wr, wi, xr, xi, mut re, mut im)
+        (2, 2) => forward_at(2, 2, wr, wi, xr, xi, mut re, mut im)
+        (1, _) => forward_at(1, step, wr, wi, xr, xi, mut re, mut im)
+        (2, _) => forward_at(2, step, wr, wi, xr, xi, mut re, mut im)
+        _ => forward_at(width, step, wr, wi, xr, xi, mut re, mut im)
+    }
+}
+@inline(always)
+priv fn forward_at(width: u64, step: u64, wr: [f64], wi: [f64], xr: [f64], xi: [f64], mut re: [Four], mut im: [Four]) {
+    let used = 4 * ((ROWS - 1) * step + width)
+    split_first(width, step, wr[..192], wi[..192], xr[..used], xi[..used], mut re[..ROWS * width], mut im[..ROWS * width])
+    split(16, width, true, wr[192..240], wi[192..240], mut re[..ROWS * width], mut im[..ROWS * width])
+    split(4, width, true, wr[240..252], wi[240..252], mut re[..ROWS * width], mut im[..ROWS * width])
+    split(1, width, false, wr[..3], wi[..3], mut re[..ROWS * width], mut im[..ROWS * width])
+}
+/// Undoes `forward`, except that the result is `ROWS` times too large.
+priv fn backward(wr: [f64], wi: [f64], width: u64, mut re: [Four], mut im: [Four]) {
+    if width == 1 { backward_at(1, wr, wi, mut re, mut im) } else { backward_at(2, wr, wi, mut re, mut im) }
+}
+@inline(always)
+priv fn backward_at(width: u64, wr: [f64], wi: [f64], mut re: [Four], mut im: [Four]) {
+    join(1, width, false, wr[..3], wi[..3], mut re[..ROWS * width], mut im[..ROWS * width])
+    join(4, width, true, wr[240..252], wi[240..252], mut re[..ROWS * width], mut im[..ROWS * width])
+    join(16, width, true, wr[192..240], wi[192..240], mut re[..ROWS * width], mut im[..ROWS * width])
+    join(64, width, true, wr[..192], wi[..192], mut re[..ROWS * width], mut im[..ROWS * width])
+}
+
+/// Four complex numbers.
+@derive(Copy)
+priv struct V { re: simd<f64, 4>, im: simd<f64, 4> }
+@inline(always)
+priv fn V.add(a: V, b: V) -> V { V { re: a.re + b.re, im: a.im + b.im } }
+@inline(always)
+priv fn V.sub(a: V, b: V) -> V { V { re: a.re - b.re, im: a.im - b.im } }
+/// `a - i b`
+@inline(always)
+priv fn V.sub_i(a: V, b: V) -> V { V { re: a.re + b.im, im: a.im - b.re } }
+/// `a + i b`
+@inline(always)
+priv fn V.add_i(a: V, b: V) -> V { V { re: a.re - b.im, im: a.im + b.re } }
+/// `a w`, or just `a`.
+@inline(always)
+priv fn V.turned(a: V, turn: bool, w: V) -> V {
+    if !turn { return a }
+    V { re: std.simd.f64x4.fma(a.re, w.re, -(a.im * w.im)), im: std.simd.f64x4.fma(a.re, w.im, a.im * w.re) }
+}
+/// `a` times the conjugate of `w`, or just `a`.
+@inline(always)
+priv fn V.back(a: V, turn: bool, w: V) -> V {
+    if !turn { return a }
+    V { re: std.simd.f64x4.fma(a.re, w.re, a.im * w.im), im: std.simd.f64x4.fma(a.im, w.re, -(a.re * w.im)) }
+}
+@inline(always)
+priv fn factor(wr: [f64], wi: [f64], i: u64) -> V { V { re: std.simd.f64x4.splat(wr[i]), im: std.simd.f64x4.splat(wi[i]) } }
+@inline(always)
+priv fn take(xr: [Four], xi: [Four], i: u64) -> V { V { re: xr[i].get(), im: xi[i].get() } }
+@inline(always)
+priv fn take_plain(xr: [f64], xi: [f64], i: u64) -> V {
+    V { re: std.simd.f64x4.load_slice(xr, 4 * i), im: std.simd.f64x4.load_slice(xi, 4 * i) }
+}
+@inline(always)
+priv fn V.put(a: V, mut xr: [Four], mut xi: [Four], i: u64) {
+    xr[i] = four(a.re)
+    xi[i] = four(a.im)
+}
+
+/// Splits each transform of `4 q` rows into four of `q` rows, for one remainder of the bins by 4 each.
+@overflow(wrap)
+@inline(always)
+priv fn split(q: u64, width: u64, turn: bool, wr: [f64], wi: [f64], mut xr: [Four], mut xi: [Four]) {
+    let gap = q * width
+    let from: u64 = 0
+    while from < ROWS * width {
+        for p in 0..q {
+            let w = [factor(wr, wi, 3 * p), factor(wr, wi, 3 * p + 1), factor(wr, wi, 3 * p + 2)]
+            for i in from + p * width..from + p * width + width {
+                split4(take(xr, xi, i), take(xr, xi, i + gap), take(xr, xi, i + 2 * gap), take(xr, xi, i + 3 * gap), turn, w, mut xr, mut xi, i, gap)
+            }
+        }
+        from += 4 * gap
+    }
+}
+/// `split` for `q = 64`, out of place. Rows of the input start `step` vectors apart.
+@overflow(wrap)
+@inline(always)
+priv fn split_first(width: u64, step: u64, wr: [f64], wi: [f64], xr: [f64], xi: [f64], mut yr: [Four], mut yi: [Four]) {
+    let gap = 64 * width
+    for p in 0..64u64 {
+        let w = [factor(wr, wi, 3 * p), factor(wr, wi, 3 * p + 1), factor(wr, wi, 3 * p + 2)]
+        for i in 0..width {
+            let (j, far) = (p * step + i, 64 * step)
+            split4(
+                take_plain(xr, xi, j), take_plain(xr, xi, j + far), take_plain(xr, xi, j + 2 * far), take_plain(xr, xi, j + 3 * far)
+                true, w, mut yr, mut yi, p * width + i, gap
+            )
+        }
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn split4(a: V, b: V, c: V, d: V, turn: bool, w: [V; 3], mut xr: [Four], mut xi: [Four], i: u64, gap: u64) {
+    let (ac, ca, bd, db) = (a.add(c), a.sub(c), b.add(d), b.sub(d))
+    ac.add(bd).put(mut xr, mut xi, i)
+    ca.sub_i(db).turned(turn, w[0]).put(mut xr, mut xi, i + gap)
+    ac.sub(bd).turned(turn, w[1]).put(mut xr, mut xi, i + 2 * gap)
+    ca.add_i(db).turned(turn, w[2]).put(mut xr, mut xi, i + 3 * gap)
+}
+
+/// The inverse of `split`, except that the result is four times too large.
+@overflow(wrap)
+@inline(always)
+priv fn join(q: u64, width: u64, turn: bool, wr: [f64], wi: [f64], mut xr: [Four], mut xi: [Four]) {
+    let gap = q * width
+    let from: u64 = 0
+    while from < ROWS * width {
+        for p in 0..q {
+            let (u, v, w) = (factor(wr, wi, 3 * p), factor(wr, wi, 3 * p + 1), factor(wr, wi, 3 * p + 2))
+            for i in from + p * width..from + p * width + width {
+                let (a, b) = (take(xr, xi, i), take(xr, xi, i + gap).back(turn, u))
+                let (c, d) = (take(xr, xi, i + 2 * gap).back(turn, v), take(xr, xi, i + 3 * gap).back(turn, w))
+                let (ac, ca, bd, db) = (a.add(c), a.sub(c), b.add(d), b.sub(d))
+                ac.add(bd).put(mut xr, mut xi, i)
+                ca.add_i(db).put(mut xr, mut xi, i + gap)
+                ac.sub(bd).put(mut xr, mut xi, i + 2 * gap)
+                ca.sub_i(db).put(mut xr, mut xi, i + 3 * gap)
+            }
+        }
+        from += 4 * gap
+    }
+}
+
+/// Multiplies the vector of columns in each bin by the matrix of the filter.
+priv fn Blocks.product(b: Blocks, re: [Four], im: [Four], mut out_re: [Four], mut out_im: [Four]) {
+    match (b.up, b.down) {
+        (1, 1) => b.product_at(1, 1, re, im, mut out_re, mut out_im)
+        (1, 2) => b.product_at(1, 2, re, im, mut out_re, mut out_im)
+        (2, 1) => b.product_at(2, 1, re, im, mut out_re, mut out_im)
+        (3, 1) => b.product_at(3, 1, re, im, mut out_re, mut out_im)
+        (4, 1) => b.product_at(4, 1, re, im, mut out_re, mut out_im)
+        (1, 4) => b.product_at(1, 4, re, im, mut out_re, mut out_im)
+        _ => b.product_at(b.up, b.down, re, im, mut out_re, mut out_im)
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn Blocks.product_at(b: Blocks, up: u64, down: u64, re: [Four], im: [Four], mut out_re: [Four], mut out_im: [Four]) {
+    // The compiler must not know the number of columns if there are many. It would unroll the loop over them and then run out
+    // of registers.
+    let (columns, zero) = (if down == 1 { 4 } else { 4 * b.down }, std.simd.f64x4.splat(0.0))
+    // One bin of the input and the opposite one, side by side.
+    let (ar, ai, br, bi) = ([0.0f64; 256], [0.0f64; 256], [0.0f64; 256], [0.0f64; 256])
+    let table = b.factors.view_of()
+    for (p, m) in b.pairs {
+        for d in 0..down {
+            let (i, j) = (place(down, p, d), place(down, m, d))
+            std.simd.f64x4.store_slice(re[i].get(), mut ar, 4 * d)
+            std.simd.f64x4.store_slice(im[i].get(), mut ai, 4 * d)
+            std.simd.f64x4.store_slice(re[j].get(), mut br, 4 * d)
+            std.simd.f64x4.store_slice(im[j].get(), mut bi, 4 * d)
+        }
+        for v in 0..up {
+            // Eight sums hide the latency of the additions, and fit into the registers together with what one column needs.
+            // Bins `k` and `-k` have conjugate factors, so both take the same ones out of memory.
+            let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+            let (t0, t1, t2, t3) = (zero, zero, zero, zero)
+            let row = table[..columns]
+            for j in 0..row.len() {
+                let (f, g) = (row[j].re.get(), row[j].im.get())
+                let (a, c) = (std.simd.f64x4.splat(ar[j & 255]), std.simd.f64x4.splat(ai[j & 255]))
+                s0 = std.simd.f64x4.fma(a, f, s0)
+                s1 = std.simd.f64x4.fma(c, g, s1)
+                s2 = std.simd.f64x4.fma(a, g, s2)
+                s3 = std.simd.f64x4.fma(c, f, s3)
+                let (e, h) = (std.simd.f64x4.splat(br[j & 255]), std.simd.f64x4.splat(bi[j & 255]))
+                t0 = std.simd.f64x4.fma(e, f, t0)
+                t1 = std.simd.f64x4.fma(h, g, t1)
+                t2 = std.simd.f64x4.fma(e, g, t2)
+                t3 = std.simd.f64x4.fma(h, f, t3)
+            }
+            table = table[columns..]
+            let (i, j) = (place(up, p, v), place(up, m, v))
+            out_re[i] = four(s0 - s1)
+            out_im[i] = four(s2 + s3)
+            out_re[j] = four(t0 + t1)
+            out_im[j] = four(t3 - t2)
+        }
+    }
+}
