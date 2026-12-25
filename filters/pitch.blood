@@ -1,0 +1,129 @@
+namespace librosa.filters
+
+/// The frequency of MIDI note 0.
+priv const MIDI0_HZ: f64 = 8.175798915643707
+
+pub struct PitchFilterbankOptions {
+    pub n_pitches: u64 = 128
+    /// The first centre in Hz; by default MIDI note 0 for 128 equal-tempered semitones, else C1.
+    pub fmin: Option<f64> = .None
+    pub intervals: librosa.IntervalSet = .Equal
+    pub bins_per_octave: u64 = 12
+    /// Deviation in fractions of a bin; only used by equal temperament.
+    pub tuning: f64 = 0.0
+    pub window: Shape = .Boxcar
+    pub norm: Norm = .None
+}
+
+/// Filters centred on the pitches of a tuning system, `(n_pitches, bins)`.
+pub fn pitch_filterbank(bins: Bins, options: PitchFilterbankOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let centres = pitches(options.n_pitches, options.fmin, options.intervals, options.bins_per_octave, options.tuning)?
+    frequency_filterbank(bin_freqs(bins)?, centres, .{ window: options.window, scale: .Log, norm: options.norm })?
+}
+
+priv fn pitches(
+    n_pitches: u64,
+    fmin: Option<f64>,
+    intervals: librosa.IntervalSet,
+    bins_per_octave: u64,
+    tuning: f64,
+) -> Vec<f64> fails { librosa.Error } {
+    let midi = intervals is .Equal && n_pitches == 128 && bins_per_octave == 12
+    let low = fmin ?? (if midi { MIDI0_HZ } else { C1_HZ })
+    librosa.interval_frequencies(n_pitches, low, intervals, .{ bins_per_octave, tuning })?
+}
+
+pub struct PitchBasisOptions {
+    pub n_pitches: u64 = 84
+    /// The first pitch in Hz; by default MIDI note 0 for 128 equal-tempered semitones, else C1.
+    pub fmin: Option<f64> = .None
+    pub intervals: librosa.IntervalSet = .Equal
+    pub bins_per_octave: u64 = 12
+    /// Deviation in fractions of a bin; only used by equal temperament.
+    pub tuning: f64 = 0.0
+    /// The lobe drawn at each harmonic.
+    pub window: Shape = .Triangle
+    /// Multiples of the fundamental; by default every whole one below the highest frequency.
+    pub harmonics: Option<Vec<f64>> = .None
+    /// One per harmonic; `1 / harmonic` by default. Ignored without `harmonics`.
+    pub harmonic_weights: Option<Vec<f64>> = .None
+    /// Added to every element, so that multiplicative updates can change all of them.
+    pub offset: f64 = 1e-4
+    /// The number of noise-floor columns from `dct_residual_basis`.
+    pub n_residual: u64 = 5
+    /// Noise-floor columns to use instead.
+    pub residual: Option<librosa.Array> = .None
+    /// The norm each column is scaled by.
+    pub norm: Option<f64> = .Some(2.0)
+}
+
+/// Harmonic templates for non-negative matrix factorization: `(bins, n_pitches + residuals)`.
+pub fn pitch_basis(bins: Bins, options: PitchBasisOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let freq_in = bin_freqs(bins)?
+    if freq_in.is_empty() { fail bad("freq_in must be a non-empty 1D array") }
+    check_sorted(freq_in)?
+    if options.offset < 0.0 { fail bad("offset must be non-negative, given: ${options.offset}") }
+    if options.harmonics is .Some(h) && options.harmonic_weights is .Some(w) && w.len() != h.len() {
+        fail bad("harmonic_weights length (${w.len()}) must match harmonics length (${h.len()})")
+    }
+    let roots = pitches(options.n_pitches, options.fmin, options.intervals, options.bins_per_octave, options.tuning)?
+    let top = freq_in[freq_in.len() - 1]
+    let tol = (1.0 / (2.0 * options.bins_per_octave.to_f64())).exp2() - 1.0
+
+    let rest = match options.residual {
+        .Some(r) => if r.ndim() == 1 { librosa.Array.new([r.len(), 1], r.data.clone()) } else { r.clone() }
+        .None => dct_residual_basis(freq_in.len(), options.n_residual, options.norm)?
+    }
+    if rest.ndim() != 2 || rest.rows() != freq_in.len() {
+        fail bad("residual must have ${freq_in.len()} rows to match freq_in")
+    }
+    let (n, p, r) = (freq_in.len(), roots.len(), rest.cols())
+    let cols = p + r
+    let out = librosa.Array.zeros([n, cols])
+    for j in 0..p {
+        let count = match options.harmonics {
+            .Some(h) => h.len()
+            .None => std.num.max((top / ((1.0 - tol) * roots[j])).floor().to_u64(), 1)
+        }
+        for k in 0..count {
+            let h = if options.harmonics is .Some(list) { list[k] } else { (k + 1).to_f64() }
+            let w = if options.harmonics.is_some() && options.harmonic_weights is .Some(list) {
+                list[k]
+            } else { 1.0 / h }
+            let centre = h * roots[j]
+            if centre > top + 1e-6 { continue }
+            let half = centre * tol
+            let hit = false
+            let nearest: u64 = 0
+            for i in 0..n {
+                let d = (freq_in[i] - centre).abs()
+                if d < (freq_in[nearest] - centre).abs() { nearest = i }
+                if d < half {
+                    hit = true
+                    out.data[i * cols + j] += w * lobe(options.window, d / half)
+                }
+            }
+            if !hit { out.data[nearest * cols + j] += w }
+        }
+    }
+    for i in 0..n {
+        for j in 0..r { out.data[i * cols + p + j] = rest.data[i * r + j] }
+    }
+    if options.offset > 0.0 {
+        for x in mut out.data { x += options.offset }
+    }
+    if options.norm is .Some(q) { normalize_cols(mut out, q)? }
+    out
+}
+
+/// One side of a harmonic's lobe, from its centre at 0 to its edge at 1.
+priv fn lobe(shape: Shape, u: f64) -> f64 {
+    match shape {
+        .Boxcar => 1.0
+        .Triangle => 1.0 - u
+        .Hann => 0.5 + 0.5 * (std.f64.PI * u).cos()
+        .Cosine => (0.5 * std.f64.PI * u).cos()
+        .Gaussian => (-2.0 * u * u).exp()
+        .Custom(f) => f(u)
+    }
+}

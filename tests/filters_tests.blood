@@ -1,0 +1,372 @@
+namespace librosa.tests
+
+priv fn filters_fix(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.testkit.real("filters/$name")?
+}
+priv fn filters_diff(
+    got: librosa.Array,
+    name: str,
+    rtol: f64 = 1e-9,
+    atol: f64 = 1e-12,
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, filters_fix(name)?, rtol, atol)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+priv fn filters_shape(k: u64) -> librosa.filters.Shape {
+    match k {
+        0 => .Triangle
+        1 => .Boxcar
+        2 => .Hann
+        3 => .Cosine
+        4 => .Gaussian
+        _ => .Custom { f: { u => 1.0 - u * u } }
+    }
+}
+const SHAPES: [str; 6] = ["triangle", "boxcar", "hann", "cosine", "gaussian", "custom"]
+
+test "mel matches librosa" {
+    provide { std.sys.Host } {
+        assert filters_diff(librosa.filters.mel(8000.0, 256, .{ n_mels: 20 })?, "mel")? == ""
+        let r = librosa.filters.mel(8000.0, 256, .{
+            n_mels: 16
+            fmin: 100.0
+            fmax: .Some(3000.0)
+            htk: true
+            norm: .None
+        })?
+        assert filters_diff(r, "mel_htk")? == ""
+        r = librosa.filters.mel(8000.0, 128, .{ n_mels: 10, norm: .P(1.0) })?
+        assert filters_diff(r, "mel_l1")? == ""
+        r = librosa.filters.mel(8000.0, 128, .{ n_mels: 40, norm: .P(std.f64.INFINITY) })?
+        assert filters_diff(r, "mel_inf")? == ""
+        r = librosa.filters.mel(8000.0, 128, .{ n_mels: 10, norm: .P(3.0) })?
+        assert filters_diff(r, "mel_l3")? == ""
+    }
+    assert is_parameter_error(try librosa.filters.mel(8000.0, 128, .{ norm: .P(-2.0) }))
+    assert is_parameter_error(try librosa.filters.mel(8000.0, 0))
+}
+
+test "chroma matches librosa" {
+    provide { std.sys.Host } {
+        assert filters_diff(librosa.filters.chroma(8000.0, 256)?, "chroma")? == ""
+        let r = librosa.filters.chroma(8000.0, 129, .{
+            n_chroma: 24
+            tuning: 0.3
+            ctroct: 4.0
+            octwidth: .Some(1.0)
+            norm: .Some(1.0)
+            base_c: false
+        })?
+        assert filters_diff(r, "chroma_24")? == ""
+        r = librosa.filters.chroma(8000.0, 128, .{ n_chroma: 13, octwidth: .None, norm: .None })?
+        assert filters_diff(r, "chroma_13")? == ""
+    }
+    assert is_parameter_error(try librosa.filters.chroma(8000.0, 128, .{ n_chroma: 0 }))
+    assert is_parameter_error(try librosa.filters.chroma(8000.0, 1))
+}
+
+test "frequency_filterbank shapes and scales" {
+    provide { std.sys.Host } {
+        let (f_in, f_out) = (filters_fix("f_in")?.data, filters_fix("f_out")?.data)
+        for k in 0..SHAPES.len() {
+            let name = SHAPES[k]
+            let r = librosa.filters.frequency_filterbank(f_in, f_out, .{ window: filters_shape(k), norm: .Slaney })?
+            assert filters_diff(r, "ff_$name")? == ""
+            r = librosa.filters.frequency_filterbank(f_in, f_out, .{
+                window: filters_shape(k)
+                scale: .Log
+                norm: .Slaney
+            })?
+            assert filters_diff(r, "ff_log_$name")? == ""
+            r = librosa.filters.frequency_filterbank(f_in, f_out, .{
+                window: filters_shape(k)
+                bandwidths: .Some([90.0, 100.0, 150.0, 300.0, 800.0])
+                norm: .P(2.0)
+            })?
+            assert filters_diff(r, "ff_bw_$name")? == ""
+        }
+        let r = librosa.filters.frequency_filterbank(f_in, f_out, .{ bandwidths: .Some([0.5]), scale: .Log })?
+        assert filters_diff(r, "ff_log_bw")? == ""
+    }
+}
+
+test "frequency_filterbank refuses bad arguments" {
+    let up: Vec<f64> = [1.0, 2.0, 3.0]
+    assert is_parameter_error(try librosa.filters.frequency_filterbank(up, []))
+    assert is_parameter_error(try librosa.filters.frequency_filterbank(up, [2.0]))
+    assert is_parameter_error(try librosa.filters.frequency_filterbank(up, [2.0, 2.0]))
+    assert is_parameter_error(try librosa.filters.frequency_filterbank([2.0, 1.0], up))
+    assert is_parameter_error(try librosa.filters.frequency_filterbank(up, [0.0, 1.0], .{ scale: .Log }))
+    assert is_parameter_error(try librosa.filters.frequency_filterbank(up, up, .{ bandwidths: .Some([0.0]) }))
+    assert is_parameter_error(try librosa.filters.frequency_filterbank(up, up, .{ bandwidths: .Some([1.0, 1.0]) }))
+}
+
+test "logfrequency matches librosa" {
+    provide { std.sys.Host } {
+        let f_in = filters_fix("f_in")?.data
+        assert filters_diff(librosa.filters.logfrequency(.Fft { sr: 4000.0, n_fft: 64 })?, "logf")? == ""
+        let r = librosa.filters.logfrequency(.At(move f_in), .{
+            bins_per_octave: 6
+            fmin: .Some(60.0)
+            tuning: 0.4
+            window: .Hann
+            norm: .None
+        })?
+        assert filters_diff(r, "logf_opts")? == ""
+        r = librosa.filters.logfrequency(.Fft { sr: 4000.0, n_fft: 256 }, .{ n_bins: .Some(9), fmin: .Some(200.0) })?
+        assert filters_diff(r, "logf_n")? == ""
+    }
+    let bins = librosa.filters.Bins.Fft { sr: 4000.0, n_fft: 64 }
+    assert is_parameter_error(try librosa.filters.logfrequency(bins, .{ fmin: .Some(0.0) }))
+    assert is_parameter_error(try librosa.filters.logfrequency(bins, .{ fmin: .Some(2000.0) }))
+    assert is_parameter_error(try librosa.filters.logfrequency(bins, .{ n_bins: .Some(0) }))
+    assert is_parameter_error(try librosa.filters.logfrequency(.At([])))
+}
+
+test "pitch_filterbank matches librosa" {
+    provide { std.sys.Host } {
+        let f_in = filters_fix("f_in")?.data
+        assert filters_diff(librosa.filters.pitch_filterbank(.Fft { sr: 4000.0, n_fft: 48 })?, "pitch")? == ""
+        let r = librosa.filters.pitch_filterbank(.At(f_in.clone()), .{
+            n_pitches: 30
+            intervals: .Ji5
+            window: .Triangle
+            norm: .Slaney
+        })?
+        assert filters_diff(r, "pitch_ji5")? == ""
+        r = librosa.filters.pitch_filterbank(.At(f_in.clone()), .{
+            n_pitches: 12
+            fmin: .Some(100.0)
+            intervals: .Ratios([1.0, 1.25, 1.5])
+            window: .Hann
+            norm: .P(1.0)
+        })?
+        assert filters_diff(r, "pitch_ratios")? == ""
+        r = librosa.filters.pitch_filterbank(.At(move f_in), .{
+            n_pitches: 20
+            bins_per_octave: 24
+            tuning: 0.4
+            fmin: .Some(300.0)
+        })?
+        assert filters_diff(r, "pitch_tuned")? == ""
+    }
+}
+
+test "pitch_basis matches librosa" {
+    provide { std.sys.Host } {
+        let f_in = filters_fix("f_in")?.data
+        for k in 0..SHAPES.len() {
+            let r = librosa.filters.pitch_basis(.At(f_in.clone()), .{
+                n_pitches: 7
+                fmin: .Some(150.0)
+                window: filters_shape(k)
+            })?
+            assert filters_diff(r, "basis_${SHAPES[k]}")? == ""
+        }
+        let r = librosa.filters.pitch_basis(.Fft { sr: 4000.0, n_fft: 64 }, .{ n_pitches: 24 })?
+        assert filters_diff(r, "basis_default")? == ""
+        r = librosa.filters.pitch_basis(.At(f_in.clone()), .{
+            n_pitches: 5
+            fmin: .Some(100.0)
+            harmonics: .Some([1.0, 2.0, 3.5])
+            harmonic_weights: .Some([1.0, 0.5, 0.3])
+            offset: 0.0
+            n_residual: 0
+            norm: .None
+        })?
+        assert filters_diff(r, "basis_harm")? == ""
+        r = librosa.filters.pitch_basis(.At(f_in.clone()), .{
+            n_pitches: 5
+            fmin: .Some(100.0)
+            harmonics: .Some([1.0, 2.0])
+            residual: .Some(filters_fix("residual")?)
+            norm: .Some(1.0)
+        })?
+        assert filters_diff(r, "basis_residual")? == ""
+        assert filters_diff(librosa.filters.dct_residual_basis(20, 6)?, "dct_basis")? == ""
+        assert filters_diff(librosa.filters.dct_residual_basis(9, 3, .None)?, "dct_basis_raw")? == ""
+    }
+    let bins = librosa.filters.Bins.At { freqs: [100.0, 200.0, 300.0] }
+    assert is_parameter_error(try librosa.filters.pitch_basis(bins, .{ offset: -1.0 }))
+    assert is_parameter_error(try librosa.filters.pitch_basis(bins, .{ residual: .Some(librosa.Array.zeros([4])) }))
+    assert is_parameter_error(
+        try librosa.filters.pitch_basis(bins, .{ harmonics: .Some([1.0]), harmonic_weights: .Some([1.0, 2.0]) }),
+    )
+    assert is_parameter_error(try librosa.filters.pitch_basis(.At([])))
+    assert is_parameter_error(try librosa.filters.pitch_basis(.At([2.0, 1.0])))
+}
+
+/// Lengths followed by the cutoff, as the fixtures store them.
+priv fn filters_lengths(move r: librosa.filters.WaveletLengths) -> librosa.Array {
+    let librosa.filters.WaveletLengths { lengths, f_cutoff } = move r
+    lengths.push(f_cutoff)
+    librosa.Array.from_vec(move lengths)
+}
+
+test "wavelet lengths match librosa" {
+    provide { std.sys.Host } {
+        let f = filters_fix("freqs")?.data
+        let alpha = librosa.Array.from_vec(librosa.filters.relative_bandwidth(f)?)
+        assert filters_diff(alpha, "rel_bw")? == ""
+        assert filters_diff(filters_lengths(librosa.filters.wavelet_lengths(f)?), "lengths_default")? == ""
+        let r = librosa.filters.wavelet_lengths(f, .{ gamma: .Some(20.0), filter_scale: 0.5, sr: 8000.0 })?
+        assert filters_diff(filters_lengths(move r), "lengths_gamma")? == ""
+        let e = librosa.filters.wavelet_lengths(f, .{ gamma: .None, sr: 8000.0, window: .Hamming })?
+        assert filters_diff(filters_lengths(move e), "lengths_erb")? == ""
+        let a = librosa.filters.wavelet_lengths(f, .{ alpha: .Some([0.2]), window: .Kaiser { beta: 5.0 } })?
+        assert filters_diff(filters_lengths(move a), "lengths_alpha")? == ""
+    }
+    assert is_parameter_error(try librosa.filters.wavelet_lengths([1.0, 2.0], .{ filter_scale: -1.0 }))
+    assert is_parameter_error(try librosa.filters.wavelet_lengths([1.0, 2.0], .{ gamma: .Some(-1.0) }))
+    assert is_parameter_error(try librosa.filters.wavelet_lengths([1.0, 2.0], .{ alpha: .Some([1.0, 1.0, 1.0]) }))
+    assert is_parameter_error(try librosa.filters.wavelet_lengths([0.0, 2.0]))
+    assert is_parameter_error(try librosa.filters.wavelet_lengths([2.0, 1.0]))
+    assert is_parameter_error(try librosa.filters.wavelet_lengths([1.0]))
+    assert is_parameter_error(try librosa.filters.wavelet_lengths([]))
+}
+
+test "wavelets match librosa" {
+    provide { std.sys.Host } {
+        let f = filters_fix("freqs")?.data
+        let r = librosa.filters.wavelet(f, .{ sr: 4000.0 })?
+        let want = librosa.testkit.complex("filters/wavelet_default")?
+        assert librosa.testkit.diff_complex(r.filters, want, 1e-9, 1e-12) == ""
+        r = librosa.filters.wavelet(f, .{
+            sr: 4000.0
+            pad_fft: false
+            norm: .Some(2.0)
+            gamma: .Some(10.0)
+            filter_scale: 0.7
+            window: .Hamming
+        })?
+        want = librosa.testkit.complex("filters/wavelet_nopad")?
+        assert librosa.testkit.diff_complex(r.filters, want, 1e-9, 1e-12) == ""
+        r = librosa.filters.wavelet(f, .{ sr: 4000.0, norm: .None, alpha: .Some([0.4]) })?
+        want = librosa.testkit.complex("filters/wavelet_raw")?
+        assert librosa.testkit.diff_complex(r.filters, want, 1e-9, 1e-12) == ""
+    }
+}
+
+test "window bandwidths match librosa" {
+    provide { std.sys.Host } {
+        let table: Vec<librosa.signal.Window> = [
+            .Boxcar, .Triangle, .Bartlett, .BartHann, .Parzen, .Bohman, .Hann, .Hamming, .Blackman, .BlackmanHarris,
+            .Nuttall, .FlatTop, .Cosine,
+        ]
+        let got: Vec<f64> = []
+        for w in table { got.push(librosa.filters.window_bandwidth(w)?) }
+        got.push(librosa.filters.window_bandwidth(.Tukey { alpha: 0.3 })?)
+        got.push(librosa.filters.window_bandwidth(.Kaiser { beta: 8.0 }, 300)?)
+        assert filters_diff(librosa.Array.from_vec(move got), "bandwidths")? == ""
+    }
+}
+
+test "pitch_to_chroma matches librosa" {
+    provide { std.sys.Host } {
+        assert filters_diff(librosa.filters.pitch_to_chroma(40)?, "p2c")? == ""
+        let r = librosa.filters.pitch_to_chroma(50, .{ bins_per_octave: 36, fmin: .Some(100.0), base: 7 })?
+        assert filters_diff(r, "p2c_opts")? == ""
+        r = librosa.filters.pitch_to_chroma(30, .{ bins_per_octave: 24, n_chroma: 24, base: 5 })?
+        assert filters_diff(r, "p2c_24")? == ""
+        r = librosa.filters.pitch_to_chroma(50, .{
+            bins_per_octave: 36
+            window: .Some(librosa.Array.from_vec([0.2, 0.5, 1.0, 0.25]))
+        })?
+        assert filters_diff(r, "p2c_window")? == ""
+        let w = librosa.Array.new([3, 2], [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+        r = librosa.filters.pitch_to_chroma(30, .{ window: .Some(move w) })?
+        assert filters_diff(r, "p2c_window2")? == ""
+        assert filters_diff(librosa.filters.cq_to_chroma(40, .{ base_c: false })?, "cq2c_a")? == ""
+    }
+    assert is_parameter_error(try librosa.filters.pitch_to_chroma(40, .{ bins_per_octave: 18 }))
+    assert is_parameter_error(try librosa.filters.cq_to_chroma(40, .{ n_chroma: 24 }))
+}
+
+test "mr_frequencies matches librosa" {
+    provide { std.sys.Host } {
+        let r = librosa.filters.mr_frequencies(0.25)
+        let both = r.center_freqs.clone()
+        for x in r.sample_rates { both.push(x) }
+        assert filters_diff(librosa.Array.new([2, 85], move both), "mr")? == ""
+    }
+}
+
+test "window_sumsquare matches librosa" {
+    provide { std.sys.Host } {
+        let r = librosa.filters.window_sumsquare(.Hann, 6, .{ hop_length: 16, n_fft: 64 })?
+        assert filters_diff(librosa.Array.from_vec(move r), "wss")? == ""
+        r = librosa.filters.window_sumsquare(.Hamming, 4, .{
+            hop_length: 10
+            win_length: .Some(31)
+            n_fft: 64
+            norm: .Some(1.0)
+        })?
+        assert filters_diff(librosa.Array.from_vec(move r), "wss_opts")? == ""
+    }
+    assert is_parameter_error(try librosa.filters.window_sumsquare(.Hann, 4, .{ win_length: .Some(65), n_fft: 64 }))
+}
+
+test "diagonal_filter matches librosa" {
+    provide { std.sys.Host } {
+        assert filters_diff(librosa.filters.diagonal_filter(.Hann, 9)?, "diag")? == ""
+        assert filters_diff(librosa.filters.diagonal_filter(.Hann, 8, .{ zero_mean: true })?, "diag_mean")? == ""
+        assert filters_diff(librosa.filters.diagonal_filter(.Hann, 9, .{ slope: 2.0 })?, "diag_slope2")? == ""
+        let r = librosa.filters.diagonal_filter(.Triangle, 12, .{ slope: 0.6, zero_mean: true })?
+        assert filters_diff(r, "diag_slope")? == ""
+        r = librosa.filters.diagonal_filter(.Boxcar, 7, .{ angle: .Some(0.0) })?
+        assert filters_diff(r, "diag_flat")? == ""
+        r = librosa.filters.diagonal_filter(.Hamming, 8, .{ angle: .Some(3.0 * std.f64.PI / 4.0) })?
+        assert filters_diff(r, "diag_anti")? == ""
+        r = librosa.filters.diagonal_filter(.Hamming, 8, .{ angle: .Some(-1.2) })?
+        assert filters_diff(r, "diag_steep")? == ""
+    }
+    assert is_parameter_error(try librosa.filters.diagonal_filter(.Hann, 0))
+}
+
+test "checkerboard_kernel matches librosa" {
+    provide { std.sys.Host } {
+        assert filters_diff(librosa.filters.checkerboard_kernel(6)?, "check")? == ""
+        let r = librosa.filters.checkerboard_kernel(9, .{ window: .Gaussian(0.7), norm: .Some(2.0) })?
+        assert filters_diff(r, "check_gauss")? == ""
+        r = librosa.filters.checkerboard_kernel(7, .{
+            window: .Window(.Hann)
+            norm: .Some(std.f64.INFINITY)
+            zero_mean: true
+        })?
+        assert filters_diff(r, "check_hann")? == ""
+        assert filters_diff(librosa.filters.checkerboard_kernel(5, .{ norm: .None })?, "check_raw")? == ""
+    }
+    assert is_parameter_error(try librosa.filters.checkerboard_kernel(0))
+    assert is_parameter_error(try librosa.filters.checkerboard_kernel(4, .{ window: .Gaussian(0.0) }))
+}
+
+test "semitone_filterbank matches librosa" {
+    provide { std.sys.Host } {
+        let r = librosa.filters.semitone_filterbank(.{ tuning: 0.25 })?
+        assert r.filters.len() == 85 && r.sample_rates == librosa.filters.mr_frequencies(0.0).sample_rates
+        let picks: [u64; 6] = [0, 35, 36, 69, 70, 84]
+        let sos: Vec<f64> = []
+        for k in picks {
+            for x in r.filters[k].to_sos()?.data { sos.push(x) }
+        }
+        let rows = sos.len() / 6
+        assert filters_diff(librosa.Array.new([rows, 6], move sos), "semitone_sos")? == ""
+        let bands = librosa.filters.MrFrequencies { center_freqs: [500.0, 1500.0], sample_rates: [4000.0, 8000.0] }
+        r = librosa.filters.semitone_filterbank(.{
+            bands: .Some(move bands)
+            q: 10.0
+            passband_ripple: 2.0
+            stopband_attenuation: 40.0
+        })?
+        let ba: Vec<f64> = []
+        for f in r.filters {
+            let t = f.to_ba()
+            for x in t.b { ba.push(x) }
+            for x in t.a { ba.push(x) }
+        }
+        let order = ba.len() / 4
+        assert filters_diff(librosa.Array.new([2, 2, order], move ba), "semitone_ba")? == ""
+    }
+    let uneven = librosa.filters.MrFrequencies { center_freqs: [500.0, 1500.0], sample_rates: [4000.0] }
+    assert is_parameter_error(try librosa.filters.semitone_filterbank(.{ bands: .Some(move uneven) }))
+}

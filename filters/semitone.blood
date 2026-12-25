@@ -1,0 +1,60 @@
+namespace librosa.filters
+
+pub struct MrFrequencies {
+    /// Centre frequencies in Hz.
+    pub center_freqs: Vec<f64>
+    /// The sampling rate at which to filter each.
+    pub sample_rates: Vec<f64>
+}
+
+/// The default bands of `semitone_filterbank`: the 85 semitones from C1 to C8, `tuning` semitones
+/// sharp, each with a sampling rate a few times higher.
+pub fn mr_frequencies(tuning: f64) -> MrFrequencies {
+    MrFrequencies {
+        center_freqs: [440.0 * ((k.to_f64() + tuning - 45.0) / 12.0).exp2() for k in 0..85]
+        sample_rates: [if k < 36 { 882.0 } else if k < 70 { 4410.0 } else { 22050.0 } for k in 0..85]
+    }
+}
+
+pub struct SemitoneFilterbankOptions {
+    /// `mr_frequencies(tuning)` by default.
+    pub bands: Option<MrFrequencies> = .None
+    /// Ignored when `bands` are given.
+    pub tuning: f64 = 0.0
+    /// Centre frequency over passband width; the stopband starts at twice that width.
+    pub q: f64 = 25.0
+    /// The largest loss in the passband, in dB.
+    pub passband_ripple: f64 = 1.0
+    /// The smallest loss in the stopband, in dB.
+    pub stopband_attenuation: f64 = 50.0
+}
+
+pub struct SemitoneFilterbank {
+    /// One bandpass filter per band. `to_sos` and `to_ba` give Python's two layouts.
+    pub filters: Vec<librosa.signal.Zpk>
+    /// The sampling rate each filter is designed for.
+    pub sample_rates: Vec<f64>
+}
+
+/// Elliptic bandpass filters around each band, for `iirt`. Python can also design Butterworth and
+/// Chebyshev filters; this port has only its default, the elliptic ones.
+pub fn semitone_filterbank(
+    options: SemitoneFilterbankOptions = .{},
+) -> SemitoneFilterbank fails { librosa.Error } {
+    let bands = options.bands.clone() ?? mr_frequencies(options.tuning)
+    let n = bands.center_freqs.len()
+    if bands.sample_rates.len() != n { fail bad("Number of provided center_freqs and sample_rates must be equal.") }
+    let filters: Vec<librosa.signal.Zpk> = Vec.with_capacity(n)
+    for i in 0..n {
+        let centre = bands.center_freqs[i]
+        let nyquist = 0.5 * bands.sample_rates[i]
+        let width = centre / options.q
+        filters.push(librosa.signal.iirdesign(
+            [(centre - 0.5 * width) / nyquist, (centre + 0.5 * width) / nyquist],
+            [(centre - width) / nyquist, (centre + width) / nyquist],
+            options.passband_ripple,
+            options.stopband_attenuation,
+        )?)
+    }
+    SemitoneFilterbank { filters: move filters, sample_rates: bands.sample_rates.clone() }
+}

@@ -1,0 +1,322 @@
+/// Dynamic time warping, recurrence analysis and Viterbi decoding.
+namespace librosa.sequence
+
+/// Distances between feature vectors, as in `scipy.spatial.distance.cdist`.
+@derive(Copy, Eq, Show)
+pub enum Metric {
+    Euclidean
+    SqEuclidean
+    Cityblock
+    Chebyshev
+    /// NaN, and so an error from `dtw`, when a vector is all zeros.
+    Cosine
+    /// NaN, and so an error from `dtw`, when a vector is constant.
+    Correlation
+    Canberra
+    Braycurtis
+    /// The fraction of coordinates that differ.
+    Hamming
+}
+
+pub struct DtwOptions {
+    /// Ignored by `dtw_cost`.
+    pub metric: Metric = .Euclidean
+    /// Allowed `(row, column)` steps; `.None` means `(1, 1), (0, 1), (1, 0)`.
+    pub step_sizes_sigma: Option<Vec<(u64, u64)>> = .None
+    /// One per step; zeros by default.
+    pub weights_add: Option<Vec<f64>> = .None
+    /// One per step; ones by default.
+    pub weights_mul: Option<Vec<f64>> = .None
+    /// Lets the shorter sequence match any part of the longer one.
+    pub subseq: bool = false
+    pub backtrack: bool = true
+    /// Restricts the path to a Sakoe-Chiba band.
+    pub global_constraints: bool = false
+    /// The band's radius as a fraction of the shorter sequence.
+    pub band_rad: f64 = 0.25
+    pub return_steps: bool = false
+}
+
+pub struct Dtw {
+    /// The accumulated cost matrix, `(N, M)`.
+    pub cost: librosa.Array
+    /// Index pairs from the end of the path to its start. Empty without `backtrack`.
+    pub path: Vec<(u64, u64)>
+    /// The step index used at each cell, `(N, M)`, when `return_steps` is set. As in Python, custom
+    /// steps are numbered from 3: indices 0 to 2 are the default steps.
+    pub steps: Option<librosa.Array>
+}
+
+priv const DEFAULT_STEPS: [(u64, u64); 3] = [(1, 1), (0, 1), (1, 0)]
+
+priv fn bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// Aligns two feature sequences `(.., K, N)` and `(.., K, M)`; a 1-D input is one feature over time.
+/// Leading axes are extra features. With `subseq` and `N > M` the returned cost is `(M, N)`.
+pub fn dtw(x: librosa.Array, y: librosa.Array, options: DtwOptions = .{}) -> Dtw fails { librosa.Error } {
+    let (n, m) = (x.cols(), y.cols())
+    if x.len() == 0 || y.len() == 0 { fail bad("X and Y must not be empty") }
+    if x.len() / n != y.len() / m {
+        fail bad("X and Y must have the same number of features, found ${x.len() / n} and ${y.len() / m}")
+    }
+    let flip = options.subseq && n > m
+    let c = if flip { pairwise(y, x, options.metric) } else { pairwise(x, y, options.metric) }
+    solve(move c, options, flip)?
+}
+
+/// Aligns two sequences given their `(N, M)` distance matrix. As in Python, `subseq` with `N > M`
+/// swaps the columns of the path but does not transpose the matrix.
+pub fn dtw_cost(c: librosa.Array, options: DtwOptions = .{}) -> Dtw fails { librosa.Error } {
+    if c.ndim() > 2 || c.len() == 0 { fail bad("C must be a non-empty matrix") }
+    solve(librosa.Array.new([c.rows(), c.cols()], c.data.clone()), options, options.subseq && c.rows() > c.cols())?
+}
+
+/// The `(N, M)` distances between the columns of `x` and those of `y`.
+priv fn pairwise(x: librosa.Array, y: librosa.Array, metric: Metric) -> librosa.Array {
+    let (n, m) = (x.cols(), y.cols())
+    let k = x.len() / n
+    let xs = columns(x, metric)
+    let ys = columns(y, metric)
+    let (xv, yv) = (xs.view_of(), ys.view_of())
+    let out: Vec<f64> = Vec.with_capacity(n * m)
+    for i in 0..n {
+        for j in 0..m { out.push(distance(xv[i * k..(i + 1) * k], yv[j * k..(j + 1) * k], metric)) }
+    }
+    librosa.Array.new([n, m], move out)
+}
+
+/// The columns of `a` laid end to end, centred when `metric` compares deviations from the mean.
+priv fn columns(a: librosa.Array, metric: Metric) -> Vec<f64> {
+    let n = a.cols()
+    let k = a.len() / n
+    let out: Vec<f64> = Vec.with_capacity(a.len())
+    for j in 0..n {
+        let mean: f64 = 0.0
+        if metric is .Correlation {
+            for i in 0..k { mean += a.data[i * n + j] }
+            mean /= k.to_f64()
+        }
+        for i in 0..k { out.push(a.data[i * n + j] - mean) }
+    }
+    out
+}
+
+priv fn distance(a: [f64], b: [f64], metric: Metric) -> f64 {
+    let s: f64 = 0.0
+    match metric {
+        .Euclidean | .SqEuclidean => {
+            for i in 0..a.len() {
+                let d = a[i] - b[i]
+                s += d * d
+            }
+            if metric is .Euclidean { s.sqrt() } else { s }
+        }
+        .Cityblock => {
+            for i in 0..a.len() { s += (a[i] - b[i]).abs() }
+            s
+        }
+        .Chebyshev => {
+            for i in 0..a.len() {
+                let d = (a[i] - b[i]).abs()
+                if d > s || d.is_nan() { s = d }
+            }
+            s
+        }
+        .Cosine | .Correlation => {
+            let na: f64 = 0.0
+            let nb: f64 = 0.0
+            for i in 0..a.len() {
+                s += a[i] * b[i]
+                na += a[i] * a[i]
+                nb += b[i] * b[i]
+            }
+            let c = s / (na.sqrt() * nb.sqrt())
+            1.0 - (if c.abs() > 1.0 { c.signum() } else { c })
+        }
+        .Canberra => {
+            for i in 0..a.len() {
+                let d = a[i].abs() + b[i].abs()
+                if d != 0.0 { s += (a[i] - b[i]).abs() / d }
+            }
+            s
+        }
+        .Braycurtis => {
+            let t: f64 = 0.0
+            for i in 0..a.len() {
+                s += (a[i] - b[i]).abs()
+                t += (a[i] + b[i]).abs()
+            }
+            s / t
+        }
+        .Hamming => {
+            for i in 0..a.len() { if a[i] != b[i] { s += 1.0 } }
+            s / a.len().to_f64()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Move { di: u64, dj: u64, add: f64, mul: f64 }
+
+/// `flip` swaps the columns of the path.
+priv fn solve(move c: librosa.Array, options: DtwOptions, flip: bool) -> Dtw fails { librosa.Error } {
+    let sizes = step_table(options.step_sizes_sigma)
+    let custom = options.step_sizes_sigma.is_some()
+    let first: u64 = if custom { DEFAULT_STEPS.len() } else { 0 }
+    let n_steps = sizes.len() - first
+    let add = options.weights_add.clone() ?? Vec.filled<f64>(n_steps, 0.0)
+    let mul = options.weights_mul.clone() ?? Vec.filled<f64>(n_steps, 1.0)
+    if add.len() != n_steps { fail bad("len(weights_add) must be equal to len(step_sizes_sigma)") }
+    if mul.len() != n_steps { fail bad("len(weights_mul) must be equal to len(step_sizes_sigma)") }
+    let moves = [Move { di: sizes[first + k].0, dj: sizes[first + k].1, add: add[k], mul: mul[k] } for k in 0..n_steps]
+    if c.data.view_of().any({ v => v.is_nan() }) { fail bad("DTW cost matrix C has NaN values") }
+    if options.global_constraints { fill_off_band(mut c, options.band_rad) }
+
+    let (n, m) = (c.rows(), c.cols())
+    let (cost, steps) = accumulate(c.data, n, m, moves, first, options.subseq)
+    let last = cost.data.view_of()[(n - 1) * m..]
+    let path: Vec<(u64, u64)> = []
+    if options.backtrack {
+        let start = m - 1
+        if options.subseq {
+            start = 0
+            for j in 1..m { if last[j] < last[start] { start = j } }
+        }
+        if last[start] == std.f64.INFINITY {
+            fail bad("No valid sub-sequence warping path could be constructed with the given step sizes.")
+        }
+        path = walk(steps.data, m, sizes, options.subseq, n - 1, start)?
+        if !options.subseq && path[path.len() - 1] != (0, 0) {
+            fail bad("Unable to compute a full DTW warping path. You may want to try again with subseq=True.")
+        }
+        if flip { path = [(p.1, p.0) for p in path] }
+    }
+    Dtw { cost: move cost, path: move path, steps: if options.return_steps { .Some(move steps) } else { .None } }
+}
+
+/// The default steps followed by the custom ones.
+priv fn step_table(custom: Option<Vec<(u64, u64)>>) -> Vec<(u64, u64)> {
+    let out = DEFAULT_STEPS.to_vec()
+    if custom is .Some(extra) {
+        for s in extra { out.push(s) }
+    }
+    out
+}
+
+/// Sets everything outside the Sakoe-Chiba band to infinity.
+priv fn fill_off_band(mut c: librosa.Array, band_rad: f64) {
+    let (n, m) = (c.rows(), c.cols())
+    let radius = (band_rad * std.num.min(n, m).to_f64()).round_ties_even().to_i64()
+    let up = radius + (if n < m { (m - n).to_i64() } else { 0 })
+    let down = radius + (if n > m { (n - m).to_i64() } else { 0 })
+    for i in 0..n {
+        for j in 0..m {
+            let d = j.to_i64() - i.to_i64()
+            if d >= up || d <= 0 - down { c.data[i * m + j] = std.f64.INFINITY }
+        }
+    }
+}
+
+priv fn accumulate(
+    c: [f64],
+    n: u64,
+    m: u64,
+    moves: [Move],
+    first: u64,
+    subseq: bool,
+) -> (librosa.Array, librosa.Array) {
+    let cost = Vec.filled<f64>(n * m, std.f64.INFINITY)
+    let steps = Vec.filled<f64>(n * m, 0.0)
+    cost[0] = c[0]
+    if subseq {
+        for j in 0..m { cost[j] = c[j] }
+    }
+    for i in 0..n {
+        for j in 0..m {
+            let at = i * m + j
+            let best = cost[at]
+            for k in 0..moves.len() {
+                let v = moves[k]
+                if v.di > i || v.dj > j { continue }
+                // `cost[at]` changes as a (0, 0) step is considered, so it is kept current.
+                let total = cost[at - v.di * m - v.dj] + (v.mul * c[at] + v.add)
+                if total < best {
+                    best = total
+                    cost[at] = total
+                    steps[at] = (first + k).to_f64()
+                }
+            }
+        }
+    }
+    (librosa.Array.new([n, m], move cost), librosa.Array.new([n, m], move steps))
+}
+
+/// Follows `steps` from `(row, col)` until the start is reached or the path leaves the matrix.
+priv fn walk(
+    steps: [f64],
+    m: u64,
+    sizes: [(u64, u64)],
+    subseq: bool,
+    row: u64,
+    col: u64,
+) -> Vec<(u64, u64)> fails { librosa.Error } {
+    let path: Vec<(u64, u64)> = [(row, col)]
+    let (i, j) = (row, col)
+    while i > 0 || (!subseq && j > 0) {
+        let (di, dj) = sizes[steps[i * m + j].to_u64()]
+        if di == 0 && dj == 0 { fail bad("a (0, 0) step was used, so the path cannot advance") }
+        if di > i || dj > j { break }
+        i -= di
+        j -= dj
+        path.push((i, j))
+    }
+    path
+}
+
+pub struct DtwBacktrackingOptions {
+    /// The custom steps `dtw` was given, if any.
+    pub step_sizes_sigma: Option<Vec<(u64, u64)>> = .None
+    pub subseq: bool = false
+    /// The column to start from; the last one by default. Needs `subseq`.
+    pub start: Option<u64> = .None
+}
+
+/// The warping path, end first, described by a step matrix from `dtw`. Unlike Python, which would
+/// never return, this fails when the path uses a `(0, 0)` step.
+pub fn dtw_backtracking(
+    steps: librosa.Array,
+    options: DtwBacktrackingOptions = .{},
+) -> Vec<(u64, u64)> fails { librosa.Error } {
+    if !options.subseq && options.start.is_some() { fail bad("start is only allowed to be set if subseq is True") }
+    if steps.ndim() != 2 || steps.len() == 0 { fail bad("steps must be a non-empty 2-dimensional array") }
+    let sizes = step_table(options.step_sizes_sigma)
+    let (n, m) = (steps.rows(), steps.cols())
+    let start = options.start ?? m - 1
+    if start >= m { fail bad("start=$start must be in the range [0, $m)") }
+    let count = sizes.len().to_f64()
+    if !(steps.data.view_of().all({ s => s >= 0.0 && s < count })) {
+        fail bad("steps contains an invalid step index; values must be in the range [0, ${sizes.len()})")
+    }
+    walk(steps.data, m, sizes, options.subseq, n - 1, start)?
+}
+
+/// For each frame of the second sequence that `path` spans, the matching fractional frame of the
+/// first; the other way round when `inverse`.
+pub fn path_to_steps(path: [(u64, u64)], inverse: bool = false) -> Vec<f64> fails { librosa.Error } {
+    if path.is_empty() { fail bad("path must not be empty") }
+    let pts = [if inverse { p } else { (p.1, p.0) } for p in path]
+    pts.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<f64> = []
+    // The last point at or before the query; among equal coordinates the later one in `path` wins.
+    let k: u64 = 0
+    for t in pts[0].0..=pts[pts.len() - 1].0 {
+        while k + 1 < pts.len() && pts[k + 1].0 <= t { k += 1 }
+        let y = pts[k].1.to_f64()
+        if pts[k].0 < t {
+            let (a, b) = (pts[k].0, pts[k + 1].0)
+            y += (t - a).to_f64() / (b - a).to_f64() * (pts[k + 1].1.to_f64() - y)
+        }
+        out.push(y)
+    }
+    out
+}

@@ -1,0 +1,192 @@
+namespace librosa.filters
+
+@derive(Copy)
+pub struct WindowSumsquareOptions {
+    pub hop_length: u64 = 512
+    /// The length of the window; `n_fft` by default.
+    pub win_length: Option<u64> = .None
+    pub n_fft: u64 = 2048
+    /// The norm the window is scaled by before squaring.
+    pub norm: Option<f64> = .None
+}
+
+/// The sum of the squared windows of `n_frames` overlapping frames, `n_fft + hop_length * (n_frames - 1)`
+/// samples long.
+pub fn window_sumsquare(
+    window: librosa.signal.Window,
+    n_frames: u64,
+    options: WindowSumsquareOptions = .{},
+) -> Vec<f64> fails { librosa.Error } {
+    let (n_fft, hop) = (options.n_fft, options.hop_length)
+    let end = n_fft + hop * n_frames
+    if end < hop { fail bad("n_frames must be positive") }
+    let length = options.win_length ?? n_fft
+    if length > n_fft { fail bad("Target size ($n_fft) must be at least input size ($length)") }
+    let win = librosa.signal.get_window(window, length)?
+    let d = if options.norm is .Some(p) { divisor(norm_of(win, 0, 1, length, p)?) } else { 1.0 }
+    for w in mut win { w = square(w / d) }
+    let left = (n_fft - length) / 2
+    let out = Vec.filled<f64>(end - hop, 0.0)
+    for i in 0..n_frames {
+        let at = i * hop + left
+        for k in 0..length { out[at + k] += win[k] }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct DiagonalFilterOptions {
+    /// The slope of the line the filter smooths along.
+    pub slope: f64 = 1.0
+    /// Its angle in radians, overriding `slope`.
+    pub angle: Option<f64> = .None
+    /// Subtracts the mean, so that constant regions give 0.
+    pub zero_mean: bool = false
+}
+
+/// A 2-D smoothing kernel with an `n`-sample `window` laid along a line, turned with quintic splines.
+pub fn diagonal_filter(
+    window: librosa.signal.Window,
+    n: u64,
+    options: DiagonalFilterOptions = .{},
+) -> librosa.Array fails { librosa.Error } {
+    let angle = options.angle ?? options.slope.atan()
+    if !angle.is_finite() { fail bad("angle=$angle must be finite") }
+    let win = librosa.signal.get_window(window, n, false)?
+    let out = librosa.Array.zeros([n, n])
+    for i in 0..n { out.set(i, i, win[i]) }
+    let quarter = std.f64.PI / 4.0
+    if !((angle - quarter).abs() <= 1e-8 + 1e-5 * quarter) {
+        out = rotate(out, 45.0 - angle * 180.0 / std.f64.PI)
+    }
+    let total: f64 = 0.0
+    for x in mut out.data {
+        x = x.max(0.0)
+        total += x
+    }
+    for x in mut out.data { x /= total }
+    if options.zero_mean {
+        let mean: f64 = 0.0
+        for x in out.data { mean += x }
+        mean /= out.data.len().to_f64()
+        for x in mut out.data { x -= mean }
+    }
+    out
+}
+
+/// The sine and cosine of an angle in degrees, exact at multiples of 90.
+priv fn sin_cos_degrees(x: f64) -> (f64, f64) {
+    let turns = (x / 90.0).round()
+    let (s, c) = ((x - 90.0 * turns) * std.f64.PI / 180.0).sin_cos()
+    match turns.rem_euclid(4.0).to_u64() {
+        0 => (s, c)
+        1 => (c, 0.0 - s)
+        2 => (0.0 - s, 0.0 - c)
+        _ => (0.0 - c, s)
+    }
+}
+
+/// `scipy.ndimage.rotate(a, degrees, order=5, prefilter=False)` for a square matrix: the result grows
+/// to hold all of `a`, and is 0 outside it.
+priv fn rotate(a: librosa.Array, degrees: f64) -> librosa.Array {
+    let n = a.rows()
+    let (s, c) = sin_cos_degrees(degrees)
+    let size = (n.to_f64() * (s.abs() + c.abs()) + 0.5).to_u64()
+    let out = librosa.Array.zeros([size, size])
+    let far = (n - 1).to_f64()
+    let mid = (size.to_f64() - 1.0) / 2.0
+    let (y0, x0) = (far / 2.0 - (c * mid + s * mid), far / 2.0 - (c * mid - s * mid))
+    let wy: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let wx: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..size {
+        for j in 0..size {
+            let (u, v) = (i.to_f64(), j.to_f64())
+            let y = y0 + c * u + s * v
+            let x = x0 - s * u + c * v
+            if y < 0.0 || y > far || x < 0.0 || x > far { continue }
+            quintic_weights(y - y.floor(), mut wy)
+            quintic_weights(x - x.floor(), mut wx)
+            let (top, left) = (y.floor().to_i64() - 2, x.floor().to_i64() - 2)
+            let sum: f64 = 0.0
+            for p in 0..6 {
+                let r = mirror(top + p.to_i64(), n)
+                for q in 0..6 { sum += wy[p] * wx[q] * a.at(r, mirror(left + q.to_i64(), n)) }
+            }
+            out.set(i, j, sum)
+        }
+    }
+    out
+}
+
+/// The weights of the six samples around a point that lies `t` past the third of them.
+priv fn quintic_weights(t: f64, mut out: [f64; 6]) {
+    for k in 0..6 {
+        let u = (t + 2.0 - k.to_f64()).abs()
+        out[k] = if u < 1.0 {
+            u * u * (u * u * (0.25 - u / 12.0) - 0.5) + 0.55
+        } else if u < 2.0 {
+            u * (u * (u * (u * (u / 24.0 - 0.375) + 1.25) - 1.75) + 0.625) + 0.425
+        } else {
+            let e = 3.0 - u
+            e * e * e * e * e / 120.0
+        }
+    }
+}
+
+/// Index `i` reflected about the first and last of `n` samples.
+priv fn mirror(i: i64, n: u64) -> u64 {
+    if n == 1 { return 0 }
+    let m = floor_mod(i, 2 * n - 2)
+    if m < n { m } else { 2 * n - 2 - m }
+}
+
+/// How a checkerboard kernel fades towards its edges.
+pub enum Taper {
+    Flat
+    /// A Gaussian with standard deviation `var * (n - 1) / 2`.
+    Gaussian { var: f64 = 0.5 }
+    Window { window: librosa.signal.Window }
+}
+
+pub struct CheckerboardKernelOptions {
+    pub window: Taper = .Flat
+    /// The norm the whole kernel is scaled by.
+    pub norm: Option<f64> = .Some(1.0)
+    /// Subtracts the mean, which only matters for odd sizes and asymmetric windows.
+    pub zero_mean: bool = false
+}
+
+/// An `(n, n)` kernel with positive diagonal and negative off-diagonal quadrants, for novelty detection.
+pub fn checkerboard_kernel(
+    n: u64,
+    options: CheckerboardKernelOptions = .{},
+) -> librosa.Array fails { librosa.Error } {
+    if n == 0 { fail bad("n must be strictly positive") }
+    let line = match options.window {
+        .Flat => Vec.filled<f64>(n, 1.0)
+        .Gaussian(var) => {
+            if !(var > 0.0) { fail bad("var=$var must be strictly positive") }
+            // SciPy divides by zero here for a single sample.
+            if n == 1 { Vec.filled<f64>(1, 1.0) } else {
+                librosa.signal.get_window(.Gaussian { std: var * (n - 1).to_f64() / 2.0 }, n, false)?
+            }
+        }
+        .Window(w) => librosa.signal.get_window(w, n, false)?
+    }
+    for i in 0..n {
+        // The sign of the distance from the centre.
+        if 2 * i + 1 < n { line[i] = 0.0 - line[i] } else if 2 * i + 1 == n { line[i] = 0.0 }
+    }
+    let out = librosa.Array.new([n, n], [line[k / n] * line[k % n] for k in 0..n * n])
+    if options.norm is .Some(p) {
+        let d = divisor(norm_of(out.data, 0, 1, n * n, p)?)
+        for x in mut out.data { x /= d }
+    }
+    if options.zero_mean {
+        let mean: f64 = 0.0
+        for x in out.data { mean += x }
+        mean /= (n * n).to_f64()
+        for x in mut out.data { x -= mean }
+    }
+    out
+}

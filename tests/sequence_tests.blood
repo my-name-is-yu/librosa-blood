@@ -1,0 +1,285 @@
+namespace librosa.tests
+
+priv fn sequence_fix(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.testkit.real("sequence/$name")?
+}
+priv fn sequence_diff(
+    got: librosa.Array,
+    name: str,
+    rtol: f64 = 1e-9,
+    atol: f64 = 1e-12,
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, sequence_fix(name)?, rtol, atol)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+priv fn sequence_pairs(path: [(u64, u64)]) -> librosa.Array {
+    let out: Vec<f64> = []
+    for p in path {
+        out.push(p.0.to_f64())
+        out.push(p.1.to_f64())
+    }
+    librosa.Array.new([path.len(), 2], move out)
+}
+/// Differences between a full DTW result and the fixtures `name_d`, `name_p` and `name_s`.
+priv fn sequence_dtw_diff(r: librosa.sequence.Dtw, name: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let out = sequence_diff(r.cost, "${name}_d")?
+    out.push(sequence_diff(sequence_pairs(r.path), "${name}_p")?)
+    if r.steps is .Some(s) { out.push(sequence_diff(s, "${name}_s")?) } else { out.push("no steps") }
+    out
+}
+priv fn sequence_viterbi_diff(
+    r: librosa.sequence.Viterbi,
+    name: str,
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let out = sequence_diff(r.states, "${name}_states")?
+    out.push(sequence_diff(r.logp, "${name}_logp")?)
+    out
+}
+priv fn is_parameter_error<T>(r: Result<T, librosa.Error>) -> bool { r is .Err(e) && e is .Parameter(_) }
+
+const SIGMA: [(u64, u64); 3] = [(1, 1), (1, 2), (2, 1)]
+
+test "dtw matches scipy metrics" {
+    provide { std.sys.Host } {
+        let x = sequence_fix("x")?.map { v => v - 0.5 }
+        let y = sequence_fix("y")?.map { v => v - 0.5 }
+        let metrics: [(librosa.sequence.Metric, str); 9] = [
+            (.Euclidean, "euclidean"), (.SqEuclidean, "sqeuclidean"), (.Cityblock, "cityblock"),
+            (.Chebyshev, "chebyshev"), (.Cosine, "cosine"), (.Correlation, "correlation"),
+            (.Canberra, "canberra"), (.Braycurtis, "braycurtis"), (.Hamming, "hamming"),
+        ]
+        for m in metrics {
+            let r = librosa.sequence.dtw(x, y, .{ metric: m.0, backtrack: false })?
+            assert sequence_diff(r.cost, "dtw_${m.1}")? == ""
+            assert r.path.is_empty() && r.steps.is_none()
+        }
+    }
+}
+
+test "dtw paths, steps and options" {
+    provide { std.sys.Host } {
+        let (x, y) = (sequence_fix("x")?, sequence_fix("y")?)
+        let r = librosa.sequence.dtw(x, y, .{ return_steps: true })?
+        assert sequence_dtw_diff(r, "dtw")? == ""
+        r = librosa.sequence.dtw(x, y, .{ subseq: true, return_steps: true })?
+        assert sequence_dtw_diff(r, "dtw_sub")? == ""
+        let .Some(steps) = r.steps else { fail librosa.Error.Io { message: "no steps" } }
+        let back = librosa.sequence.dtw_backtracking(steps, .{ subseq: true, start: .Some(7) })?
+        assert sequence_diff(sequence_pairs(back), "backtrack_start")? == ""
+        r = librosa.sequence.dtw(y, x, .{ subseq: true, return_steps: true })?
+        assert sequence_dtw_diff(r, "dtw_sub_flip")? == ""
+        r = librosa.sequence.dtw(x, y, .{ global_constraints: true, band_rad: 0.3, return_steps: true })?
+        assert sequence_dtw_diff(r, "dtw_band")? == ""
+        r = librosa.sequence.dtw(y, x, .{ global_constraints: true, band_rad: 0.3, return_steps: true })?
+        assert sequence_dtw_diff(r, "dtw_band_tall")? == ""
+        r = librosa.sequence.dtw(x, y, .{
+            step_sizes_sigma: .Some(SIGMA.to_vec())
+            weights_add: .Some([0.0, 0.1, 0.2])
+            weights_mul: .Some([1.0, 1.5, 2.0])
+            return_steps: true
+        })?
+        assert sequence_dtw_diff(r, "dtw_sigma")? == ""
+        r = librosa.sequence.dtw(x, y, .{ step_sizes_sigma: .Some(SIGMA.to_vec()), subseq: true, return_steps: true })?
+        assert sequence_dtw_diff(r, "dtw_sigma_sub")? == ""
+        r = librosa.sequence.dtw(x, y, .{
+            weights_add: .Some([0.3, 0.0, 0.1])
+            weights_mul: .Some([2.0, 1.0, 1.0])
+            return_steps: true
+        })?
+        assert sequence_dtw_diff(r, "dtw_weights")? == ""
+    }
+}
+
+test "dtw of a cost matrix and of multichannel features" {
+    provide { std.sys.Host } {
+        let c = sequence_fix("c")?
+        let r = librosa.sequence.dtw_cost(c, .{ return_steps: true })?
+        assert sequence_dtw_diff(r, "dtw_cost")? == ""
+        r = librosa.sequence.dtw_cost(c, .{ subseq: true, return_steps: true })?
+        assert sequence_dtw_diff(r, "dtw_cost_sub")? == ""
+        r = librosa.sequence.dtw(sequence_fix("x3")?, sequence_fix("y3")?, .{ return_steps: true })?
+        assert sequence_dtw_diff(r, "dtw_multi")? == ""
+    }
+}
+
+test "path_to_steps interpolates" {
+    provide { std.sys.Host } {
+        let (x, y) = (sequence_fix("x")?, sequence_fix("y")?)
+        let p = librosa.sequence.dtw(x, y)?.path
+        let steps = librosa.sequence.path_to_steps(p)?
+        assert sequence_diff(librosa.Array.from_vec(move steps), "path_steps")? == ""
+        steps = librosa.sequence.path_to_steps(p, true)?
+        assert sequence_diff(librosa.Array.from_vec(move steps), "path_steps_inv")? == ""
+        p = librosa.sequence.dtw(x, y, .{ step_sizes_sigma: .Some(SIGMA.to_vec()) })?.path
+        steps = librosa.sequence.path_to_steps(p)?
+        assert sequence_diff(librosa.Array.from_vec(move steps), "path_steps_gap")? == ""
+        steps = librosa.sequence.path_to_steps(p, true)?
+        assert sequence_diff(librosa.Array.from_vec(move steps), "path_steps_gap_inv")? == ""
+    }
+    assert is_parameter_error(try librosa.sequence.path_to_steps([]))
+    assert librosa.sequence.path_to_steps([(3, 5)])? == [3.0]
+}
+
+test "dtw refuses bad arguments" {
+    let ones = librosa.Array.filled([5, 3], 1.0)
+    let line = librosa.Array.from_vec([1.0, 2.0, 3.0])
+    let sigma: Option<Vec<(u64, u64)>> = .Some([(1, 1)])
+    assert is_parameter_error(try librosa.sequence.dtw(ones, line))
+    assert is_parameter_error(try librosa.sequence.dtw(librosa.Array.zeros([0]), line))
+    assert is_parameter_error(try librosa.sequence.dtw(librosa.Array.zeros([1, 4]), line, .{ metric: .Cosine }))
+    assert is_parameter_error(try librosa.sequence.dtw_cost(librosa.Array.zeros([2, 2, 2])))
+    assert is_parameter_error(try librosa.sequence.dtw_cost(librosa.Array.from_vec([0.0, std.f64.NAN])))
+    assert is_parameter_error(try librosa.sequence.dtw_cost(ones, .{ weights_add: .Some([1.0]) }))
+    assert is_parameter_error(try librosa.sequence.dtw_cost(ones, .{ weights_mul: .Some([1.0]) }))
+    assert is_parameter_error(try librosa.sequence.dtw_cost(ones, .{ step_sizes_sigma: sigma.clone() }))
+    assert is_parameter_error(try librosa.sequence.dtw_cost(ones, .{ step_sizes_sigma: sigma.clone(), subseq: true }))
+    let steps = librosa.Array.zeros([3, 3])
+    assert librosa.sequence.dtw_backtracking(steps)?.len() == 3
+    assert is_parameter_error(try librosa.sequence.dtw_backtracking(steps, .{ start: .Some(1) }))
+    assert is_parameter_error(try librosa.sequence.dtw_backtracking(steps, .{ subseq: true, start: .Some(3) }))
+    assert is_parameter_error(try librosa.sequence.dtw_backtracking(librosa.Array.zeros([0, 3])))
+    assert is_parameter_error(try librosa.sequence.dtw_backtracking(librosa.Array.zeros([4])))
+    assert is_parameter_error(try librosa.sequence.dtw_backtracking(librosa.Array.filled([3, 3], 3.0)))
+    assert is_parameter_error(try librosa.sequence.dtw_backtracking(librosa.Array.filled([3, 3], -1.0)))
+    let still: Option<Vec<(u64, u64)>> = .Some([(0, 0)])
+    let threes = librosa.Array.filled([3, 3], 3.0)
+    assert is_parameter_error(try librosa.sequence.dtw_backtracking(threes, .{ step_sizes_sigma: move still }))
+}
+
+test "rqa matches librosa" {
+    provide { std.sys.Host } {
+        let sim = sequence_fix("sim")?
+        let cases: [(str, f64, f64, bool); 5] = [
+            ("rqa", 1.0, 1.0, true),
+            ("rqa_small_gaps", 0.3, 0.1, true),
+            ("rqa_plain", 0.3, 0.1, false),
+            ("rqa_inf", std.f64.INFINITY, std.f64.INFINITY, true),
+            ("rqa_inf_extend", 1.0, std.f64.INFINITY, true),
+        ]
+        for c in cases {
+            let r = librosa.sequence.rqa(sim, .{ gap_onset: c.1, gap_extend: c.2, knight_moves: c.3 })?
+            assert sequence_diff(r.score, "${c.0}_score")? == ""
+            assert sequence_diff(sequence_pairs(r.path), "${c.0}_path")? == ""
+        }
+        assert librosa.sequence.rqa(sim, .{ backtrack: false })?.path.is_empty()
+    }
+}
+
+test "rqa edge cases" {
+    assert librosa.sequence.rqa(librosa.Array.zeros([5, 5]))?.path.is_empty()
+    let line = librosa.Array.new([1, 4], [0.0, 1.0, 3.0, 2.0])
+    let r = librosa.sequence.rqa(line)?
+    assert r.score == line && r.path == [(0, 2)]
+    // An upward knight move out of the second column, where Python's path leaves the matrix.
+    let sim = librosa.Array.zeros([4, 3])
+    sim.set(1, 0, 3.0)
+    sim.set(2, 0, 1.0)
+    sim.set(3, 1, 2.0)
+    r = librosa.sequence.rqa(sim)?
+    assert r.score.at(3, 1) == 5.0 && r.path == [(1, 0), (3, 1)]
+    assert is_parameter_error(try librosa.sequence.rqa(line, .{ gap_onset: -1.0 }))
+    assert is_parameter_error(try librosa.sequence.rqa(line, .{ gap_extend: -1.0 }))
+    assert is_parameter_error(try librosa.sequence.rqa(librosa.Array.zeros([4])))
+}
+
+test "viterbi matches librosa on multichannel input" {
+    provide { std.sys.Host } {
+        let (trans, prob, post) = (sequence_fix("vit_trans")?, sequence_fix("vit_prob")?, sequence_fix("vit_post")?)
+        let p_init = sequence_fix("vit_p_init")?.data
+        let p_state = sequence_fix("vit_p_state")?.data
+        let r = librosa.sequence.viterbi(prob, trans)?
+        assert sequence_viterbi_diff(r, "viterbi")? == ""
+        let one = librosa.sequence.viterbi(prob.batch(1), trans)?
+        assert one.logp.shape.is_empty() && one.logp.data[0] == r.logp.data[1]
+        assert one.states.data == r.states.row(1).to_vec()
+        r = librosa.sequence.viterbi(prob, trans, .{ p_init: .Some(p_init.clone()), transition_min_prob: .Some(0.2) })?
+        assert sequence_viterbi_diff(r, "viterbi_init")? == ""
+        r = librosa.sequence.viterbi_discriminative(post, trans)?
+        assert sequence_viterbi_diff(r, "viterbi_disc")? == ""
+        r = librosa.sequence.viterbi_discriminative(post, trans, .{
+            p_state: .Some(move p_state)
+            p_init: .Some(move p_init)
+            transition_min_prob: .Some(0.2)
+        })?
+        assert sequence_viterbi_diff(r, "viterbi_disc_opts")? == ""
+        let binary = sequence_fix("vit_binary")?
+        r = librosa.sequence.viterbi_binary(prob, binary.batch(0))?
+        assert sequence_viterbi_diff(r, "viterbi_bin")? == ""
+        r = librosa.sequence.viterbi_binary(prob, binary, .{
+            p_state: .Some(sequence_fix("vit_p_on")?.data)
+            p_init: .Some(sequence_fix("vit_p_on0")?.data)
+        })?
+        assert sequence_viterbi_diff(r, "viterbi_bin_opts")? == ""
+        r = librosa.sequence.viterbi_binary(librosa.Array.from_slice(prob.row(0)), binary.batch(1))?
+        assert sequence_viterbi_diff(r, "viterbi_bin_1d")? == ""
+    }
+}
+
+test "viterbi refuses bad arguments" {
+    let half = librosa.Array.filled([2, 2], 0.5)
+    let prob = librosa.Array.filled([2, 5], 0.5)
+    let ones = librosa.Array.filled([2, 2], 1.0)
+    let negative = librosa.Array.new([2, 2], [1.5, -0.5, 0.5, 0.5])
+    let high = librosa.Array.filled([2, 5], 1.5)
+    let low = librosa.Array.filled([2, 5], -0.5)
+    for t in [ones.clone(), negative.clone(), librosa.Array.filled([3, 3], 1.0 / 3.0)] {
+        assert is_parameter_error(try librosa.sequence.viterbi(prob, t))
+        assert is_parameter_error(try librosa.sequence.viterbi_discriminative(prob, t))
+        assert is_parameter_error(try librosa.sequence.viterbi_binary(prob, t))
+    }
+    for p in [high.clone(), low.clone(), librosa.Array.zeros([2, 0])] {
+        assert is_parameter_error(try librosa.sequence.viterbi(p, half))
+        assert is_parameter_error(try librosa.sequence.viterbi_discriminative(p, half))
+        assert is_parameter_error(try librosa.sequence.viterbi_binary(p, half))
+    }
+    let bad: [Vec<f64>; 3] = [[0.5, 0.6], [1.5, -0.5], [1.0]]
+    for b in bad {
+        assert is_parameter_error(try librosa.sequence.viterbi(prob, half, .{ p_init: .Some(b.clone()) }))
+        assert is_parameter_error(try librosa.sequence.viterbi_discriminative(prob, half, .{ p_init: .Some(b.clone()) }))
+        assert is_parameter_error(try librosa.sequence.viterbi_discriminative(prob, half, .{ p_state: .Some(b.clone()) }))
+    }
+    for b in [bad[1].clone(), bad[2].clone()] {
+        assert is_parameter_error(try librosa.sequence.viterbi_binary(prob, half, .{ p_init: .Some(b.clone()) }))
+        assert is_parameter_error(try librosa.sequence.viterbi_binary(prob, half, .{ p_state: .Some(b.clone()) }))
+    }
+    // Negative thresholds, and one that leaves a state without predecessors.
+    for m in [-0.1f64, 0.9] {
+        assert is_parameter_error(try librosa.sequence.viterbi(prob, half, .{ transition_min_prob: .Some(m) }))
+        assert is_parameter_error(
+            try librosa.sequence.viterbi_discriminative(prob, half, .{ transition_min_prob: .Some(m) }),
+        )
+    }
+}
+
+test "transition matrices match librosa" {
+    provide { std.sys.Host } {
+        assert sequence_diff(librosa.sequence.transition_uniform(5)?, "uniform")? == ""
+        assert sequence_diff(librosa.sequence.transition_loop(4, .All(0.7))?, "loop")? == ""
+        assert sequence_diff(librosa.sequence.transition_loop(3, .Each([0.8, 0.5, 0.25]))?, "loop_each")? == ""
+        assert sequence_diff(librosa.sequence.transition_cycle(4, .All(0.7))?, "cycle")? == ""
+        assert sequence_diff(librosa.sequence.transition_cycle(3, .Each([0.8, 0.5, 0.25]))?, "cycle_each")? == ""
+        let widths: [u64; 4] = [1, 3, 4, 7]
+        for w in widths {
+            for n in 8..10u64 {
+                assert sequence_diff(librosa.sequence.transition_local(n, .All(w))?, "local_${n}_${w}_0")? == ""
+                let wrapped = librosa.sequence.transition_local(n, .All(w), .{ wrap: true })?
+                assert sequence_diff(wrapped, "local_${n}_${w}_1")? == ""
+            }
+        }
+        let mixed = librosa.sequence.transition_local(6, .Each([5, 4, 3, 5, 5, 4]), .{ window: .Hamming, wrap: true })?
+        assert sequence_diff(mixed, "local_hann")? == ""
+    }
+}
+
+test "transition matrices refuse bad arguments" {
+    assert is_parameter_error(try librosa.sequence.transition_uniform(0))
+    assert is_parameter_error(try librosa.sequence.transition_loop(1, .All(0.5)))
+    assert is_parameter_error(try librosa.sequence.transition_loop(3, .All(1.5)))
+    assert is_parameter_error(try librosa.sequence.transition_loop(3, .Each([0.5, 0.5])))
+    assert is_parameter_error(try librosa.sequence.transition_cycle(1, .All(0.5)))
+    assert is_parameter_error(try librosa.sequence.transition_cycle(3, .All(-0.5)))
+    assert is_parameter_error(try librosa.sequence.transition_local(1, .All(1)))
+    assert is_parameter_error(try librosa.sequence.transition_local(4, .All(0)))
+    assert is_parameter_error(try librosa.sequence.transition_local(4, .All(5)))
+    assert is_parameter_error(try librosa.sequence.transition_local(4, .Each([1, 2])))
+}

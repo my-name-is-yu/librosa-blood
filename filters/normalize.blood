@@ -1,0 +1,61 @@
+/// Filter banks and related kernels. Matrices are `f64` whatever Python's default dtype is.
+namespace librosa.filters
+
+/// How the filters of a bank are scaled.
+@derive(Copy, Eq, Show)
+pub enum Norm {
+    None
+    /// Divides triangular filters by half their width in Hz, for constant energy per band.
+    Slaney
+    /// Divides each filter by its `p`-norm; `p` may be 0 or infinite.
+    P { p: f64 }
+}
+
+priv fn bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// The `p`-norm of the `count` elements at `start`, `start + step`, ..
+priv fn norm_of(xs: [f64], start: u64, step: u64, count: u64, p: f64) -> f64 fails { librosa.Error } {
+    if !(p >= 0.0) && p != std.f64.NEG_INFINITY { fail bad("Unsupported norm: $p") }
+    let acc = if p == std.f64.NEG_INFINITY { std.f64.INFINITY } else { 0.0 }
+    for k in 0..count {
+        let v = xs[start + k * step].abs()
+        if !v.is_finite() { fail bad("Input must be finite") }
+        if p == std.f64.INFINITY {
+            acc = acc.max(v)
+        } else if p == std.f64.NEG_INFINITY {
+            acc = acc.min(v)
+        } else if p == 0.0 {
+            if v > 0.0 { acc += 1.0 }
+        } else if p == 1.0 {
+            acc += v
+        } else if p == 2.0 {
+            acc += v * v
+        } else {
+            acc += v.pow(p)
+        }
+    }
+    if p == 0.0 || p == 1.0 || p.is_infinite() { acc } else if p == 2.0 { acc.sqrt() } else { acc.pow(1.0 / p) }
+}
+
+/// The divisor for a vector of norm `length`: vectors that are practically zero stay as they are.
+priv fn divisor(length: f64) -> f64 { if length < std.f64.MIN_POSITIVE { 1.0 } else { length } }
+
+/// Scales each row of a matrix to unit `p`-norm.
+priv fn normalize_rows(mut a: librosa.Array, p: f64) fails { librosa.Error } {
+    let (n, m) = (a.rows(), a.cols())
+    if m == 0 { return }
+    for i in 0..n {
+        let d = divisor(norm_of(a.data, i * m, 1, m, p)?)
+        for j in 0..m { a.data[i * m + j] /= d }
+    }
+}
+
+/// Scales each column of a matrix to unit `p`-norm.
+priv fn normalize_cols(mut a: librosa.Array, p: f64) fails { librosa.Error } {
+    let (n, m) = (a.rows(), a.cols())
+    if n == 0 { return }
+    for j in 0..m {
+        let d = divisor(norm_of(a.data, j, m, n, p)?)
+        for i in 0..n { a.data[i * m + j] /= d }
+    }
+}

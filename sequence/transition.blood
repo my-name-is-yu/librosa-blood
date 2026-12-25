@@ -1,0 +1,88 @@
+namespace librosa.sequence
+
+/// One value shared by all states, or one for each.
+pub enum PerState<T> {
+    All { value: T }
+    Each { values: Vec<T> }
+}
+
+priv fn per_state<T: std.Clone>(p: PerState<T>, n_states: u64) -> Vec<T> fails { librosa.Error } {
+    match p {
+        .All(x) => Vec.filled<T>(n_states, x.clone())
+        .Each(xs) => {
+            if xs.len() != n_states { fail bad("there must be n_states=$n_states values, found ${xs.len()}") }
+            xs.clone()
+        }
+    }
+}
+
+priv fn check_states(n_states: u64) fails { librosa.Error } {
+    if n_states < 2 { fail bad("n_states=$n_states must be a positive integer > 1") }
+}
+
+priv fn self_probs(prob: PerState<f64>, n_states: u64) -> Vec<f64> fails { librosa.Error } {
+    check_states(n_states)?
+    let p = per_state<f64>(prob, n_states)?
+    check_unit("prob", p)?
+    p
+}
+
+/// Every transition is equally likely.
+pub fn transition_uniform(n_states: u64) -> librosa.Array fails { librosa.Error } {
+    if n_states == 0 { fail bad("n_states=0 must be a positive integer") }
+    librosa.Array.filled([n_states, n_states], 1.0 / n_states.to_f64())
+}
+
+/// State `i` repeats with probability `prob`, else moves to any other state with equal chance.
+pub fn transition_loop(n_states: u64, prob: PerState<f64>) -> librosa.Array fails { librosa.Error } {
+    let p = self_probs(prob, n_states)?
+    let out = librosa.Array.zeros([n_states, n_states])
+    for i in 0..n_states {
+        for j in 0..n_states { out.set(i, j, if i == j { p[i] } else { (1.0 - p[i]) / (n_states - 1).to_f64() }) }
+    }
+    out
+}
+
+/// State `i` repeats with probability `prob`, else moves to state `i + 1`, the last one to state 0.
+pub fn transition_cycle(n_states: u64, prob: PerState<f64>) -> librosa.Array fails { librosa.Error } {
+    let p = self_probs(prob, n_states)?
+    let out = librosa.Array.zeros([n_states, n_states])
+    for i in 0..n_states {
+        out.set(i, (i + 1) % n_states, 1.0 - p[i])
+        out.set(i, i, p[i])
+    }
+    out
+}
+
+pub struct TransitionLocalOptions {
+    pub window: librosa.signal.Window = .Triangle
+    /// Lets transitions wrap around from the last state to the first.
+    pub wrap: bool = false
+}
+
+/// State `i` moves only to states within a window of `width` centred on it.
+pub fn transition_local(
+    n_states: u64,
+    width: PerState<u64>,
+    options: TransitionLocalOptions = .{},
+) -> librosa.Array fails { librosa.Error } {
+    check_states(n_states)?
+    let widths = per_state<u64>(width, n_states)?
+    let out = librosa.Array.zeros([n_states, n_states])
+    for i in 0..n_states {
+        let w = widths[i]
+        if w < 1 { fail bad("width must be at least 1") }
+        if w > n_states { fail bad("Target size ($n_states) must be at least input size ($w)") }
+        let win = librosa.signal.get_window(options.window, w, false)?
+        let first = (n_states - w) / 2 + n_states / 2 + i + 1
+        let total: f64 = 0.0
+        for k in 0..w {
+            let j = (first + k) % n_states
+            if !options.wrap && (j > i + w / 2 || j + w / 2 < i) { continue }
+            out.set(i, j, win[k])
+            total += win[k]
+        }
+        for j in 0..n_states { out.data[i * n_states + j] /= total }
+    }
+    out
+}

@@ -1,0 +1,410 @@
+namespace librosa.filters
+
+/// The frequency of C1, the default lowest frequency.
+priv const C1_HZ: f64 = 32.70319566257483
+
+/// The input frequencies a filter bank's columns stand for.
+pub enum Bins {
+    /// The `1 + n_fft / 2` bins of an FFT.
+    Fft { sr: f64, n_fft: u64 }
+    /// Any non-decreasing frequencies in Hz.
+    At { freqs: Vec<f64> }
+}
+
+priv fn bin_freqs(b: Bins) -> Vec<f64> fails { librosa.Error } {
+    match b {
+        .Fft { sr, n_fft } => fft_freqs(sr, n_fft)?
+        .At(freqs) => freqs.clone()
+    }
+}
+
+priv fn fft_freqs(sr: f64, n_fft: u64) -> Vec<f64> fails { librosa.Error } {
+    if n_fft == 0 { fail bad("n_fft must be positive") }
+    [k.to_f64() * (sr / n_fft.to_f64()) for k in 0..1 + n_fft / 2]
+}
+
+@derive(Copy)
+pub struct MelOptions {
+    pub n_mels: u64 = 128
+    /// The lowest frequency in Hz.
+    pub fmin: f64 = 0.0
+    /// The highest frequency in Hz; half the sampling rate by default.
+    pub fmax: Option<f64> = .None
+    /// Uses the HTK formula instead of Slaney's.
+    pub htk: bool = false
+    pub norm: Norm = .Slaney
+}
+
+priv const MEL_HZ: f64 = 66.66666666666667
+priv const MEL_LOG_HZ: f64 = 1000.0
+/// `ln(6.4) / 27`.
+priv const MEL_LOG_STEP: f64 = 0.06875177742094912
+
+priv fn hz_to_mel(f: f64, htk: bool) -> f64 {
+    if htk { return 2595.0 * (1.0 + f / 700.0).log10() }
+    if f >= MEL_LOG_HZ { MEL_LOG_HZ / MEL_HZ + (f / MEL_LOG_HZ).ln() / MEL_LOG_STEP } else { f / MEL_HZ }
+}
+priv fn mel_to_hz(m: f64, htk: bool) -> f64 {
+    if htk { return 700.0 * (10.0f64.pow(m / 2595.0) - 1.0) }
+    let knee = MEL_LOG_HZ / MEL_HZ
+    if m >= knee { MEL_LOG_HZ * (MEL_LOG_STEP * (m - knee)).exp() } else { MEL_HZ * m }
+}
+
+/// The `(n_mels, 1 + n_fft / 2)` matrix that turns FFT bins into mel bands. Bands narrower than a bin
+/// come out empty; unlike Python this gives no warning.
+pub fn mel(sr: f64, n_fft: u64, options: MelOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let bins = fft_freqs(sr, n_fft)?
+    let n = options.n_mels
+    let lo = hz_to_mel(options.fmin, options.htk)
+    let hi = hz_to_mel(options.fmax ?? sr / 2.0, options.htk)
+    let step = (hi - lo) / (n + 1).to_f64()
+    let edges = [mel_to_hz(if k == n + 1 { hi } else { k.to_f64() * step + lo }, options.htk) for k in 0..n + 2]
+    let out = triangles(edges, bins)
+    match options.norm {
+        .None => {}
+        .Slaney => {
+            for i in 0..n {
+                let e = 2.0 / (edges[i + 2] - edges[i])
+                for j in 0..bins.len() { out.data[i * bins.len() + j] *= e }
+            }
+        }
+        .P(p) => normalize_rows(mut out, p)?
+    }
+    out
+}
+
+/// Triangle `i` rises from `edges[i]` to 1 at `edges[i + 1]` and falls to `edges[i + 2]`.
+priv fn triangles(edges: [f64], xs: [f64]) -> librosa.Array {
+    let n = edges.len() - 2
+    let out: Vec<f64> = Vec.with_capacity(n * xs.len())
+    for i in 0..n {
+        let up = edges[i + 1] - edges[i]
+        let down = edges[i + 2] - edges[i + 1]
+        for x in xs { out.push(((x - edges[i]) / up).minimum((edges[i + 2] - x) / down).maximum(0.0)) }
+    }
+    librosa.Array.new([n, xs.len()], move out)
+}
+
+@derive(Copy)
+pub struct ChromaOptions {
+    pub n_chroma: u64 = 12
+    /// Deviation from A440 in fractions of a chroma bin.
+    pub tuning: f64 = 0.0
+    /// The centre of the Gaussian that weights octaves.
+    pub ctroct: f64 = 5.0
+    /// Its width in octaves; `.None` weights all octaves equally.
+    pub octwidth: Option<f64> = .Some(2.0)
+    /// The norm each column is scaled by.
+    pub norm: Option<f64> = .Some(2.0)
+    /// Starts at C; at A otherwise.
+    pub base_c: bool = true
+}
+
+/// The `(n_chroma, 1 + n_fft / 2)` matrix that projects FFT bins onto pitch classes.
+pub fn chroma(sr: f64, n_fft: u64, options: ChromaOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let n = options.n_chroma
+    if n == 0 { fail bad("n_chroma must be positive") }
+    if n_fft < 2 { fail bad("n_fft must be at least 2") }
+    let size = n.to_f64()
+    let a440 = 440.0 * (options.tuning / size).exp2()
+    // Fractional chroma bin of every FFT bin. DC counts as 1.5 octaves below the first bin.
+    let pos = [size * (std.num.max(k, 1).to_f64() * (sr / n_fft.to_f64()) / (a440 / 16.0)).log2() for k in 0..n_fft]
+    pos[0] -= 1.5 * size
+    let cols = 1 + n_fft / 2
+    let half = (size / 2.0).round_ties_even()
+    let out = librosa.Array.zeros([n, cols])
+    for j in 0..cols {
+        let width = if j + 1 < n_fft { (pos[j + 1] - pos[j]).max(1.0) } else { 1.0 }
+        for i in 0..n {
+            let d = (pos[j] - i.to_f64() + half + 10.0 * size).rem_euclid(size) - half
+            let u = 2.0 * d / width
+            out.data[i * cols + j] = (-0.5 * u * u).exp()
+        }
+    }
+    if options.norm is .Some(p) { normalize_cols(mut out, p)? }
+    if options.octwidth is .Some(w) {
+        for j in 0..cols {
+            let u = (pos[j] / size - options.ctroct) / w
+            let g = (-0.5 * u * u).exp()
+            for i in 0..n { out.data[i * cols + j] *= g }
+        }
+    }
+    if options.base_c { roll_rows(out, 0 - (3 * (n / 12)).to_i64()) } else { out }
+}
+
+/// Moves each row down by `shift`, wrapping around.
+priv fn roll_rows(a: librosa.Array, shift: i64) -> librosa.Array {
+    let n = a.rows()
+    let out: Vec<f64> = Vec.with_capacity(a.len())
+    for i in 0..n {
+        for x in a.row(floor_mod(i.to_i64() - shift, n)) { out.push(x) }
+    }
+    librosa.Array.new(a.shape.clone(), move out)
+}
+priv fn floor_mod(x: i64, n: u64) -> u64 {
+    let m = n.to_i64()
+    ((x % m + m) % m).to_u64()
+}
+
+/// The shape of a frequency-domain filter, as a function of position rather than of samples.
+@derive(Copy)
+pub enum Shape {
+    Triangle
+    /// 1 inside the band and 0 outside.
+    Boxcar
+    Hann
+    Cosine
+    Gaussian
+    /// Called with positions from -1 to 1 in `frequency_filterbank` and from 0 to 1 in `pitch_basis`.
+    Custom { f: fn(f64) -> f64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Scale { Linear, Log }
+
+pub struct FrequencyFilterbankOptions {
+    /// Full widths, in Hz or octaves after `scale`; one for all filters or one each. By default
+    /// filters reach to their neighbours' centres, or to the midpoints for `Boxcar`.
+    pub bandwidths: Option<Vec<f64>> = .None
+    pub window: Shape = .Triangle
+    pub scale: Scale = .Linear
+    pub norm: Norm = .None
+}
+
+/// A `(freq_out, freq_in)` matrix of filters centred on `freq_out`.
+pub fn frequency_filterbank(
+    freq_in: [f64],
+    freq_out: [f64],
+    options: FrequencyFilterbankOptions = .{},
+) -> librosa.Array fails { librosa.Error } {
+    let (n, m) = (freq_out.len(), freq_in.len())
+    if n == 0 { fail bad("freq_out must be a non-empty 1D array") }
+    check_sorted(freq_in)?
+    for i in 1..n {
+        if freq_out[i] <= freq_out[i - 1] { fail bad("freq_out must be strictly increasing") }
+    }
+    let log = options.scale is .Log
+    if log && freq_out.any({ f => f <= 0.0 }) { fail bad("freq_out must be strictly positive on a log scale") }
+    let mid = [if log { f.log2() } else { f } for f in freq_out]
+    let xs = [if !log { f } else if f > 0.0 { f.log2() } else { std.f64.NEG_INFINITY } for f in freq_in]
+
+    // Filter `i` spans `left[i]..right[i]`; a boxcar without bandwidths spans `lo[i]..hi[i]`.
+    let edges: Vec<f64> = []
+    let left: Vec<f64> = []
+    let right: Vec<f64> = []
+    let lo: Vec<f64> = []
+    let hi: Vec<f64> = []
+    if options.bandwidths is .Some(b) {
+        if b.len() != 1 && b.len() != n { fail bad("bandwidths must have length 1 or $n, found ${b.len()}") }
+        for i in 0..n {
+            let w = if b.len() == 1 { b[0] } else { b[i] }
+            if w <= 0.0 { fail bad("bandwidths must be strictly positive") }
+            left.push(mid[i] - w / 2.0)
+            right.push(mid[i] + w / 2.0)
+        }
+        lo = left.clone()
+        hi = right.clone()
+    } else {
+        if n == 1 { fail bad("bandwidths must be specified when len(freq_out) == 1") }
+        edges.push(mid[0] - (mid[1] - mid[0]))
+        for c in mid { edges.push(c) }
+        edges.push(mid[n - 1] + (mid[n - 1] - mid[n - 2]))
+        for i in 0..n {
+            left.push(edges[i])
+            right.push(edges[i + 2])
+            lo.push((edges[i] + edges[i + 1]) / 2.0)
+            hi.push((edges[i + 1] + edges[i + 2]) / 2.0)
+        }
+    }
+
+    let out = if options.window is .Triangle && !edges.is_empty() { triangles(edges, xs) } else {
+        let data: Vec<f64> = Vec.with_capacity(n * m)
+        for i in 0..n {
+            for x in xs {
+                data.push(match options.window {
+                    .Triangle => (1.0 - (x - mid[i]).abs() / (right[i] - mid[i])).max(0.0)
+                    .Boxcar => if x >= lo[i] && (x < hi[i] || (i == n - 1 && x == hi[i])) { 1.0 } else { 0.0 }
+                    .Hann => if x >= left[i] && x <= mid[i] {
+                        square((0.5 * std.f64.PI * ((x - left[i]) / (mid[i] - left[i]))).sin())
+                    } else if x > mid[i] && x <= right[i] {
+                        square((0.5 * std.f64.PI * ((x - mid[i]) / (right[i] - mid[i]))).cos())
+                    } else { 0.0 }
+                    .Cosine => if x >= left[i] && x <= right[i] {
+                        (std.f64.PI * ((x - left[i]) / (right[i] - left[i]))).sin()
+                    } else { 0.0 }
+                    .Gaussian => {
+                        let sigma = (right[i] - left[i]) / (2.0 * (2.0f64 * 2.0f64.ln()).sqrt())
+                        (-0.5 * square((x - mid[i]) / sigma)).exp()
+                    }
+                    .Custom(f) => {
+                        let u = 2.0 * (x - mid[i]) / (right[i] - left[i])
+                        if u >= -1.0 && u <= 1.0 { f(u) } else { 0.0 }
+                    }
+                })
+            }
+        }
+        librosa.Array.new([n, m], move data)
+    }
+    match options.norm {
+        .None => {}
+        .Slaney => {
+            let area = if options.window is .Boxcar { 1.0 } else { 2.0 }
+            for i in 0..n {
+                let e = area / (if log { right[i].exp2() - left[i].exp2() } else { right[i] - left[i] })
+                for j in 0..m { out.data[i * m + j] *= e }
+            }
+        }
+        .P(p) => normalize_rows(mut out, p)?
+    }
+    out
+}
+
+priv fn square(x: f64) -> f64 { x * x }
+
+priv fn check_sorted(freq_in: [f64]) fails { librosa.Error } {
+    for i in 1..freq_in.len() {
+        if freq_in[i] < freq_in[i - 1] { fail bad("freq_in must be monotonically non-decreasing") }
+    }
+}
+
+pub struct LogfrequencyOptions {
+    /// The number of filters; by default as many as fit below the highest input frequency, which is
+    /// half the sampling rate for `Bins.Fft` and the last frequency for `Bins.At`.
+    pub n_bins: Option<u64> = .None
+    pub bins_per_octave: u64 = 12
+    /// The centre of the first filter in Hz; C1 by default.
+    pub fmin: Option<f64> = .None
+    /// Deviation in fractions of a bin.
+    pub tuning: f64 = 0.0
+    pub window: Shape = .Triangle
+    pub norm: Norm = .Slaney
+}
+
+/// Filters with logarithmically spaced centres, `(n_bins, bins)`.
+pub fn logfrequency(bins: Bins, options: LogfrequencyOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let freq_in = bin_freqs(bins)?
+    if freq_in.is_empty() { fail bad("freq_in must not be empty") }
+    if options.bins_per_octave == 0 { fail bad("bins_per_octave must be positive") }
+    let bpo = options.bins_per_octave.to_f64()
+    let fmin = options.fmin ?? C1_HZ
+    if !(fmin > 0.0) { fail bad("fmin=$fmin must be strictly positive") }
+    if options.tuning != 0.0 { fmin *= (options.tuning / bpo).exp2() }
+    let top = match bins {
+        .Fft { sr, .. } => sr / 2.0
+        .At(_) => freq_in[freq_in.len() - 1]
+    }
+    if fmin >= top { fail bad("fmin=$fmin must be less than maximum frequency $top") }
+    let centres: Vec<f64> = []
+    if options.n_bins is .Some(n) {
+        if n == 0 { fail bad("n_bins must be strictly positive") }
+        for k in 0..n { centres.push(fmin * (k.to_f64() / bpo).exp2()) }
+    } else {
+        for k in 0..=((top / fmin).log2() * bpo).floor().to_u64() {
+            let f = fmin * (k.to_f64() / bpo).exp2()
+            if f <= top { centres.push(f) }
+        }
+    }
+    frequency_filterbank(freq_in, centres, .{ window: options.window, scale: .Log, norm: options.norm })?
+}
+
+/// The matrix of `n_residual` raised cosines that model a spectrum's noise floor, one per column.
+pub fn dct_residual_basis(
+    n_features: u64,
+    n_residual: u64 = 5,
+    norm: Option<f64> = .Some(2.0),
+) -> librosa.Array fails { librosa.Error } {
+    let out = librosa.Array.zeros([n_features, n_residual])
+    if n_residual == 0 || n_features == 0 { return out }
+    for i in 0..n_features { out.data[i * n_residual] = 1.0 }
+    for col in 1..n_residual {
+        let k = (col + 1) / 2
+        let w = k.to_f64() * std.f64.PI / n_features.to_f64()
+        let basis = librosa.Array.from_vec([((i.to_f64() + 0.5) * w).cos() for i in 0..n_features])
+        let (lo, hi) = (basis.min(), basis.max())
+        for i in 0..n_features {
+            let b = basis.data[i]
+            out.data[i * n_residual + col] = if col % 2 == 1 { b - lo } else { hi - b }
+        }
+    }
+    if norm is .Some(p) { normalize_cols(mut out, p)? }
+    out
+}
+
+pub struct PitchToChromaOptions {
+    pub bins_per_octave: u64 = 12
+    pub n_chroma: u64 = 12
+    /// The centre of the first input bin in Hz; C1 by default.
+    pub fmin: Option<f64> = .None
+    /// Convolved with the matrix: a vector smooths over input bins, a matrix over both axes.
+    pub window: Option<librosa.Array> = .None
+    /// The pitch class of the first output, counted in semitones from C.
+    pub base: i64 = 0
+}
+
+/// The `(n_chroma, n_input)` matrix that folds constant-Q bins onto pitch classes.
+pub fn pitch_to_chroma(
+    n_input: u64,
+    options: PitchToChromaOptions = .{},
+) -> librosa.Array fails { librosa.Error } {
+    let (n, bpo) = (options.n_chroma, options.bins_per_octave)
+    if n == 0 || bpo == 0 || bpo % n != 0 {
+        fail bad("Incompatible CQ merge: input bins must be an integer multiple of output bins.")
+    }
+    let merge = bpo / n
+    let fmin = options.fmin ?? C1_HZ
+    if !(fmin > 0.0) || fmin.is_infinite() { fail bad("fmin=$fmin must be strictly positive") }
+    let first = (12.0 * (fmin.log2() - 440.0f64.log2()) + 69.0).rem_euclid(12.0)
+    let base = floor_mod(options.base, 12).to_f64()
+    let shift = ((first - base) * (n.to_f64() / 12.0)).round_ties_even().to_i64()
+    let out = librosa.Array.zeros([n, n_input])
+    for j in 0..n_input {
+        let row = (j + merge / 2) % bpo / merge
+        out.set(floor_mod(row.to_i64() + shift, n), j, 1.0)
+    }
+    match options.window {
+        .Some(w) => convolve_same(out, w)?
+        .None => out
+    }
+}
+
+/// `scipy.signal.convolve(a, w, mode="same")` for a matrix and a vector or matrix.
+priv fn convolve_same(a: librosa.Array, w: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    if w.ndim() > 2 || w.len() == 0 { fail bad("window must be a non-empty vector or matrix") }
+    let (n, m, p, q) = (a.rows(), a.cols(), w.rows(), w.cols())
+    let out = librosa.Array.zeros([n, m])
+    for i in 0..n {
+        for j in 0..m {
+            // Element (i, j) of the result is element (y, x) of the full convolution.
+            let (y, x) = (i + (p - 1) / 2, j + (q - 1) / 2)
+            let s: f64 = 0.0
+            for r in 0..p {
+                if r > y || y - r >= n { continue }
+                for c in 0..q {
+                    if c <= x && x - c < m { s += w.data[r * q + c] * a.at(y - r, x - c) }
+                }
+            }
+            out.set(i, j, s)
+        }
+    }
+    out
+}
+
+pub struct CqToChromaOptions {
+    pub bins_per_octave: u64 = 12
+    pub n_chroma: u64 = 12
+    pub fmin: Option<f64> = .None
+    pub window: Option<librosa.Array> = .None
+    /// Starts at C; at A otherwise.
+    pub base_c: bool = true
+}
+
+/// `pitch_to_chroma` with only C or A as the first pitch class. Deprecated in Python.
+pub fn cq_to_chroma(n_input: u64, options: CqToChromaOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    pitch_to_chroma(n_input, .{
+        bins_per_octave: options.bins_per_octave
+        n_chroma: options.n_chroma
+        fmin: options.fmin
+        window: options.window.clone()
+        base: if options.base_c { 0 } else { 9 }
+    })?
+}

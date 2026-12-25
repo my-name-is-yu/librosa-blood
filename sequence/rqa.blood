@@ -1,0 +1,97 @@
+namespace librosa.sequence
+
+@derive(Copy)
+pub struct RqaOptions {
+    /// The cost of a gap after a match. As in Python, no gaps are allowed at all when this or
+    /// `gap_extend` is infinite.
+    pub gap_onset: f64 = 1.0
+    /// The cost of making a gap longer.
+    pub gap_extend: f64 = 1.0
+    /// Allows `(1, 2)` and `(2, 1)` steps besides the diagonal.
+    pub knight_moves: bool = true
+    pub backtrack: bool = true
+}
+
+pub struct Rqa {
+    /// Alignment scores, the shape of the input.
+    pub score: librosa.Array
+    /// The best alignment from start to end; empty without `backtrack` or when nothing aligns.
+    pub path: Vec<(u64, u64)>
+}
+
+/// Where a cell's alignment comes from; `Reset` cells are not part of a path, `Start` cells begin one.
+@derive(Copy, Eq)
+priv enum Link { Diagonal, Left, Up, Reset, Start }
+
+/// Recurrence quantification analysis of a self- or cross-similarity matrix.
+///
+/// Python follows upward knight moves out of the second column with the offset of a leftward one,
+/// which leaves the matrix and returns wrapped indices; here they are followed correctly.
+pub fn rqa(sim: librosa.Array, options: RqaOptions = .{}) -> Rqa fails { librosa.Error } {
+    if !(options.gap_onset >= 0.0) { fail bad("gap_onset=${options.gap_onset} must be non-negative") }
+    if !(options.gap_extend >= 0.0) { fail bad("gap_extend=${options.gap_extend} must be non-negative") }
+    if sim.ndim() != 2 || sim.len() == 0 { fail bad("sim must be a non-empty matrix") }
+    let (n, m) = (sim.rows(), sim.cols())
+    let s = sim.data.view_of()
+    let score = Vec.filled<f64>(n * m, 0.0)
+    let links = Vec.filled<Link>(n * m, .Reset)
+    for i in 0..n {
+        for j in 0..m {
+            let at = i * m + j
+            if i == 0 || j == 0 {
+                score[at] = s[at]
+                if s[at] != 0.0 { links[at] = .Start }
+                continue
+            }
+            let hit = s[at] > 0.0
+            let from = at - m - 1
+            let link: Link = .Diagonal
+            let best = if hit { score[from] } else { score[from] - gap(s[from], options) }
+            if options.knight_moves && j >= 2 {
+                let p = at - m - 2
+                let v = if hit { score[p] } else { score[p] - gap(s[p], options) }
+                if v > best {
+                    best = v
+                    link = .Left
+                }
+            }
+            if options.knight_moves && i >= 2 {
+                let p = at - 2 * m - 1
+                let v = if hit { score[p] } else { score[p] - gap(s[p], options) }
+                if v > best {
+                    best = v
+                    link = .Up
+                }
+            }
+            if hit {
+                score[at] = best + s[at]
+                links[at] = link
+            } else if best > 0.0 {
+                score[at] = best
+                links[at] = link
+            }
+        }
+    }
+    let path: Vec<(u64, u64)> = []
+    if options.backtrack {
+        let at: u64 = 0
+        for k in 1..n * m { if score[k] > score[at] { at = k } }
+        while links[at] != .Reset {
+            path.push((at / m, at % m))
+            match links[at] {
+                .Diagonal => { at -= m + 1 }
+                .Left => { at -= m + 2 }
+                .Up => { at -= 2 * m + 1 }
+                .Reset | .Start => break
+            }
+        }
+        path.reverse()
+    }
+    Rqa { score: librosa.Array.new([n, m], move score), path: move path }
+}
+
+/// The penalty for a gap after a cell with similarity `sim`.
+priv fn gap(sim: f64, options: RqaOptions) -> f64 {
+    if options.gap_onset.is_infinite() || options.gap_extend.is_infinite() { return std.f64.INFINITY }
+    if sim > 0.0 { options.gap_onset } else { options.gap_extend }
+}

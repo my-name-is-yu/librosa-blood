@@ -1,0 +1,237 @@
+namespace librosa.sequence
+
+pub struct ViterbiOptions {
+    /// Initial state probabilities; uniform by default.
+    pub p_init: Option<Vec<f64>> = .None
+    /// Transitions less likely than this are ignored. Speeds up sparse models.
+    pub transition_min_prob: Option<f64> = .None
+}
+
+pub struct ViterbiStateOptions {
+    /// Marginal state probabilities; uniform by default (0.5 each for `viterbi_binary`).
+    pub p_state: Option<Vec<f64>> = .None
+    /// Initial state probabilities; uniform by default (0.5 each for `viterbi_binary`).
+    pub p_init: Option<Vec<f64>> = .None
+    /// Transitions less likely than this are ignored. Speeds up sparse models.
+    pub transition_min_prob: Option<f64> = .None
+}
+
+pub struct Viterbi {
+    /// The most likely state at each step.
+    pub states: librosa.Array
+    /// The log probability of each decoded sequence.
+    pub logp: librosa.Array
+}
+
+priv const TINY: f64 = std.f64.MIN_POSITIVE
+
+/// `|x - 1|` within NumPy's `allclose` tolerance; false for NaN.
+priv fn is_one(x: f64) -> bool { (x - 1.0).abs() <= 1e-8 + 1e-5 }
+
+priv fn check_distribution(name: str, p: [f64], n_states: u64) fails { librosa.Error } {
+    if p.len() != n_states { fail bad("$name must have length $n_states, found ${p.len()}") }
+    let total: f64 = 0.0
+    for x in p {
+        if x < 0.0 { fail bad("$name must be non-negative") }
+        total += x
+    }
+    if !is_one(total) { fail bad("$name must sum to 1") }
+}
+
+priv fn check_transition(transition: librosa.Array, n_states: u64) fails { librosa.Error } {
+    if transition.shape != [n_states, n_states] {
+        fail bad("transition must have shape (n_states, n_states)=($n_states, $n_states)")
+    }
+    for i in 0..n_states { check_distribution("each row of the transition matrix", transition.row(i), n_states)? }
+}
+
+priv fn check_unit(name: str, xs: [f64]) fails { librosa.Error } {
+    for x in xs { if x < 0.0 || x > 1.0 { fail bad("$name must be between 0 and 1") } }
+}
+
+priv fn log_all(xs: [f64]) -> Vec<f64> { [(x + TINY).ln() for x in xs] }
+
+/// Most likely state sequences for emission likelihoods `prob`, `(.., n_states, n_steps)`.
+/// `states` is `(.., n_steps)` and `logp` has the leading axes, so it is 0-dimensional for one matrix.
+pub fn viterbi(
+    prob: librosa.Array,
+    transition: librosa.Array,
+    options: ViterbiOptions = .{},
+) -> Viterbi fails { librosa.Error } {
+    if prob.ndim() < 2 || prob.len() == 0 { fail bad("prob must have shape (.., n_states, n_steps)") }
+    let n_states = prob.rows()
+    check_transition(transition, n_states)?
+    check_unit("prob", prob.data)?
+    let p_init = options.p_init.clone() ?? uniform(n_states)
+    check_distribution("p_init", p_init, n_states)?
+    decode(prob, log_all(prob.data), transition, p_init, options.transition_min_prob)?
+}
+
+/// Most likely state sequences for posteriors `prob`, `(.., n_states, n_steps)`, whose columns sum to 1.
+/// The result is laid out as for `viterbi`.
+pub fn viterbi_discriminative(
+    prob: librosa.Array,
+    transition: librosa.Array,
+    options: ViterbiStateOptions = .{},
+) -> Viterbi fails { librosa.Error } {
+    if prob.ndim() < 2 || prob.len() == 0 { fail bad("prob must have shape (.., n_states, n_steps)") }
+    let (n_states, n_steps) = (prob.rows(), prob.cols())
+    check_transition(transition, n_states)?
+    for b in 0..prob.batches() {
+        let base = b * n_states * n_steps
+        for t in 0..n_steps {
+            let total: f64 = 0.0
+            for s in 0..n_states {
+                let p = prob.data[base + s * n_steps + t]
+                if p < 0.0 { fail bad("prob must be non-negative") }
+                total += p
+            }
+            if !is_one(total) { fail bad("each column of prob must sum to 1") }
+        }
+    }
+    let p_state = options.p_state.clone() ?? uniform(n_states)
+    check_distribution("p_state", p_state, n_states)?
+    let p_init = options.p_init.clone() ?? uniform(n_states)
+    check_distribution("p_init", p_init, n_states)?
+    // P[obs | state] is proportional to P[state | obs] / P[state].
+    let marginal = log_all(p_state)
+    let log_prob = log_all(prob.data)
+    for k in 0..log_prob.len() { log_prob[k] -= marginal[k / n_steps % n_states] }
+    decode(prob, log_prob, transition, p_init, options.transition_min_prob)?
+}
+
+/// Decodes `n_states` independent on/off labels. `prob`, `(.., n_states, n_steps)`, holds the
+/// probability that each is on; `transition` is one 2x2 matrix or `(n_states, 2, 2)`.
+/// `states` has the shape of `prob` and `logp` is `(.., n_states)`.
+pub fn viterbi_binary(
+    prob: librosa.Array,
+    transition: librosa.Array,
+    options: ViterbiStateOptions = .{},
+) -> Viterbi fails { librosa.Error } {
+    if prob.ndim() == 0 || prob.len() == 0 { fail bad("prob must have shape (.., n_states, n_steps)") }
+    let (n_states, n_steps, batches) = (prob.rows(), prob.cols(), prob.batches())
+    let shared = transition.shape == [2, 2]
+    if !shared && transition.shape != [n_states, 2, 2] {
+        fail bad("transition must have shape (2, 2) or (n_states, 2, 2)=($n_states, 2, 2)")
+    }
+    check_unit("prob", prob.data)?
+    let p_state = options.p_state.clone() ?? Vec.filled<f64>(n_states, 0.5)
+    let p_init = options.p_init.clone() ?? Vec.filled<f64>(n_states, 0.5)
+    if p_state.len() != n_states { fail bad("p_state must have length $n_states, found ${p_state.len()}") }
+    if p_init.len() != n_states { fail bad("p_init must have length $n_states, found ${p_init.len()}") }
+    check_unit("p_state", p_state)?
+    check_unit("p_init", p_init)?
+
+    let shape: Vec<u64> = if prob.ndim() < 2 { [1, n_steps] } else { prob.shape.clone() }
+    let states = librosa.Array.zeros(move shape)
+    let lead = states.shape.view_of()[..states.shape.len() - 1].to_vec()
+    let logp = librosa.Array.zeros(move lead)
+    let pair = librosa.Array.zeros([batches, 2, n_steps])
+    for s in 0..n_states {
+        for b in 0..batches {
+            let from = (b * n_states + s) * n_steps
+            let to = b * 2 * n_steps
+            for t in 0..n_steps {
+                let p = prob.data[from + t]
+                pair.data[to + t] = 1.0 - p
+                pair.data[to + n_steps + t] = p
+            }
+        }
+        let trans = transition.batch(if shared { 0 } else { s })
+        let one = viterbi_discriminative(pair, trans, .{
+            p_state: .Some([1.0 - p_state[s], p_state[s]])
+            p_init: .Some([1.0 - p_init[s], p_init[s]])
+            transition_min_prob: options.transition_min_prob
+        })?
+        for b in 0..batches {
+            let to = b * n_states + s
+            logp.data[to] = one.logp.data[b]
+            for t in 0..n_steps { states.data[to * n_steps + t] = one.states.data[b * n_steps + t] }
+        }
+    }
+    Viterbi { states: move states, logp: move logp }
+}
+
+priv fn uniform(n: u64) -> Vec<f64> { Vec.filled<f64>(n, 1.0 / n.to_f64()) }
+
+/// Decodes every matrix of `log_prob`, which is laid out like `prob`.
+priv fn decode(
+    prob: librosa.Array,
+    log_prob: [f64],
+    transition: librosa.Array,
+    p_init: [f64],
+    min_prob: Option<f64>,
+) -> Viterbi fails { librosa.Error } {
+    let (n_states, n_steps) = (prob.rows(), prob.cols())
+    let threshold = 0.0 - std.f64.INFINITY
+    if min_prob is .Some(p) {
+        if !(p >= 0.0) { fail bad("transition_min_prob=$p must be non-negative") }
+        if p > 0.0 { threshold = (p + TINY).ln() }
+    }
+    // Column by column, so that the predecessors of a state are adjacent.
+    let from: Vec<u32> = []
+    let weight: Vec<f64> = []
+    let ends: Vec<u64> = [0]
+    for j in 0..n_states {
+        for k in 0..n_states {
+            let w = (transition.at(k, j) + TINY).ln()
+            if w >= threshold {
+                from.push(k.to_u32())
+                weight.push(w)
+            }
+        }
+        if from.len() == ends[j] {
+            fail bad("no transition into state $j is likely enough; reduce transition_min_prob")
+        }
+        ends.push(from.len())
+    }
+    let model = Model { from: move from, weight: move weight, ends: move ends, log_init: log_all(p_init) }
+    let batches = prob.batches()
+    let states: Vec<f64> = Vec.with_capacity(batches * n_steps)
+    let logp: Vec<f64> = Vec.with_capacity(batches)
+    let size = n_states * n_steps
+    for b in 0..batches { logp.push(decode_one(log_prob[b * size..(b + 1) * size], n_steps, model, mut states)) }
+    let lead = prob.shape.view_of()[..prob.ndim() - 2].to_vec()
+    let shape = lead.clone()
+    shape.push(n_steps)
+    Viterbi { states: librosa.Array.new(move shape, move states), logp: librosa.Array.new(move lead, move logp) }
+}
+
+/// The transitions into state `j` are entries `ends[j]..ends[j + 1]` of `from` and `weight`.
+priv struct Model { from: Vec<u32>, weight: Vec<f64>, ends: Vec<u64>, log_init: Vec<f64> }
+
+/// Appends the best path to `states` and returns its log probability.
+priv fn decode_one(log_prob: [f64], n_steps: u64, model: Model, mut states: Vec<f64>) -> f64 {
+    let n_states = model.log_init.len()
+    let (from, weight, ends) = (model.from.view_of(), model.weight.view_of(), model.ends.view_of())
+    let value = [log_prob[s * n_steps] + model.log_init[s] for s in 0..n_states]
+    let next = Vec.filled<f64>(n_states, 0.0)
+    let back = Vec.filled<u32>(n_states * n_steps, 0)
+    for t in 1..n_steps {
+        for j in 0..n_states {
+            let best = 0.0 - std.f64.INFINITY
+            let arg: u32 = 0
+            for e in ends[j]..ends[j + 1] {
+                let v = value[from[e].to_u64()] + weight[e]
+                if v > best {
+                    best = v
+                    arg = from[e]
+                }
+            }
+            back[t * n_states + j] = arg
+            next[j] = log_prob[j * n_steps + t] + best
+        }
+        std.mem.swap(mut value, mut next)
+    }
+    let s: u64 = 0
+    for j in 1..n_states { if value[j] > value[s] { s = j } }
+    let logp = value[s]
+    let base = states.len()
+    for _ in 0..n_steps { states.push(0.0) }
+    for r in 0..n_steps {
+        let t = n_steps - 1 - r
+        states[base + t] = s.to_f64()
+        s = back[t * n_states + s].to_u64()
+    }
+    logp
+}
