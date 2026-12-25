@@ -1,0 +1,197 @@
+namespace librosa.util
+
+/// How `pad` fills the new positions, as in `numpy.pad`.
+@derive(Copy, Eq, Show)
+pub enum PadMode {
+    /// A constant value.
+    Constant
+    /// The nearest edge value.
+    Edge
+    /// Mirrored, without repeating the edge value.
+    Reflect
+    /// Mirrored, repeating the edge value.
+    Symmetric
+    /// Taken from the opposite end.
+    Wrap
+}
+
+@derive(Copy)
+pub struct PadOptions {
+    pub mode: PadMode = .Constant,
+    /// Used by `PadMode.Constant` only.
+    pub constant_value: f64 = 0.0,
+    pub axis: i64 = -1,
+}
+
+/// Which source position each padded position copies.
+priv fn pad_indices(n: u64, before: u64, after: u64, mode: PadMode) -> Vec<u64> fails { librosa.Error } {
+    if n == 0 && mode != .Constant && before + after > 0 { fail util_bad("cannot pad an empty axis from its values") }
+    let out: Vec<u64> = Vec.with_capacity(before + n + after)
+    let m = n.to_i64()
+    for k in 0..before + n + after {
+        let p = k.to_i64() - before.to_i64()
+        if p >= 0 && p < m {
+            out.push(p.to_u64())
+            continue
+        }
+        out.push(match mode {
+            .Constant => AXIS_FILL
+            .Edge => if p < 0 { 0 } else { n - 1 }
+            .Wrap => (((p % m) + m) % m).to_u64()
+            .Symmetric => {
+                let q = ((p % (2 * m)) + 2 * m) % (2 * m)
+                (if q < m { q } else { 2 * m - 1 - q }).to_u64()
+            }
+            .Reflect => if m == 1 { 0 } else {
+                let period = 2 * m - 2
+                let q = ((p % period) + period) % period
+                (if q < m { q } else { period - q }).to_u64()
+            }
+        })
+    }
+    out
+}
+
+/// `x` with `before` and `after` extra positions along one axis.
+pub fn pad(
+    x: librosa.Array, before: u64, after: u64, options: PadOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let l = lanes(x.shape, options.axis)?
+    let index = pad_indices(l.n, before, after, options.mode)?
+    let shape = axis_resized(x.shape, axis_index(options.axis, x.ndim())?, index.len())
+    librosa.Array.new(move shape, axis_select(x.data, l, index, options.constant_value))
+}
+
+/// `pad` for complex arrays.
+pub fn pad_complex(
+    x: librosa.CArray, before: u64, after: u64, options: PadOptions = .{}
+) -> librosa.CArray fails { librosa.Error } {
+    let l = lanes(x.shape, options.axis)?
+    let index = pad_indices(l.n, before, after, options.mode)?
+    let shape = axis_resized(x.shape, axis_index(options.axis, x.ndim())?, index.len())
+    let fill = librosa.Complex.new(options.constant_value, 0.0)
+    librosa.CArray.new(move shape, axis_select(x.data, l, index, fill))
+}
+
+priv fn center_split(n: u64, size: u64) -> (u64, u64) fails { librosa.Error } {
+    if size < n { fail util_bad("Target size ($size) must be at least input size ($n)") }
+    let left = (size - n) / 2
+    (left, size - n - left)
+}
+
+/// `data` padded on both sides to `size`; an odd extra position goes on the right.
+pub fn pad_center(
+    data: librosa.Array, size: u64, options: PadOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let (left, right) = center_split(lanes(data.shape, options.axis)?.n, size)?
+    pad(data, left, right, options)?
+}
+
+/// `pad_center` for complex arrays.
+pub fn pad_center_complex(
+    data: librosa.CArray, size: u64, options: PadOptions = .{}
+) -> librosa.CArray fails { librosa.Error } {
+    let (left, right) = center_split(lanes(data.shape, options.axis)?.n, size)?
+    pad_complex(data, left, right, options)?
+}
+
+/// `data` cropped, or padded at the end, to exactly `size` positions along one axis.
+pub fn fix_length(
+    data: librosa.Array, size: u64, options: PadOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let l = lanes(data.shape, options.axis)?
+    if l.n <= size { return pad(data, 0, size - l.n, options)? }
+    let shape = axis_resized(data.shape, axis_index(options.axis, data.ndim())?, size)
+    librosa.Array.new(move shape, axis_select(data.data, l, [k for k in 0..size], 0.0))
+}
+
+/// `fix_length` for complex arrays.
+pub fn fix_length_complex(
+    data: librosa.CArray, size: u64, options: PadOptions = .{}
+) -> librosa.CArray fails { librosa.Error } {
+    let l = lanes(data.shape, options.axis)?
+    if l.n <= size { return pad_complex(data, 0, size - l.n, options)? }
+    let shape = axis_resized(data.shape, axis_index(options.axis, data.ndim())?, size)
+    librosa.CArray.new(move shape, axis_select(data.data, l, [k for k in 0..size], librosa.COMPLEX_ZERO))
+}
+
+/// Overlapping slices of `x` along `axis`, copied. A negative `axis` puts the new within-frame axis
+/// before the axis that counts frames (`(.., frame_length, n_frames)` for the default); a
+/// non-negative one puts it after (`(n_frames, frame_length, ..)` for axis 0).
+pub fn frame(
+    x: librosa.Array, frame_length: u64, hop_length: u64, axis: i64 = -1
+) -> librosa.Array fails { librosa.Error } {
+    let l = lanes(x.shape, axis)?
+    if frame_length == 0 { fail util_bad("Invalid frame_length: 0") }
+    if l.n < frame_length {
+        fail util_bad("Input is too short (n=${l.n}) for frame_length=$frame_length")
+    }
+    if hop_length < 1 { fail util_bad("Invalid hop_length: $hop_length") }
+    let frames = 1 + (l.n - frame_length) / hop_length
+    let k = axis_index(axis, x.ndim())?
+    let shape = x.shape.view_of()[..k].to_vec()
+    shape.push(if axis < 0 { frame_length } else { frames })
+    shape.push(if axis < 0 { frames } else { frame_length })
+    for d in x.shape.view_of()[k + 1..] { shape.push(d) }
+    let out: Vec<f64> = Vec.with_capacity(librosa.shape_size(shape))
+    let xs = x.data.view_of()
+    let (first, second) = if axis < 0 { (frame_length, frames) } else { (frames, frame_length) }
+    for o in 0..l.outer {
+        for a in 0..first {
+            for b in 0..second {
+                let at = if axis < 0 { b * hop_length + a } else { a * hop_length + b }
+                let base = (o * l.n + at) * l.inner
+                for i in 0..l.inner { out.push(xs[base + i]) }
+            }
+        }
+    }
+    librosa.Array.new(move shape, move out)
+}
+
+/// `x` reshaped to `ndim` axes, with its own axes placed at `axes` and the others of size 1.
+pub fn expand_to(x: librosa.Array, ndim: u64, axes: [i64]) -> librosa.Array fails { librosa.Error } {
+    if axes.len() != x.ndim() { fail util_bad("Shape mismatch between ${axes.len()} axes and ndim=${x.ndim()}") }
+    if ndim < x.ndim() { fail util_bad("Cannot expand ndim=${x.ndim()} to fewer dimensions ndim=$ndim") }
+    let shape = Vec.filled<u64>(ndim, 1)
+    for i in 0..axes.len() { shape[axis_index(axes[i], ndim)?] = x.shape[i] }
+    if librosa.shape_size(shape) != x.len() { fail util_bad("axes must be distinct") }
+    x.clone().reshape(move shape)
+}
+
+/// Checks that the shapes agree and returns the stacked shape with the lanes of its new axis.
+priv fn stack_plan(shapes: Vec<Vec<u64>>, axis: i64) -> (Vec<u64>, Lanes) fails { librosa.Error } {
+    if shapes.is_empty() { fail util_bad("at least one input array must be provided for stack") }
+    for s in shapes {
+        if s != shapes[0] { fail util_bad("all input arrays must have the same shape") }
+    }
+    let k = axis_index(axis, shapes[0].len() + 1)?
+    let shape = shapes[0].view_of()[..k].to_vec()
+    shape.push(shapes.len())
+    for d in shapes[0].view_of()[k..] { shape.push(d) }
+    let l = lanes(shape, k.to_i64())?
+    (move shape, l)
+}
+
+/// Joins equally shaped arrays along a new axis.
+pub fn stack(arrays: [librosa.Array], axis: i64 = 0) -> librosa.Array fails { librosa.Error } {
+    let (shape, l) = stack_plan([a.shape.clone() for a in arrays], axis)?
+    let out: Vec<f64> = Vec.with_capacity(librosa.shape_size(shape))
+    for o in 0..l.outer {
+        for a in arrays {
+            for v in a.data.view_of()[o * l.inner..(o + 1) * l.inner] { out.push(v) }
+        }
+    }
+    librosa.Array.new(move shape, move out)
+}
+
+/// `stack` for complex arrays.
+pub fn stack_complex(arrays: [librosa.CArray], axis: i64 = 0) -> librosa.CArray fails { librosa.Error } {
+    let (shape, l) = stack_plan([a.shape.clone() for a in arrays], axis)?
+    let out: Vec<librosa.Complex> = Vec.with_capacity(librosa.shape_size(shape))
+    for o in 0..l.outer {
+        for a in arrays {
+            for v in a.data.view_of()[o * l.inner..(o + 1) * l.inner] { out.push(v) }
+        }
+    }
+    librosa.CArray.new(move shape, move out)
+}

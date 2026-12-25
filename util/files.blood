@@ -1,0 +1,54 @@
+namespace librosa.util
+
+pub struct FindFilesOptions {
+    /// Extensions without the dot; the usual audio types when absent.
+    pub ext: Option<Vec<str>> = .None,
+    pub recurse: bool = true,
+    /// When false, the lower-case and upper-case forms of each extension both match.
+    pub case_sensitive: bool = false,
+    pub limit: Option<u64> = .None,
+    /// Files to skip; a negative value counts from the end.
+    pub offset: i64 = 0,
+}
+
+const AUDIO_EXTENSIONS: [str; 7] = ["aac", "au", "flac", "m4a", "mp3", "ogg", "wav"]
+
+/// The files under `directory` with the given extensions, sorted by path. Hidden files are left
+/// out, symbolic links to directories are not followed, and unreadable directories count as empty.
+/// Unlike Python, paths begin with `directory` as given: it is not made absolute, `~` is not
+/// expanded, and wildcard characters in it have no special meaning.
+pub fn find_files(directory: str, options: FindFilesOptions = .{}) -> Vec<str> needs { std.sys.Fs } {
+    let endings: Vec<str> = []
+    let ext = if options.ext is .Some(e) { e.clone() } else { [e.clone() for e in AUDIO_EXTENSIONS] }
+    for e in ext {
+        if options.case_sensitive {
+            endings.push(".$e")
+        } else {
+            endings.push(".${std.text.lower(e)}")
+            endings.push(".${std.text.upper(e)}")
+        }
+    }
+    let files: Vec<str> = []
+    let todo: Vec<str> = [directory.clone()]
+    while (try todo.pop()).ok() is .Some(dir) {
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            let path = std.path.join(dir, entry.name)
+            if options.recurse && entry.kind == .Dir { todo.push(path.clone()) }
+            if entry.name.starts_with(".") { continue }
+            for e in endings {
+                if entry.name.ends_with(e) {
+                    files.push(move path)
+                    break
+                }
+            }
+        }
+    }
+    files.sort()
+    let n = files.len()
+    let skip = if options.offset >= 0 { std.num.min(options.offset.to_u64(), n) } else {
+        n - std.num.min((0 - options.offset).to_u64(), n)
+    }
+    let keep = std.num.min(options.limit ?? n, n - skip)
+    files.slice(skip, skip + keep)
+}

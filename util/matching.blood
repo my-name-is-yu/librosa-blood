@@ -1,0 +1,232 @@
+namespace librosa.util
+
+/// Argsort exactly as numba's quicksort does it. The order it gives equal keys decides which of
+/// several equally good targets librosa reports.
+priv fn match_argsort(keys: [f64]) -> Vec<u64> {
+    let r: Vec<u64> = [i for i in 0..keys.len()]
+    let low: u64 = 0
+    // Exclusive, so that an empty part needs no negative bound.
+    let end = keys.len()
+    let todo: Vec<(u64, u64)> = []
+    loop {
+        while end > low + 15 {
+            let i = match_partition(keys, mut r, low, end - 1)
+            // The larger part waits on the stack.
+            if end - 1 - i > i - low {
+                todo.push((i + 1, end))
+                end = i
+            } else {
+                todo.push((low, i))
+                low = i + 1
+            }
+        }
+        for i in low..end {
+            let k = r[i]
+            let j = i
+            while j > low && keys[k] < keys[r[j - 1]] {
+                r[j] = r[j - 1]
+                j -= 1
+            }
+            r[j] = k
+        }
+        if todo.is_empty() { break }
+        let top = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        low = top.0
+        end = top.1
+    }
+    r
+}
+
+/// Partitions `r[low..=high]` around a median of three and returns the pivot's place.
+priv fn match_partition(keys: [f64], mut r: [u64], low: u64, high: u64) -> u64 {
+    let mid = (low + high) / 2
+    if keys[r[mid]] < keys[r[low]] { std.slice.swap(mut r, low, mid) }
+    if keys[r[high]] < keys[r[mid]] { std.slice.swap(mut r, high, mid) }
+    if keys[r[mid]] < keys[r[low]] { std.slice.swap(mut r, low, mid) }
+    let pivot = keys[r[mid]]
+    std.slice.swap(mut r, high, mid)
+    let i = low
+    // One past the element under inspection.
+    let j = high
+    loop {
+        while i < high && keys[r[i]] < pivot { i += 1 }
+        while j > low && pivot < keys[r[j - 1]] { j -= 1 }
+        if i + 1 >= j { break }
+        std.slice.swap(mut r, i, j - 1)
+        i += 1
+        j -= 1
+    }
+    std.slice.swap(mut r, i, high)
+    i
+}
+
+const MATCH_EMPTY: u64 = std.u64.MAX
+
+/// Puts `x` in the slot numba's hash table would use.
+priv fn match_insert(mut table: [u64], x: u64) {
+    let mask = table.len() - 1
+    let at = x & mask
+    for _ in 0..3 {
+        if table[at] == MATCH_EMPTY {
+            table[at] = x
+            return
+        }
+        at = (at + 1) & mask
+    }
+    let perturb = x
+    while table[at] != MATCH_EMPTY {
+        perturb >>= 5
+        at = (at * 5 + 1 + perturb) & mask
+    }
+    table[at] = x
+}
+
+priv fn match_rehash(table: [u64], size: u64) -> Vec<u64> {
+    let out = Vec.filled<u64>(size, MATCH_EMPTY)
+    for x in table { if x != MATCH_EMPTY { match_insert(mut out, x) } }
+    out
+}
+
+/// The members of both `a` and `b` in the order numba iterates over `set(a) & set(b)`.
+priv fn match_common(a: [u64], b: [u64], total: u64) -> Vec<u64> {
+    let (base, other) = if a.len() < b.len() { (a, b) } else { (b, a) }
+    let size: u64 = 16
+    while size < 2 * base.len() { size *= 2 }
+    let table = Vec.filled<u64>(size, MATCH_EMPTY)
+    let used: u64 = 0
+    for x in base {
+        match_insert(mut table, x)
+        used += 1
+        if 2 * used >= table.len() { table = match_rehash(table, 4 * table.len()) }
+    }
+    let shared = Vec.filled<bool>(total, false)
+    for x in other { shared[x] = true }
+    let left: u64 = 0
+    for x in mut table {
+        if x != MATCH_EMPTY {
+            if shared[x] { left += 1 } else { x = MATCH_EMPTY }
+        }
+    }
+    let least = std.num.max(2 * left, 16)
+    if table.len() > 16 && 4 * least <= table.len() {
+        let smaller = table.len()
+        while smaller / 2 >= least { smaller /= 2 }
+        table = match_rehash(table, smaller)
+    }
+    table.retain { x => x != MATCH_EMPTY }
+    table
+}
+
+/// Intersection over union of `[a, b]` and `[c, d]`.
+priv fn match_jaccard(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let overlap = b.min(d) - a.max(c)
+    let union = b.max(d) - a.min(c)
+    if union > 0.0 { overlap.max(0.0) / union } else { 0.0 }
+}
+
+/// For each interval (row) of `intervals_from`, the row of `intervals_to` with the largest Jaccard
+/// similarity. An interval that touches none fails when `strict`; otherwise it gets the target
+/// whose boundary is nearest.
+pub fn match_intervals(
+    intervals_from: librosa.Array, intervals_to: librosa.Array, strict: bool = true
+) -> Vec<u64> fails { librosa.Error } {
+    if intervals_from.len() == 0 || intervals_to.len() == 0 { fail util_bad("Attempting to match empty interval list") }
+    valid_intervals(intervals_from)?
+    valid_intervals(intervals_to)?
+    let m = intervals_to.rows()
+    let starts = [intervals_to.at(i, 0) for i in 0..m]
+    let ends = [intervals_to.at(i, 1) for i in 0..m]
+    let by_start = match_argsort(starts)
+    let by_end = match_argsort(ends)
+    let out: Vec<u64> = Vec.with_capacity(intervals_from.rows())
+    for q in 0..intervals_from.rows() {
+        let (a, b) = (intervals_from.at(q, 0), intervals_from.at(q, 1))
+        // Targets before `after` start by the end of the query; those from `before` on end after it starts.
+        let after = std.slice.partition_point(by_start.view_of(), { i => starts[i] <= b })
+        let before = std.slice.partition_point(by_end.view_of(), { i => ends[i] < a })
+        let best = -1.0
+        let pick: u64 = 0
+        let tied = false
+        for i in by_start.view_of()[..after] {
+            if ends[i] < a { continue }
+            let score = match_jaccard(a, b, starts[i], ends[i])
+            if score > best {
+                best = score
+                pick = i
+                tied = false
+            } else if score == best {
+                tied = true
+            }
+        }
+        if tied {
+            for i in match_common(by_start.view_of()[..after], by_end.view_of()[before..], m) {
+                if match_jaccard(a, b, starts[i], ends[i]) == best {
+                    pick = i
+                    break
+                }
+            }
+        }
+        if best < 0.0 {
+            if strict { fail util_bad("Unable to match intervals with strict=true") }
+            let gap_before = if before > 0 { a - ends[by_end[before - 1]] } else { std.f64.INFINITY }
+            let gap_after = if after < m { starts[by_start[after]] - b } else { std.f64.INFINITY }
+            pick = if gap_before < gap_after { by_end[before - 1] } else { by_start[after] }
+        }
+        out.push(pick)
+    }
+    out
+}
+
+@derive(Copy)
+pub struct MatchEventsOptions {
+    /// Whether a target may lie before its source event.
+    pub left: bool = true,
+    /// Whether a target may lie after its source event.
+    pub right: bool = true,
+}
+
+/// For each of `events_from`, the index of the nearest of `events_to`.
+pub fn match_events(
+    events_from: [f64], events_to: [f64], options: MatchEventsOptions = .{}
+) -> Vec<u64> fails { librosa.Error } {
+    let (left, right) = (options.left, options.right)
+    if events_from.is_empty() || events_to.is_empty() { fail util_bad("Attempting to match empty event list") }
+    if numeric_has_nan(events_from) || numeric_has_nan(events_to) { fail util_bad("Cannot match NaN events") }
+    let from_order = match_argsort(events_from)
+    let to_order = match_argsort(events_to)
+    let to = [events_to[i] for i in to_order]
+    let m = to.len()
+    if !left && !right {
+        for x in events_from {
+            let k = std.slice.partition_point(to.view_of(), { t => t < x })
+            if k == m || to[k] != x {
+                fail util_bad("Cannot match events with left=right=false: events_from is not contained in events_to")
+            }
+        }
+    }
+    let first = events_from[from_order[0]]
+    let last = events_from[from_order[events_from.len() - 1]]
+    if !left && to[m - 1] < last {
+        fail util_bad("Cannot match events with left=false and max(events_to) < max(events_from)")
+    }
+    if !right && to[0] > first {
+        fail util_bad("Cannot match events with right=false and min(events_to) > min(events_from)")
+    }
+    let out = Vec.filled<u64>(events_from.len(), 0)
+    for source in from_order {
+        let x = events_from[source]
+        let mid = std.num.min(std.slice.partition_point(to.view_of(), { t => t < x }), m - 1)
+        let has_left = left && mid > 0
+        let has_right = right && mid + 1 < m
+        let mid_gap = (to[mid] - x).abs()
+        let left_gap = if has_left { (to[mid - 1] - x).abs() } else { 0.0 }
+        let right_gap = if has_right { (to[mid + 1] - x).abs() } else { 0.0 }
+        let go_left = has_left
+            && ((!right && to[mid] > x)
+                || (!has_right && left_gap < mid_gap)
+                || (left_gap < right_gap && left_gap < mid_gap))
+        out[source] = to_order[if go_left { mid - 1 } else if has_right && right_gap < mid_gap { mid + 1 } else { mid }]
+    }
+    out
+}

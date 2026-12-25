@@ -1,0 +1,477 @@
+namespace librosa.tests
+
+priv fn util_diff(got: librosa.Array, name: str, rtol: f64 = 1e-12) -> str
+    needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, librosa.testkit.real("util/$name")?, rtol, 1e-12)
+    if d == "" { d } else { "$name: $d" }
+}
+
+priv fn util_diff_z(got: librosa.CArray, name: str, rtol: f64 = 1e-12) -> str
+    needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff_complex(got, librosa.testkit.complex("util/$name")?, rtol, 1e-12)
+    if d == "" { d } else { "$name: $d" }
+}
+
+priv fn util_scalar(x: f64) -> librosa.Array { librosa.Array.new([], [x]) }
+
+priv fn util_indices(xs: [u64]) -> librosa.Array { librosa.Array.from_vec([x.to_f64() for x in xs]) }
+
+/// Whether a call failed with `librosa.Error.Parameter`.
+priv fn util_refused<T>(r: Result<T, librosa.Error>) -> bool { r is .Err(.Parameter(_)) }
+
+test "util numeric helpers match numpy" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/x1")?
+        for q in ["0", "12.5", "50", "77", "100"] {
+            let p = librosa.util.percentile(x.data, std.num.parse_f64(q)?)?
+            assert util_diff(util_scalar(p), "percentile_$q")? == ""
+        }
+        assert librosa.util.median(x.data) == librosa.util.percentile(x.data, 50.0)?
+        let x3 = librosa.testkit.real("util/x3")?
+        let med = librosa.util.reduce_axis(x3, 1, { v => librosa.util.median(v) })?
+        assert util_diff(med, "median_axis1")? == ""
+        assert util_diff(librosa.Array.from_vec(librosa.util.cumsum(x.data)), "cumsum")? == ""
+        assert util_diff(librosa.Array.from_vec(librosa.util.diff(x.data)), "diff")? == ""
+        assert util_diff(util_indices(librosa.util.argsort(x.data)), "argsort")? == ""
+        assert util_diff(librosa.Array.from_vec(librosa.util.linspace(-1.5, 7.0, 13)), "linspace")? == ""
+        assert util_diff(librosa.Array.from_vec(librosa.util.linspace(-1.5, 7.0, 13, false)), "linspace_open")? == ""
+        assert util_diff(librosa.Array.from_vec(librosa.util.logspace(-2.0, 3.0, 9)), "logspace")? == ""
+        assert util_diff(librosa.Array.from_vec(librosa.util.logspace(5.0, 10.0, 6, 2.0)), "logspace_2")? == ""
+        let h = librosa.testkit.real("util/hist_x")?
+        let edges = librosa.testkit.real("util/hist_edges")?
+        assert util_diff(util_indices(librosa.util.histogram(h.data, edges.data)?), "hist")? == ""
+        let (counts, bounds) = librosa.util.histogram_uniform(h.data, 7)?
+        assert util_diff(util_indices(counts), "hist_uniform")? == ""
+        assert util_diff(librosa.Array.from_vec(move bounds), "hist_uniform_edges")? == ""
+    }
+}
+
+test "util numeric edge cases" {
+    let nan = std.f64.NAN
+    assert librosa.util.median([]).is_nan() && librosa.util.median([1.0, nan]).is_nan()
+    assert librosa.util.median([4.0, 1.0]) == 2.5
+    assert librosa.util.percentile([1.0, nan], 10.0)?.is_nan()
+    assert librosa.util.argmax([1.0, 3.0, 3.0])? == 1 && librosa.util.argmax([1.0, nan, 3.0])? == 1
+    assert librosa.util.argmin([2.0, 1.0, 1.0])? == 1
+    assert librosa.util.argsort([2.0, nan, 1.0, 2.0]) == [2, 0, 3, 1]
+    assert librosa.util.linspace(1.0, 2.0, 0).is_empty() && librosa.util.linspace(1.0, 2.0, 1) == [1.0]
+    assert librosa.util.diff([]).is_empty() && librosa.util.diff([1.0]).is_empty()
+    assert librosa.util.histogram([nan, 5.0], [0.0, 1.0])? == [0]
+    let (flat, _) = librosa.util.histogram_uniform([2.0, 2.0], 2)?
+    assert flat == [0, 2]
+    assert util_refused(try librosa.util.argmax([]))
+    assert util_refused(try librosa.util.percentile([1.0], 101.0))
+    assert util_refused(try librosa.util.histogram([1.0], [1.0, 0.0]))
+    assert util_refused(try librosa.util.histogram_uniform([nan], 3))
+}
+
+test "util padding matches numpy" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/x3")?
+        let one = librosa.Array.from_vec([3.0])
+        let modes: Vec<(str, librosa.util.PadMode)> = [
+            ("constant", .Constant), ("edge", .Edge), ("reflect", .Reflect), ("symmetric", .Symmetric), ("wrap", .Wrap)
+        ]
+        for m in modes {
+            let (name, mode) = (m.0.clone(), m.1)
+            let short = librosa.util.pad(x, 3, 4, .{ mode, constant_value: 2.5 })?
+            assert util_diff(short, "pad_$name")? == ""
+            let long = librosa.util.pad(x, 13, 22, .{ mode, constant_value: 2.5, axis: 1 })?
+            assert util_diff(long, "pad_long_$name")? == ""
+            let single = librosa.util.pad(one, 2, 3, .{ mode, constant_value: 2.5 })?
+            assert util_diff(single, "pad_one_$name")? == ""
+        }
+        let z = librosa.testkit.complex("util/z3")?
+        assert util_diff_z(librosa.util.pad_complex(z, 3, 4, .{ mode: .Reflect })?, "pad_z")? == ""
+        assert util_diff(librosa.util.pad_center(x, 14)?, "pad_center")? == ""
+        assert util_diff(librosa.util.pad_center(x, 8, .{ axis: 1, mode: .Edge })?, "pad_center_axis1")? == ""
+        let zc = librosa.util.pad_center_complex(z, 14)?
+        assert librosa.testkit.diff(zc.abs(), librosa.util.pad_center(z.abs(), 14)?) == ""
+        assert util_diff(librosa.util.fix_length(x, 6)?, "fix_length_short")? == ""
+        assert util_diff(librosa.util.fix_length(x, 12, .{ mode: .Edge })?, "fix_length_long")? == ""
+        assert util_diff(librosa.util.fix_length(x, 1, .{ axis: 0 })?, "fix_length_axis0")? == ""
+        assert librosa.util.fix_length(x, 9)? == x
+        assert util_diff_z(librosa.util.fix_length_complex(z, 4)?, "fix_length_z")? == ""
+        assert util_refused(try librosa.util.pad_center(x, 8))
+        assert util_refused(try librosa.util.pad(x, 1, 1, .{ axis: 3 }))
+        assert util_refused(try librosa.util.pad(librosa.Array.from_vec([]), 1, 0, .{ mode: .Edge }))
+    }
+}
+
+test "util framing and shape changes match numpy" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/x1")?
+        let x3 = librosa.testkit.real("util/x3")?
+        assert util_diff(librosa.util.frame(x, 7, 3)?, "frame_1d")? == ""
+        assert util_diff(librosa.util.frame(x, 7, 3, 0)?, "frame_1d_axis0")? == ""
+        for axis in -3i64..3 {
+            let hop: u64 = if axis == -1 || axis == 2 { 3 } else { 1 }
+            assert util_diff(librosa.util.frame(x3, 2, hop, axis)?, "frame_3d_$axis")? == ""
+        }
+        assert util_refused(try librosa.util.frame(x, 41, 1))
+        assert util_refused(try librosa.util.frame(x, 4, 0))
+        assert util_refused(try librosa.util.frame(x, 0, 1))
+        let first = x3.batch(0)
+        assert util_diff(librosa.util.expand_to(first, 4, [-2, 0])?, "expand_to")? == ""
+        assert util_refused(try librosa.util.expand_to(first, 4, [1]))
+        assert util_refused(try librosa.util.expand_to(first, 1, [0, 1]))
+        assert util_refused(try librosa.util.expand_to(first, 3, [1, 1]))
+        for axis in -1i64..3 {
+            let parts = [x3.batch(0), x3.batch(1), first.map { v => v + 1.0 }]
+            assert util_diff(librosa.util.stack(parts, axis)?, "stack_$axis")? == ""
+        }
+        let z3 = librosa.testkit.complex("util/z3")?
+        assert util_diff_z(librosa.util.stack_complex([z3.batch(0), z3.batch(1)], -1)?, "stack_z")? == ""
+        assert util_refused(try librosa.util.stack([]))
+        assert util_refused(try librosa.util.stack([x.clone(), x3.clone()]))
+        assert librosa.util.take(x, [2, 0])?.data == [x.data[2], x.data[0]]
+        assert util_refused(try librosa.util.take(x, [40]))
+    }
+}
+
+test "util normalize matches librosa" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/norm_x")?
+        let z = librosa.testkit.complex("util/norm_z")?
+        let norms: Vec<(str, librosa.util.Norm)> = [
+            ("inf", .Inf), ("neginf", .NegInf), ("zero", .Zero), ("l1", .P(1.0)), ("l2", .P(2.0)), ("l3", .P(3.5))
+        ]
+        let axes: Vec<(str, Option<i64>)> = [("None", .None), ("0", .Some(0)), ("1", .Some(1)), ("-1", .Some(-1))]
+        let fills: Vec<(str, Option<bool>)> = [("None", .None), ("False", .Some(false)), ("True", .Some(true))]
+        for n in norms {
+            let (name, norm) = (n.0.clone(), n.1)
+            let filled = norm != .Zero
+            for a in axes {
+                if a.0 == "0" && (name == "l3" || name == "neginf") { continue }
+                for f in fills {
+                    if f.0 == "True" && !filled { continue }
+                    let got = librosa.util.normalize(
+                        x, .{ norm: .Some(norm), axis: a.1, fill: f.1, threshold: .Some(0.05) }
+                    )?
+                    assert util_diff(got, "norm_${name}_${a.0}_${f.0}")? == ""
+                }
+            }
+            assert util_diff(librosa.util.normalize(x, .{ norm: .Some(norm) })?, "norm_${name}_default")? == ""
+            let fill: Option<bool> = if filled { .Some(true) } else { .None }
+            let got = librosa.util.normalize_complex(z, .{ norm: .Some(norm), axis: .Some(1), fill })?
+            assert util_diff_z(got, "norm_z_$name")? == ""
+        }
+        assert librosa.util.normalize(x, .{ norm: .None })? == x
+        assert librosa.util.normalize_complex(z, .{ norm: .None })? == z
+        assert librosa.util.normalize(x)? == librosa.util.normalize(x, .{ norm: .Some(.P(std.f64.INFINITY)) })?
+    }
+}
+
+test "util normalize refuses bad arguments" {
+    let x = librosa.Array.from_vec([1.0, 2.0])
+    assert util_refused(try librosa.util.normalize(x, .{ threshold: .Some(0.0) }))
+    assert util_refused(try librosa.util.normalize(x, .{ norm: .Some(.P(-2.0)) }))
+    assert util_refused(try librosa.util.normalize(x, .{ norm: .Some(.Zero), fill: .Some(true) }))
+    assert util_refused(try librosa.util.normalize(x, .{ axis: .Some(1) }))
+    assert util_refused(try librosa.util.normalize(librosa.Array.from_vec([std.f64.NAN])))
+    assert util_refused(try librosa.util.normalize(librosa.Array.from_vec([std.f64.INFINITY])))
+}
+
+test "util local extrema match librosa" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/ties")?
+        for axis in -1i64..2 {
+            assert util_diff(librosa.util.localmax(x, axis)?, "localmax_$axis")? == ""
+            assert util_diff(librosa.util.localmin(x, axis)?, "localmin_$axis")? == ""
+        }
+        assert util_refused(try librosa.util.localmax(librosa.Array.from_vec([1.0])))
+    }
+}
+
+test "util peak_pick matches librosa" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/peaks_x")?
+        let settings = librosa.testkit.real("util/peaks_settings")?
+        let methods: Vec<(str, librosa.util.PeakMethod)> = [
+            ("greedy", .Greedy), ("dp_count", .DpCount), ("dp_value", .DpValue)
+        ]
+        for i in 0..settings.rows() {
+            let s = settings.row(i)
+            for m in methods {
+                let options = librosa.util.PeakPickOptions {
+                    pre_max: s[0], post_max: s[1], pre_avg: s[2], post_avg: s[3], delta: s[4], wait: s[5], method: m.1
+                }
+                let sparse = librosa.util.peak_pick(x.row(0), options)?
+                assert util_diff(util_indices(sparse), "peaks_${m.0}_$i")? == ""
+                assert util_diff(librosa.util.peak_pick_dense(x, options)?, "peaks_dense_${m.0}_$i")? == ""
+            }
+        }
+        let options = librosa.util.PeakPickOptions {
+            pre_max: 3.0, post_max: 1.0, pre_avg: 5.0, post_avg: 1.0, delta: 0.2, wait: 4.0
+        }
+        assert util_diff(librosa.util.peak_pick_dense(x.transpose(), options, 0)?, "peaks_dense_axis0")? == ""
+        assert librosa.util.peak_pick([], options)?.is_empty()
+        assert util_refused(try librosa.util.peak_pick(x.row(0), .{ pre_max: -1.0, ..options }))
+        assert util_refused(try librosa.util.peak_pick(x.row(0), .{ post_max: 0.0, ..options }))
+        assert util_refused(try librosa.util.peak_pick(x.row(0), .{ pre_avg: -1.0, ..options }))
+        assert util_refused(try librosa.util.peak_pick(x.row(0), .{ post_avg: 0.0, ..options }))
+        assert util_refused(try librosa.util.peak_pick(x.row(0), .{ delta: -0.1, ..options }))
+        assert util_refused(try librosa.util.peak_pick(x.row(0), .{ wait: -1.0, ..options }))
+    }
+}
+
+test "util fix_frames and index_to_slice" {
+    provide { std.sys.Host } {
+        let frames: Vec<u64> = [7, 3, 3, 11, 0, 5]
+        let options: Vec<librosa.util.FixFramesOptions> = [
+            .{}, .{ x_min: .Some(2), x_max: .Some(6) }, .{ x_min: .Some(2), x_max: .Some(6), pad: false },
+            .{ x_min: .None, x_max: .Some(9) }, .{ x_min: .None, pad: false },
+        ]
+        for i in 0..options.len() {
+            assert util_diff(util_indices(librosa.util.fix_frames(frames, options[i])), "fix_frames_$i")? == ""
+        }
+    }
+    let s = librosa.util.index_to_slice([4, 9], .{ idx_max: .Some(12), step: 2 })
+    assert s == [librosa.util.Slice { start: 4, end: 9, step: 2 }, librosa.util.Slice { start: 9, end: 12, step: 2 }]
+    assert librosa.util.index_to_slice([]).is_empty() && librosa.util.index_to_slice([3]).is_empty()
+}
+
+test "util sync matches librosa" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/x3")?
+        let z = librosa.testkit.complex("util/z3")?
+        let kinds: Vec<(str, librosa.util.Aggregate)> = [
+            ("mean", .Mean), ("median", .Median), ("max", .Max), ("min", .Min), ("sum", .Sum), ("std", .Std)
+        ]
+        let slices = [librosa.util.Slice { start: 0, end: 7, step: 2 }, librosa.util.Slice { start: 3, end: 20 }]
+        for k in kinds {
+            let (name, aggregate) = (k.0.clone(), k.1)
+            assert util_diff(librosa.util.sync(x, [2, 6], .{ aggregate })?, "sync_$name")? == ""
+            let rows = librosa.util.sync(x, [1, 2, 4], .{ aggregate, axis: 1, pad: false })?
+            assert util_diff(rows, "sync_${name}_axis1")? == ""
+            assert util_diff_z(librosa.util.sync_complex(z, [2, 6], .{ aggregate })?, "sync_${name}_z")? == ""
+            assert util_diff(librosa.util.sync_slices(x, slices, .{ aggregate })?, "sync_${name}_slices")? == ""
+        }
+        let halves = librosa.util.sync_with(x, slices, -1, { v => v[0] })?
+        assert halves.at(0, 1) == x.at(0, 3)
+        let empty = [librosa.util.Slice { start: 3, end: 3 }]
+        assert librosa.util.sync_slices(x, empty)?.at(0, 0).is_nan()
+        assert util_refused(try librosa.util.sync_slices(x, empty, .{ aggregate: .Max }))
+        assert util_refused(try librosa.util.sync_slices_complex(z, empty, .{ aggregate: .Min }))
+        assert util_refused(try librosa.util.sync(x, [1], .{ axis: 5 }))
+        assert util_refused(try librosa.util.sync_slices(x, [librosa.util.Slice { start: 0, end: 3, step: 0 }]))
+    }
+}
+
+test "util sparse matrices match scipy" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/sparse_x")?
+        let z = librosa.testkit.complex("util/sparse_z")?
+        for q in ["0.0", "0.01", "0.2", "0.9"] {
+            let quantile = std.num.parse_f64(q)?
+            assert util_diff(librosa.util.sparsify_rows(x, quantile)?.to_dense(), "sparsify_$q")? == ""
+            assert util_diff_z(librosa.util.sparsify_rows_complex(z, quantile)?.to_dense(), "sparsify_z_$q")? == ""
+        }
+        let x1 = librosa.testkit.real("util/x1")?
+        assert util_diff(librosa.util.sparsify_rows(x1, 0.1)?.to_dense(), "sparsify_1d")? == ""
+        let m = librosa.util.sparsify_rows(x, 0.2)?
+        assert m.nnz() < x.len() && m.at(0, m.indices[0]) == m.data[0]
+        assert m.transpose().to_dense() == m.to_dense().transpose() && m.transpose().transpose() == m
+        let b = librosa.testkit.real("util/sparse_b")?
+        assert util_diff(m.matmul(b)?, "sparse_product")? == ""
+        let column = librosa.Array.from_vec([b.at(r, 0) for r in 0..30])
+        assert m.matmul(column)?.at(0, 3) == m.matmul(b)?.at(3, 0)
+        let bz = librosa.CArray.new([2, 30, 4], [librosa.Complex.new(b.data[i], b.data[(i + 120) % 240]) for i in 0..240])
+        let mz = librosa.util.sparsify_rows_complex(z, 0.2)?
+        assert util_diff_z(mz.matmul(bz)?, "sparse_product_z")? == ""
+        assert mz.transpose().conj().transpose().conj() == mz && mz.nnz() == mz.data.len()
+        let mixed = m.matmul_complex(bz)?
+        let real = librosa.Array.new(mixed.shape.clone(), [v.re for v in mixed.data])
+        assert util_diff(real, "sparse_product")? == ""
+        for factor in ["1", "-1", "3"] {
+            for axis in ["0", "-1"] {
+                let options = librosa.util.ShearOptions {
+                    factor: std.num.parse_i64(factor)?, axis: std.num.parse_i64(axis)?
+                }
+                let dense = librosa.testkit.real("util/x3")?.batch(0)
+                assert util_diff(librosa.util.shear(dense, options)?, "shear_${factor}_$axis")? == ""
+                let sheared = librosa.util.shear_sparse(librosa.util.Csr.from_dense(x)?, options)?
+                assert util_diff(sheared.to_dense(), "shear_sparse_${factor}_$axis")? == ""
+            }
+        }
+        assert util_refused(try m.matmul(x))
+        assert util_refused(try librosa.util.sparsify_rows(x, 1.0))
+        assert util_refused(try librosa.util.sparsify_rows(b))
+        assert util_refused(try librosa.util.shear(b))
+        assert util_refused(try librosa.util.shear(x, .{ axis: 2 }))
+    }
+}
+
+test "util Csr.from_triplets sorts and sums" {
+    let m = librosa.util.Csr.from_triplets(2, 3, [(1, 2, 4.0), (0, 1, 1.0), (1, 0, 3.0), (0, 1, 2.0)])?
+    assert m.to_dense() == librosa.Array.new([2, 3], [0.0, 3.0, 0.0, 3.0, 0.0, 4.0])
+    assert m == librosa.util.Csr.from_dense(m.to_dense())?
+    assert util_refused(try librosa.util.Csr.from_triplets(2, 3, [(2, 0, 1.0)]))
+}
+
+test "util element-wise functions match librosa" {
+    provide { std.sys.Host } {
+        let raw = [v.to_u8() for v in librosa.testkit.real("util/buf")?.data]
+        for n in ["1", "2", "4", "8"] {
+            let got = librosa.util.buf_to_float(raw, std.num.parse_u64(n)?)?
+            assert util_diff(librosa.Array.from_vec(move got), "buf_$n")? == ""
+        }
+        assert util_refused(try librosa.util.buf_to_float(raw, 3))
+        assert util_refused(try librosa.util.buf_to_float(raw.view_of()[..3]))
+        let x = librosa.testkit.real("util/x3")?
+        let z = librosa.testkit.complex("util/z3")?
+        let t = librosa.testkit.real("util/ties")?
+        for axis in -1i64..2 {
+            assert util_diff(librosa.util.cyclic_gradient(x, axis)?, "cyclic_$axis")? == ""
+            assert util_diff(librosa.util.cyclic_gradient(x, axis)?, "cyclic2_$axis")? == ""
+            assert util_diff(librosa.util.count_unique(t, axis)?, "count_unique_$axis")? == ""
+            assert util_diff(librosa.util.is_unique(t, axis)?, "is_unique_$axis")? == ""
+        }
+        assert util_diff(librosa.util.abs2(z), "abs2")? == ""
+        assert util_diff_z(librosa.util.phasor(x)?, "phasor")? == ""
+        let mag = librosa.Array.new([5, 1], [0.0, 1.0, 2.0, 3.0, 4.0])
+        assert util_diff_z(librosa.util.phasor(x, .Some(mag.clone()))?, "phasor_mag")? == ""
+        assert util_refused(try librosa.util.phasor(x, .Some(mag.transpose())))
+        let s = librosa.testkit.real("util/axis_x")?
+        for axis in 0i64..2 {
+            let (sorted, order) = librosa.util.axis_sort(s, axis)?
+            assert util_diff(sorted, "axis_sort_$axis")? == ""
+            assert util_diff(util_indices(order), "axis_sort_index_$axis")? == ""
+        }
+        let (by_mean, _) = librosa.util.axis_sort_by(s, 1, { v => librosa.util.cumsum(v)[v.len() - 1] })?
+        assert util_diff(by_mean, "axis_sort_mean")? == ""
+        assert util_refused(try librosa.util.axis_sort(x))
+    }
+}
+
+test "util masks match librosa" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/mask_x")?
+        let r = librosa.testkit.real("util/mask_ref")?
+        let powers: Vec<(str, f64)> = [("1", 1.0), ("2", 2.0), ("0.5", 0.5), ("inf", std.f64.INFINITY)]
+        for p in powers {
+            let plain = librosa.util.softmask(x, r, .{ power: p.1 })?
+            assert util_diff(plain, "mask_${p.0}_False")? == ""
+            let split = librosa.util.softmask(x, r, .{ power: p.1, split_zeros: true })?
+            assert util_diff(split, "mask_${p.0}_True")? == ""
+        }
+        let negative = x.map { v => -1.0 - v }
+        assert util_refused(try librosa.util.softmask(negative, r))
+        assert util_refused(try librosa.util.softmask(x, negative))
+        assert util_refused(try librosa.util.softmask(x, r, .{ power: 0.0 }))
+        assert util_refused(try librosa.util.softmask(x, r.transpose()))
+        let bands: Vec<(u64, u64, f64)> = [(8, 8, 0.25), (8, 13, 0.25), (13, 8, 0.31), (6, 6, 0.0)]
+        for i in 0..bands.len() {
+            let band = librosa.Array.filled([bands[i].0, bands[i].1], 1.0)
+            librosa.util.fill_off_diagonal(mut band, bands[i].2, -2.0)?
+            assert util_diff(band, "band_$i")? == ""
+        }
+    }
+}
+
+test "util validation" {
+    librosa.util.valid_audio(librosa.Array.from_vec([0.0, 1.0]))?
+    assert util_refused(try librosa.util.valid_audio(librosa.Array.from_vec([std.f64.NAN])))
+    assert util_refused(try librosa.util.valid_audio(util_scalar(1.0)))
+    assert librosa.util.valid_int(-1.5)? == -2 && librosa.util.valid_int(1.2, .Ceil)? == 2
+    assert librosa.util.valid_int(2.5, .Round)? == 2 && librosa.util.valid_int(-1.5, .Trunc)? == -1
+    assert util_refused(try librosa.util.valid_int(std.f64.INFINITY))
+    librosa.util.valid_intervals(librosa.Array.new([2, 2], [0.0, 1.0, 1.0, 1.0]))?
+    assert util_refused(try librosa.util.valid_intervals(librosa.Array.new([1, 2], [1.0, 0.0])))
+    assert util_refused(try librosa.util.valid_intervals(librosa.Array.from_vec([0.0, 1.0])))
+    assert librosa.util.align_samples(44100, 44100.0, .{ target_sr: .Some(22050.0) })? == .Some(22050)
+    assert librosa.util.align_samples(100, 44100.0, .{ target_sr: .Some(16000.0) })? is .None
+    assert librosa.util.align_samples(7, 8000.0)? == .Some(7)
+    assert util_refused(try librosa.util.align_samples(100, 44100.0, .{ target_sr: .Some(16000.0), error: true }))
+    assert util_refused(try librosa.util.align_samples(0, 44100.0))
+    assert util_refused(try librosa.util.align_samples(1, 0.0))
+    assert util_refused(try librosa.util.align_samples(1, 1.0, .{ target_sr: .Some(-1.0) }))
+}
+
+test "util match_intervals picks the targets librosa picks, ties included" {
+    provide { std.sys.Host } {
+        for i in 0..5 {
+            let from = librosa.testkit.real("util/match_from_$i")?
+            let to = librosa.testkit.real("util/match_to_$i")?
+            assert util_diff(util_indices(librosa.util.match_intervals(from, to, false)?), "match_$i")? == ""
+        }
+        let shifted = librosa.testkit.real("util/match_beats_shifted")?
+        let beats = librosa.testkit.real("util/match_beats")?
+        assert util_diff(util_indices(librosa.util.match_intervals(shifted, beats)?), "match_beats_out")? == ""
+        let from = librosa.Array.new([1, 2], [-5.0, -3.0])
+        assert util_refused(try librosa.util.match_intervals(from, beats))
+        assert librosa.util.match_intervals(from, beats, false)? == [0]
+        assert util_refused(try librosa.util.match_intervals(librosa.Array.zeros([0, 2]), beats))
+        assert util_refused(try librosa.util.match_intervals(librosa.Array.zeros([2, 3]), beats))
+    }
+}
+
+test "util match_events matches librosa" {
+    provide { std.sys.Host } {
+        let from = librosa.testkit.real("util/events_from")?
+        let to = librosa.testkit.real("util/events_to")?
+        let sides: Vec<(str, bool, bool)> = [("False_True", false, true), ("True_False", true, false), ("True_True", true, true)]
+        for s in sides {
+            let got = librosa.util.match_events(from.data, to.data, .{ left: s.1, right: s.2 })?
+            assert util_diff(util_indices(got), "events_${s.0}")? == ""
+        }
+        let exact = librosa.util.match_events(from.data.view_of()[..20], from.data, .{ left: false, right: false })?
+        assert util_diff(util_indices(exact), "events_exact")? == ""
+    }
+    assert util_refused(try librosa.util.match_events([], [1.0]))
+    assert util_refused(try librosa.util.match_events([1.5], [1.0, 2.0], .{ left: false, right: false }))
+    assert util_refused(try librosa.util.match_events([3.0], [1.0, 2.0], .{ left: false }))
+    assert util_refused(try librosa.util.match_events([0.0], [1.0, 2.0], .{ right: false }))
+}
+
+test "util interp_broadcast matches librosa" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/x3")?
+        let f1 = librosa.testkit.real("util/interp_f1")?
+        let f2 = librosa.testkit.real("util/interp_f2")?
+        let at = librosa.testkit.real("util/interp_at")?
+        let last = librosa.util.take(x, [1], 0)?
+        let kinds: Vec<(str, librosa.util.BroadcastInterp)> = [
+            ("linear", .Linear), ("nearest", .Nearest), ("nearest-up", .NearestUp), ("zero", .Zero),
+            ("previous", .Previous), ("next", .Next)
+        ]
+        for k in kinds {
+            let options = librosa.util.InterpBroadcastOptions {
+                interp_pos: .Some(at.data.clone()), kind: k.1, fill_value: 0.5
+            }
+            let got = librosa.util.interp_broadcast(x, f1.data, last, f2.data, options)?
+            assert util_diff(got, "interp_${k.0}")? == ""
+        }
+        let square = x.map { v => v * v }
+        assert util_diff(librosa.util.interp_broadcast(x, f1.data, square, f2.data)?, "interp_default")? == ""
+        let sum = librosa.util.interp_broadcast_with(x, f1.data, square, f2.data, .{}, { a, b => a + b })?
+        assert util_diff(sum, "interp_add")? == ""
+        let (y1, _) = librosa.util.interp_pair(x, f1.data, square, f2.data)?
+        assert librosa.testkit.diff(y1, x) == ""
+        let narrow = librosa.Array.zeros([5, 4])
+        assert util_refused(try librosa.util.interp_broadcast(x, f1.data, narrow, f2.data))
+        assert util_refused(try librosa.util.interp_broadcast(x, f1.data, x, f2.data, .{ axis: -4 }))
+        assert util_refused(try librosa.util.interp_broadcast(x, f1.data, x, at.data))
+    }
+}
+
+test "util find_files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music/sub.wav/deep")?
+        for f in ["b.wav", "a.MP3", "c.Mp3", "d.txt", ".e.wav", "sub.wav/deep/z.ogg", "sub.wav/f.flac"] {
+            std.sys.write_text("/music/$f", "")?
+        }
+        let all: Vec<str> = [
+            "/music/a.MP3", "/music/b.wav", "/music/sub.wav", "/music/sub.wav/deep/z.ogg", "/music/sub.wav/f.flac"
+        ]
+        assert librosa.util.find_files("/music") == all
+        assert librosa.util.find_files("/music", .{ recurse: false }) == all.slice(0, 3)
+        assert librosa.util.find_files("/music", .{ limit: .Some(2), offset: 1 }) == all.slice(1, 3)
+        assert librosa.util.find_files("/music", .{ offset: -2 }) == all.slice(3, 5)
+        assert librosa.util.find_files("/music", .{ offset: -20 }) == all
+        assert librosa.util.find_files("/music", .{ offset: 9 }).is_empty()
+        assert librosa.util.find_files("/music", .{ ext: .Some(["mp3"]) }) == ["/music/a.MP3"]
+        assert librosa.util.find_files("/music", .{ ext: .Some(["mp3"]), case_sensitive: true }).is_empty()
+        assert librosa.util.find_files("/nowhere").is_empty()
+    }
+}

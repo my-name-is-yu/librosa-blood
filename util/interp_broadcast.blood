@@ -1,0 +1,119 @@
+namespace librosa.util
+
+/// How `interp_broadcast` interpolates between samples.
+@derive(Copy, Eq, Show)
+pub enum BroadcastInterp {
+    Linear
+    /// The nearest sample; the lower one when halfway.
+    Nearest
+    /// The nearest sample; the upper one when halfway.
+    NearestUp
+    /// The sample at or before the position.
+    Zero
+    Previous
+    Next
+}
+
+pub struct InterpBroadcastOptions {
+    /// Where to evaluate both arrays; the positions of `x1` when absent.
+    pub interp_pos: Option<Vec<f64>> = .None,
+    pub kind: BroadcastInterp = .Linear,
+    /// The value outside the sampled range.
+    pub fill_value: f64 = 0.0,
+    pub axis: i64 = -2,
+}
+
+/// The two samples that decide a position, and the weight of the second.
+@derive(Copy)
+priv struct InterpPoint { priv lo: u64, priv hi: u64, priv weight: f64, priv outside: bool, priv nan: bool }
+
+priv fn interp_point(xs: [f64], x: f64, kind: BroadcastInterp) -> InterpPoint {
+    let n = xs.len()
+    let outside = x < xs[0] || x > xs[n - 1]
+    let nan = x.is_nan() && kind is .Linear | .Zero
+    let lower_side = kind is .Nearest | .Next
+    // How many samples lie before `x` (or at it, for the kinds that look downwards).
+    let count = if x.is_nan() { n } else {
+        std.slice.partition_point(xs, { v => if lower_side { v < x } else { v <= x } })
+    }
+    let hi = std.num.min(std.num.max(count, 1), std.num.max(n, 2) - 1)
+    let lo = hi - 1
+    let weight = 0.0
+    let at: u64 = 0
+    if n > 1 {
+        at = match kind {
+            .Linear => {
+                weight = if x == xs[hi] { 1.0 } else if x == xs[lo] || xs[hi] == xs[lo] { 0.0 } else {
+                    (x - xs[lo]) / (xs[hi] - xs[lo])
+                }
+                return InterpPoint { lo, hi, weight, outside, nan }
+            }
+            .Nearest => if x - xs[lo] <= xs[hi] - x { lo } else { hi }
+            .NearestUp => if x - xs[lo] < xs[hi] - x { lo } else { hi }
+            .Zero | .Previous => if count == 0 { 0 } else { count - 1 }
+            .Next => std.num.min(count, n - 1)
+        }
+    }
+    InterpPoint { lo: at, hi: at, weight, outside, nan }
+}
+
+/// `y`, sampled at `pos` along `axis`, evaluated at `at`.
+priv fn interp_lanes(
+    y: librosa.Array, pos: [f64], at: [f64], options: InterpBroadcastOptions
+) -> librosa.Array fails { librosa.Error } {
+    let l = lanes(y.shape, options.axis)?
+    if pos.is_empty() { fail util_bad("x must contain at least 1 element") }
+    if pos.len() != l.n { fail util_bad("${pos.len()} positions do not match an axis of size ${l.n}") }
+    let order = argsort(pos)
+    let xs = [pos[k] for k in order]
+    let points = [interp_point(xs, x, options.kind) for x in at]
+    let ys = y.data.view_of()
+    let out: Vec<f64> = Vec.with_capacity(l.outer * at.len() * l.inner)
+    for o in 0..l.outer {
+        for p in points {
+            let lo = (o * l.n + order[p.lo]) * l.inner
+            let hi = (o * l.n + order[p.hi]) * l.inner
+            for i in 0..l.inner {
+                // Exact hits skip the blend so that a non-finite neighbour cannot spoil them.
+                out.push(if p.outside { options.fill_value } else if p.nan { std.f64.NAN }
+                    else if p.weight == 0.0 { ys[lo + i] } else if p.weight == 1.0 { ys[hi + i] }
+                    else { ys[lo + i] + p.weight * (ys[hi + i] - ys[lo + i]) })
+            }
+        }
+    }
+    librosa.Array.new(axis_resized(y.shape, axis_index(options.axis, y.ndim())?, at.len()), move out)
+}
+
+/// `x1` and `x2` interpolated along an axis to common positions (Python's `op=None`).
+pub fn interp_pair(
+    x1: librosa.Array, x1_pos: [f64], x2: librosa.Array, x2_pos: [f64], options: InterpBroadcastOptions = .{}
+) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
+    let at = if options.interp_pos is .Some(p) { p.clone() } else { x1_pos.to_vec() }
+    axis_index(options.axis, std.num.min(x1.ndim(), x2.ndim()))?
+    let y1 = interp_lanes(x1, x1_pos, at, options)?
+    let y2 = interp_lanes(x2, x2_pos, at, options)?
+    (move y1, move y2)
+}
+
+/// The element-wise product, with broadcasting, of `x1` and `x2` interpolated to common positions.
+/// Unlike Python, the spline kinds `"quadratic"` and `"cubic"` are not available.
+pub fn interp_broadcast(
+    x1: librosa.Array, x1_pos: [f64], x2: librosa.Array, x2_pos: [f64], options: InterpBroadcastOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    interp_broadcast_with(x1, x1_pos, x2, x2_pos, options, { a, b => a * b })?
+}
+
+/// `interp_broadcast` with `op` in place of multiplication.
+pub fn interp_broadcast_with(
+    x1: librosa.Array, x1_pos: [f64], x2: librosa.Array, x2_pos: [f64], options: InterpBroadcastOptions,
+    op: (f64, f64) -> f64
+) -> librosa.Array fails { librosa.Error } {
+    let (y1, y2) = interp_pair(x1, x1_pos, x2, x2_pos, options)?
+    let .Some(shape) = broadcast_shape(y1.shape, y2.shape) else {
+        fail util_bad("the interpolated arrays are not broadcast compatible")
+    }
+    let from1 = broadcast_indices(y1.shape, shape)
+    let from2 = broadcast_indices(y2.shape, shape)
+    let data = [op(y1.data[from1[i]], y2.data[from2[i]]) for i in 0..from1.len()]
+    librosa.Array.new(move shape, move data)
+}

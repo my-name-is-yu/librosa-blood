@@ -1,0 +1,316 @@
+namespace librosa.util
+
+/// A real sparse matrix in compressed row form. The entries of row `r` are at
+/// `indptr[r]..indptr[r + 1]` of `indices` (their columns, ascending) and `data`.
+@derive(Eq)
+pub struct Csr {
+    pub rows: u64,
+    pub cols: u64,
+    pub indptr: Vec<u64>,
+    pub indices: Vec<u64>,
+    pub data: Vec<f64>,
+}
+
+/// `Csr` with complex entries.
+@derive(Eq)
+pub struct CCsr {
+    pub rows: u64,
+    pub cols: u64,
+    pub indptr: Vec<u64>,
+    pub indices: Vec<u64>,
+    pub data: Vec<librosa.Complex>,
+}
+
+priv fn sparse_shape(shape: [u64]) -> (u64, u64) fails { librosa.Error } {
+    if shape.len() != 2 { fail util_bad("a sparse matrix needs 2 dimensions, not ${shape.len()}") }
+    (shape[0], shape[1])
+}
+
+/// The entries of `data` that `keep` accepts, in compressed row form.
+priv fn sparse_compress<T: std.Copy>(
+    data: [T], rows: u64, cols: u64, keep: T -> bool
+) -> (Vec<u64>, Vec<u64>, Vec<T>) {
+    let indptr: Vec<u64> = [0]
+    let indices: Vec<u64> = []
+    let kept: Vec<T> = []
+    for r in 0..rows {
+        for c in 0..cols {
+            let v = data[r * cols + c]
+            if keep(v) {
+                indices.push(c)
+                kept.push(v.clone())
+            }
+        }
+        indptr.push(indices.len())
+    }
+    (move indptr, move indices, move kept)
+}
+
+/// The transpose of an `rows x cols` matrix in compressed row form, with ascending columns.
+priv fn sparse_transpose<T: std.Copy>(
+    cols: u64, indptr: [u64], indices: [u64], data: [T]
+) -> (Vec<u64>, Vec<u64>, Vec<T>) {
+    let starts = Vec.filled<u64>(cols + 1, 0)
+    for c in indices { starts[c + 1] += 1 }
+    for c in 0..cols { starts[c + 1] += starts[c] }
+    let at = starts.clone()
+    let out_index = Vec.filled<u64>(indices.len(), 0)
+    let out = data.to_vec()
+    for r in 0..indptr.len() - 1 {
+        for e in indptr[r]..indptr[r + 1] {
+            let to = at[indices[e]]
+            out_index[to] = r
+            out[to] = data[e].clone()
+            at[indices[e]] += 1
+        }
+    }
+    (move starts, move out_index, move out)
+}
+
+/// `(.., rows, m)` and `m`, for the product of a `rows x cols` matrix with an array of `shape`.
+priv fn sparse_product_shape(rows: u64, cols: u64, shape: [u64]) -> (Vec<u64>, u64) fails { librosa.Error } {
+    let d = shape.len()
+    if d == 0 { fail util_bad("cannot multiply a matrix by a scalar array") }
+    let k = if d == 1 { 0 } else { d - 2 }
+    if shape[k] != cols { fail util_bad("cannot multiply a $rows x $cols matrix by an axis of size ${shape[k]}") }
+    (axis_resized(shape, k, rows), if d == 1 { 1 } else { shape[d - 1] })
+}
+
+/// The non-zero entries of a 2-D array.
+pub fn Csr.from_dense(a: librosa.Array) -> Csr fails { librosa.Error } {
+    let (rows, cols) = sparse_shape(a.shape)?
+    let (indptr, indices, data) = sparse_compress(a.data.view_of(), rows, cols, { v => v != 0.0 })
+    Csr { rows, cols, indptr: move indptr, indices: move indices, data: move data }
+}
+
+/// A matrix from `(row, column, value)` entries in any order. Repeated positions add up, and
+/// zeros stay stored.
+pub fn Csr.from_triplets(rows: u64, cols: u64, entries: [(u64, u64, f64)]) -> Csr fails { librosa.Error } {
+    let sorted = entries.to_vec()
+    for e in entries {
+        if e.0 >= rows || e.1 >= cols { fail util_bad("entry (${e.0}, ${e.1}) is outside a $rows x $cols matrix") }
+    }
+    sorted.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out = Csr { rows, cols, indptr: Vec.filled<u64>(rows + 1, 0), indices: [], data: [] }
+    for i in 0..sorted.len() {
+        let (r, c, v) = sorted[i]
+        if i > 0 && sorted[i - 1].0 == r && sorted[i - 1].1 == c {
+            let last = out.data.len() - 1
+            out.data[last] += v
+            continue
+        }
+        out.indptr[r + 1] += 1
+        out.indices.push(c)
+        out.data.push(v)
+    }
+    for r in 0..rows { out.indptr[r + 1] += out.indptr[r] }
+    out
+}
+
+pub fn Csr.to_dense(m: Csr) -> librosa.Array {
+    let out = librosa.Array.zeros([m.rows, m.cols])
+    for r in 0..m.rows {
+        for e in m.indptr[r]..m.indptr[r + 1] { out.data[r * m.cols + m.indices[e]] += m.data[e] }
+    }
+    out
+}
+
+/// The number of stored entries.
+pub fn Csr.nnz(m: Csr) -> u64 { m.data.len() }
+
+/// The element at `(r, c)`, 0 when it is not stored.
+pub fn Csr.at(m: Csr, r: u64, c: u64) -> f64 {
+    let acc = 0.0
+    for e in m.indptr[r]..m.indptr[r + 1] { if m.indices[e] == c { acc += m.data[e] } }
+    acc
+}
+
+pub fn Csr.transpose(m: Csr) -> Csr {
+    let (indptr, indices, data) = sparse_transpose(m.cols, m.indptr, m.indices, m.data.view_of())
+    Csr { rows: m.cols, cols: m.rows, indptr: move indptr, indices: move indices, data: move data }
+}
+
+/// `m @ x` for a vector `(cols)` or a stack of matrices `(.., cols, n)`.
+pub fn Csr.matmul(m: Csr, x: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    let (shape, n) = sparse_product_shape(m.rows, m.cols, x.shape)?
+    let out = librosa.Array.zeros(move shape)
+    let xs = x.data.view_of()
+    let ys = out.data.view_of_mut()
+    for b in 0..x.batches() {
+        for r in 0..m.rows {
+            let to = (b * m.rows + r) * n
+            for e in m.indptr[r]..m.indptr[r + 1] {
+                let from = (b * m.cols + m.indices[e]) * n
+                let v = m.data[e]
+                for j in 0..n { ys[to + j] += v * xs[from + j] }
+            }
+        }
+    }
+    out
+}
+
+/// `m @ x` for a complex operand.
+pub fn Csr.matmul_complex(m: Csr, x: librosa.CArray) -> librosa.CArray fails { librosa.Error } {
+    CCsr.from_real(m).matmul(x)?
+}
+
+pub fn CCsr.from_real(m: Csr) -> CCsr {
+    CCsr {
+        rows: m.rows, cols: m.cols, indptr: m.indptr.clone(), indices: m.indices.clone(),
+        data: [librosa.Complex.new(v, 0.0) for v in m.data],
+    }
+}
+
+/// The non-zero entries of a 2-D array.
+pub fn CCsr.from_dense(a: librosa.CArray) -> CCsr fails { librosa.Error } {
+    let (rows, cols) = sparse_shape(a.shape)?
+    let (indptr, indices, data) = sparse_compress(a.data.view_of(), rows, cols, { v => v.re != 0.0 || v.im != 0.0 })
+    CCsr { rows, cols, indptr: move indptr, indices: move indices, data: move data }
+}
+
+pub fn CCsr.to_dense(m: CCsr) -> librosa.CArray {
+    let out = librosa.CArray.zeros([m.rows, m.cols])
+    for r in 0..m.rows {
+        for e in m.indptr[r]..m.indptr[r + 1] {
+            let at = r * m.cols + m.indices[e]
+            out.data[at] = out.data[at].add(m.data[e])
+        }
+    }
+    out
+}
+
+pub fn CCsr.nnz(m: CCsr) -> u64 { m.data.len() }
+
+/// The transpose, without conjugation.
+pub fn CCsr.transpose(m: CCsr) -> CCsr {
+    let (indptr, indices, data) = sparse_transpose(m.cols, m.indptr, m.indices, m.data.view_of())
+    CCsr { rows: m.cols, cols: m.rows, indptr: move indptr, indices: move indices, data: move data }
+}
+
+/// The element-wise conjugate.
+pub fn CCsr.conj(m: CCsr) -> CCsr { CCsr { data: [z.conj() for z in m.data], ..m.clone() } }
+
+/// `m @ x` for a vector `(cols)` or a stack of matrices `(.., cols, n)`.
+pub fn CCsr.matmul(m: CCsr, x: librosa.CArray) -> librosa.CArray fails { librosa.Error } {
+    let (shape, n) = sparse_product_shape(m.rows, m.cols, x.shape)?
+    let out = librosa.CArray.zeros(move shape)
+    let xs = x.data.view_of()
+    let ys = out.data.view_of_mut()
+    for b in 0..x.batches() {
+        for r in 0..m.rows {
+            let to = (b * m.rows + r) * n
+            for e in m.indptr[r]..m.indptr[r + 1] {
+                let from = (b * m.cols + m.indices[e]) * n
+                let v = m.data[e]
+                for j in 0..n { ys[to + j] = ys[to + j].add(v.mul(xs[from + j])) }
+            }
+        }
+    }
+    out
+}
+
+/// For each row of magnitudes, the value below which entries together hold less than `quantile`
+/// of the row's total.
+priv fn sparse_thresholds(mags: librosa.Array, quantile: f64) -> Vec<f64> fails { librosa.Error } {
+    if !(quantile >= 0.0 && quantile < 1.0) { fail util_bad("Invalid quantile $quantile") }
+    if mags.cols() == 0 { fail util_bad("cannot sparsify rows without elements") }
+    let out: Vec<f64> = Vec.with_capacity(mags.rows())
+    for r in 0..mags.rows() {
+        let sorted = mags.row(r).to_vec()
+        std.slice.sort_f64(mut sorted)
+        let norm = 0.0
+        for v in sorted { norm += v }
+        let total = 0.0
+        let k: u64 = 0
+        for i in 0..sorted.len() {
+            total += sorted[i] / norm
+            // A total that never reaches the quantile, or is NaN for a zero row, selects index 0.
+            if !(total < quantile) {
+                k = i
+                break
+            }
+        }
+        out.push(sorted[k])
+    }
+    out
+}
+
+priv fn sparse_rows_shape(shape: [u64]) -> Vec<u64> fails { librosa.Error } {
+    match shape.len() {
+        1 => [1, shape[0]]
+        2 => shape.to_vec()
+        _ => fail util_bad("Input must have 1 or 2 dimensions, not ${shape.len()}")
+    }
+}
+
+/// `x` with the smallest entries of each row dropped, as long as together they hold less than
+/// `quantile` of the row's total magnitude. A one-dimensional `x` is one row.
+pub fn sparsify_rows(x: librosa.Array, quantile: f64 = 0.01) -> Csr fails { librosa.Error } {
+    let dense = librosa.Array.new(sparse_rows_shape(x.shape)?, x.data.clone())
+    let limits = sparse_thresholds(dense.map { v => v.abs() }, quantile)?
+    let n = dense.cols()
+    for i in 0..dense.len() { if dense.data[i].abs() < limits[i / n] { dense.data[i] = 0.0 } }
+    Csr.from_dense(dense)?
+}
+
+/// `sparsify_rows` for a complex matrix.
+pub fn sparsify_rows_complex(x: librosa.CArray, quantile: f64 = 0.01) -> CCsr fails { librosa.Error } {
+    let dense = librosa.CArray.new(sparse_rows_shape(x.shape)?, x.data.clone())
+    let limits = sparse_thresholds(dense.abs(), quantile)?
+    let n = dense.cols()
+    for i in 0..dense.len() { if dense.data[i].abs() < limits[i / n] { dense.data[i] = librosa.COMPLEX_ZERO } }
+    CCsr.from_dense(dense)?
+}
+
+@derive(Copy)
+pub struct ShearOptions {
+    /// How many positions each successive lane is rolled further.
+    pub factor: i64 = 1,
+    /// -1 (or 1) rolls column `j` down by `factor * j`; 0 rolls row `i` right by `factor * i`.
+    pub axis: i64 = -1,
+}
+
+/// `(at + factor * lane) mod n`.
+priv fn shear_index(at: u64, lane: u64, factor: i64, n: u64) -> u64 {
+    let m = n.to_i64()
+    let turn = ((factor % m) * (lane.to_i64() % m)) % m
+    ((at.to_i64() + turn + m) % m).to_u64()
+}
+
+priv fn shear_by_column(axis: i64) -> bool fails { librosa.Error } {
+    if axis != 0 && axis != 1 && axis != -1 { fail util_bad("shear axis=$axis must be 0, 1 or -1") }
+    axis != 0
+}
+
+/// A 2-D array with each column (or row) rolled in proportion to its index.
+pub fn shear(x: librosa.Array, options: ShearOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    if x.ndim() != 2 { fail util_bad("shear input must be 2D, not ${x.ndim()}D") }
+    let columns = shear_by_column(options.axis)?
+    let (rows, cols) = (x.rows(), x.cols())
+    let out = librosa.Array.zeros([rows, cols])
+    for r in 0..rows {
+        for c in 0..cols {
+            if columns {
+                out.set(shear_index(r, c, options.factor, rows), c, x.at(r, c))
+            } else {
+                out.set(r, shear_index(c, r, options.factor, cols), x.at(r, c))
+            }
+        }
+    }
+    out
+}
+
+/// `shear` for a sparse matrix.
+pub fn shear_sparse(x: Csr, options: ShearOptions = .{}) -> Csr fails { librosa.Error } {
+    let columns = shear_by_column(options.axis)?
+    let entries: Vec<(u64, u64, f64)> = Vec.with_capacity(x.nnz())
+    for r in 0..x.rows {
+        for e in x.indptr[r]..x.indptr[r + 1] {
+            let c = x.indices[e]
+            entries.push(if columns { (shear_index(r, c, options.factor, x.rows), c, x.data[e]) } else {
+                (r, shear_index(c, r, options.factor, x.cols), x.data[e])
+            })
+        }
+    }
+    Csr.from_triplets(x.rows, x.cols, entries)?
+}
