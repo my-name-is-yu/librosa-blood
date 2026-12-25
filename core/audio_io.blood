@@ -1,0 +1,294 @@
+namespace librosa
+
+/// How one sample is stored.
+@derive(Copy, Eq)
+priv enum AudioCoding {
+    /// Offset binary, as 8-bit WAV data is.
+    U8
+    /// Little-endian two's complement in `width` bytes, full scale at `2^(bits - 1)`.
+    Int { width: u64, bits: u64 }
+    F32
+    F64
+}
+
+priv fn audio_io_width(c: AudioCoding) -> u64 {
+    match c { .U8 => 1, .Int { width, .. } => width, .F32 => 4, .F64 => 8 }
+}
+
+/// Where the bytes of a file come from.
+priv enum AudioBytes {
+    File { path: str }
+    Memory { bytes: Vec<u8> }
+}
+
+/// An opened sound: interleaved samples that can be read from any position.
+priv struct AudioSource {
+    bytes: AudioBytes
+    /// Offset of the first sample in `bytes`.
+    start: u64
+    coding: AudioCoding
+    sr: u64
+    channels: u64
+    /// Samples per channel.
+    frames: u64
+}
+
+priv fn audio_io_bad(message: str) -> Error { Error.Io { message: "audio: $message" } }
+
+priv fn audio_io_size(b: AudioBytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    match b {
+        .Memory(bytes) => bytes.len()
+        .File(path) => {
+            let fd = std.sys.Fs.open(path, .Read) catch { _ => fail audio_io_bad("cannot open $path") }
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.size(fd) catch { _ => fail audio_io_bad("cannot read $path") }
+        }
+    }
+}
+
+/// Up to `len` bytes from offset `at`; fewer only at the end.
+priv fn audio_io_fetch(b: AudioBytes, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    match b {
+        .Memory(bytes) => {
+            let lo = std.num.min(at, bytes.len())
+            bytes.view_of()[lo..std.num.min(bytes.len(), lo + len)].to_vec()
+        }
+        .File(path) => {
+            let fd = std.sys.Fs.open(path, .Read) catch { _ => fail audio_io_bad("cannot open $path") }
+            defer std.sys.Fs.close_quiet(move fd)
+            let out = std.bytes.Bytes.new()
+            while out.len() < len {
+                let got = std.sys.Fs.read_at(fd, at + out.len(), len - out.len(), mut out) catch { _ => fail audio_io_bad("cannot read $path") }
+                if got == 0 { break }
+            }
+            std.bytes.Bytes.into_vec(move out)
+        }
+    }
+}
+
+priv fn audio_io_starts(b: [u8], at: u64, text: str) -> bool { b.len() >= at + text.len() && b[at..at + text.len()] == std.bytes.of_str(text).view_of() }
+
+/// Recognises the container and reads its header.
+priv fn audio_io_open(move bytes: AudioBytes) -> AudioSource needs { std.sys.Fs } fails { Error } {
+    let head = audio_io_fetch(bytes, 0, 12)?
+    if audio_io_starts(head, 0, "RIFF") && audio_io_starts(head, 8, "WAVE") { return audio_io_open_wav(move bytes)? }
+    if audio_io_starts(head, 0, "fLaC") { return audio_io_open_flac(bytes)? }
+    let name = if audio_io_starts(head, 0, "OggS") {
+        "Ogg"
+    } else if audio_io_starts(head, 0, "ID3") || (head.len() > 1 && head[0] == 0xff && head[1] & 0xe0 == 0xe0) {
+        "MPEG audio (MP3)"
+    } else if audio_io_starts(head, 0, "FORM") {
+        "AIFF"
+    } else if audio_io_starts(head, 0, "RF64") || audio_io_starts(head, 0, "RIFX") {
+        "RF64 or RIFX"
+    } else {
+        ""
+    }
+    if name != "" { fail .Unsupported { message: "$name decoding is not supported; convert the file to WAV or FLAC" } }
+    fail audio_io_bad("not a recognised sound file")
+}
+
+priv fn audio_io_open_wav(move bytes: AudioBytes) -> AudioSource needs { std.sys.Fs } fails { Error } {
+    let size = audio_io_size(bytes)?
+    let found: Option<(AudioCoding, u64, u64)> = .None
+    let at: u64 = 12
+    while at + 8 <= size {
+        let head = audio_io_fetch(bytes, at, 8)?
+        if head.len() < 8 { break }
+        let len = std.bytes.load_u32_le(head, 4).to_u64()
+        let body = at + 8
+        if audio_io_starts(head, 0, "fmt ") {
+            found = .Some(audio_io_wav_format(audio_io_fetch(bytes, body, std.num.min(len, 40))?)?)
+        } else if audio_io_starts(head, 0, "data") {
+            let .Some(f) = found else { fail audio_io_bad("WAV data comes before its format") }
+            let (coding, sr, channels) = f
+            // Writers that never came back to fill in the size leave it too large.
+            let len = std.num.min(len, size - body)
+            return AudioSource { bytes: move bytes, start: body, coding, sr, channels, frames: len / (channels * audio_io_width(coding)) }
+        }
+        at = body + len + len % 2
+    }
+    fail audio_io_bad("WAV file has no data chunk")
+}
+
+priv fn audio_io_word(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) }
+
+/// The coding, rate and channel count in a `fmt ` chunk.
+priv fn audio_io_wav_format(f: [u8]) -> (AudioCoding, u64, u64) fails { Error } {
+    if f.len() < 16 { fail audio_io_bad("WAV format chunk is cut short") }
+    let tag = audio_io_word(f, 0)
+    let channels = audio_io_word(f, 2)
+    let sr = std.bytes.load_u32_le(f, 4).to_u64()
+    let bits = audio_io_word(f, 14)
+    if tag == 0xfffe {
+        if f.len() < 26 { fail audio_io_bad("WAV extensible format chunk is cut short") }
+        tag = audio_io_word(f, 24)
+    }
+    if channels == 0 || sr == 0 { fail audio_io_bad("WAV file has no channels or no sampling rate") }
+    let coding: AudioCoding = if tag == 1 && bits == 8 {
+        .U8
+    } else if tag == 1 && (bits == 16 || bits == 24 || bits == 32) {
+        .Int { width: bits / 8, bits }
+    } else if tag == 3 && bits == 32 {
+        .F32
+    } else if tag == 3 && bits == 64 {
+        .F64
+    } else {
+        fail .Unsupported { message: "WAV format tag $tag with $bits bits per sample is not supported" }
+    }
+    if audio_io_word(f, 12) != channels * audio_io_width(coding) { fail audio_io_bad("WAV block size does not match its format") }
+    (coding, sr, channels)
+}
+
+/// Decodes a whole FLAC file to packed integers in memory.
+priv fn audio_io_open_flac(bytes: AudioBytes) -> AudioSource needs { std.sys.Fs } fails { Error } {
+    let file = audio_io_fetch(bytes, 0, audio_io_size(bytes)?)?
+    let audio = flac.decode(file, std.u32.MAX.to_u64() * 64) catch { e => fail audio_io_bad("FLAC: $e") }
+    let f = audio.format
+    let bits = f.bits_per_sample.to_u64()
+    let (width, channels) = ((bits + 7) / 8, f.channels.to_u64())
+    let frames = audio.pcm_le.len() / (width * channels)
+    let flac.Audio { pcm_le, .. } = move audio
+    AudioSource { bytes: .Memory(move pcm_le), start: 0, coding: .Int { width, bits }, sr: f.sample_rate.to_u64(), channels, frames }
+}
+
+/// Samples `from .. from + count` of every channel, as `(channels, count)` or, for one channel, `(count)`.
+priv fn audio_io_read(s: AudioSource, from: u64, count: u64) -> Array needs { std.sys.Fs } fails { Error } {
+    let width = audio_io_width(s.coding)
+    let stride = width * s.channels
+    let raw = audio_io_fetch(s.bytes, s.start + from * stride, count * stride)?
+    if raw.len() < count * stride { fail audio_io_bad("samples are cut short") }
+    let data: Vec<f64> = Vec.with_capacity(count * s.channels)
+    for c in 0..s.channels {
+        for i in 0..count { data.push(audio_io_sample(raw, i * stride + c * width, s.coding)) }
+    }
+    Array.new(if s.channels == 1 { [count] } else { [s.channels, count] }, move data)
+}
+
+@inline
+priv fn audio_io_sample(b: [u8], at: u64, coding: AudioCoding) -> f64 {
+    match coding {
+        .U8 => (b[at].to_f64() - 128.0) / 128.0
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(b, at)).to_f64()
+        .F64 => std.f64.from_bits(std.bytes.load_u64_le(b, at))
+        .Int { width, bits } => {
+            let u: u64 = 0
+            for k in 0..width { u |= b[at + k].to_u64() << (8 * k) }
+            let shift = 64 - 8 * width
+            ((u << shift).to_i64() >> shift.to_i64()).to_f64() / (1u64 << (bits - 1)).to_f64()
+        }
+    }
+}
+
+/// The sample range that `offset` and `duration` seconds pick; a negative offset counts from the end.
+priv fn audio_io_range(s: AudioSource, offset: f64, duration: Option<f64>) -> (u64, u64) fails { Error } {
+    let sr = s.sr.to_f64()
+    let skip = audio_count(offset.abs() * sr)?
+    if skip > s.frames { fail .Parameter { message: "offset=$offset lies outside the file" } }
+    let from = if offset < 0.0 { s.frames - skip } else { skip }
+    let rest = s.frames - from
+    if duration is .Some(d) && d * sr > -1.0 { return (from, std.num.min(rest, audio_count(d * sr)?)) }
+    (from, rest)
+}
+
+@derive(Copy)
+pub struct LoadOptions {
+    /// The rate to resample to; `.None` keeps the file's own.
+    pub sr: Option<f64> = .Some(22050.0)
+    /// Mix all channels into one.
+    pub mono: bool = true
+    /// Where to start, in seconds; negative values count from the end.
+    pub offset: f64 = 0.0
+    /// The most seconds to read.
+    pub duration: Option<f64> = .None
+    pub res_type: ResampleType = .SoxrHq
+}
+
+/// The samples of a WAV or FLAC file, scaled to `-1..=1`, and their sampling rate. The result has
+/// shape `(n)` for a mono file or with `mono`, and `(channels, n)` otherwise.
+///
+/// WAV data may be 8, 16, 24 or 32-bit integers or 32 or 64-bit floats. Other formats fail
+/// `.Unsupported`. Samples are computed in `f64`, where Python's default is `float32`.
+pub fn load(path: str, options: LoadOptions) -> (Array, f64) needs { std.sys.Fs } fails { Error } {
+    audio_io_load(audio_io_open(.File(path.clone()))?, options)?
+}
+
+/// [[librosa.load]] for a file that is already in memory.
+pub fn load_bytes(move bytes: Vec<u8>, options: LoadOptions) -> (Array, f64) needs { std.sys.Fs } fails { Error } {
+    audio_io_load(audio_io_open(.Memory(move bytes))?, options)?
+}
+
+priv fn audio_io_load(s: AudioSource, options: LoadOptions) -> (Array, f64) needs { std.sys.Fs } fails { Error } {
+    let (from, count) = audio_io_range(s, options.offset, options.duration)?
+    let y = audio_io_read(s, from, count)?
+    if options.mono { y = to_mono(y)? }
+    let native = s.sr.to_f64()
+    if options.sr is .Some(sr) {
+        return (resample(y, .{ orig_sr: native, target_sr: sr, res_type: options.res_type })?, sr)
+    }
+    (move y, native)
+}
+
+/// The length in seconds of the file at `path`: Python's `get_duration(path=path)`.
+pub fn get_duration_file(path: str) -> f64 needs { std.sys.Fs } fails { Error } {
+    let s = audio_io_open(.File(path.clone()))?
+    s.frames.to_f64() / s.sr.to_f64()
+}
+
+/// The sampling rate of the file at `path`.
+pub fn get_samplerate(path: str) -> f64 needs { std.sys.Fs } fails { Error } { audio_io_open(.File(path.clone()))?.sr.to_f64() }
+
+@derive(Copy, Eq, Show)
+pub enum WavFormat { Pcm8, Pcm16, Pcm24, Pcm32, Float32, Float64 }
+
+/// A WAV file holding `y`, of shape `(n)` or `(channels, n)`. Integer formats clip to `-1..=1`
+/// and round down to the format's step, as libsndfile does.
+pub fn encode_wav(y: Array, sr: f64, format: WavFormat = .Pcm16) -> Vec<u8> fails { Error } {
+    if y.ndim() != 1 && y.ndim() != 2 { fail .Parameter { message: "a WAV file needs a signal of shape (n) or (channels, n)" } }
+    let channels = y.rows()
+    if channels == 0 || channels > 65535 { fail .Parameter { message: "$channels channels do not fit a WAV file" } }
+    if !(sr >= 1.0 && sr <= 4294967295.0) || sr.fract() != 0.0 { fail .Parameter { message: "sr=$sr must be a positive integer" } }
+    let width: u64 = match format { .Pcm8 => 1, .Pcm16 => 2, .Pcm24 => 3, .Pcm32 | .Float32 => 4, .Float64 => 8 }
+    let stride = width * channels
+    let size = stride * y.cols()
+    if size + size % 2 + 36 > 4294967295 || stride > 65535 || stride * sr.to_u64() > 4294967295 {
+        fail .Parameter { message: "the signal is too large for a WAV file" }
+    }
+    let real = format == .Float32 || format == .Float64
+    let out = std.bytes.Bytes.with_capacity(45 + size)
+    out.push_str("RIFF")
+    out.push_u32_le((36 + size + size % 2).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(if real { 3 } else { 1 })
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(sr.to_u32())
+    out.push_u32_le((stride * sr.to_u64()).to_u32())
+    out.push_u16_le(stride.to_u16())
+    out.push_u16_le((8 * width).to_u16())
+    out.push_str("data")
+    out.push_u32_le(size.to_u32())
+    let n = y.cols()
+    for i in 0..n {
+        for c in 0..channels {
+            let x = y.data[c * n + i]
+            match format {
+                .Float32 => out.push_u32_le(x.to_f32().to_bits())
+                .Float64 => out.push_u64_le(x.to_bits())
+                _ => {
+                    let v = std.f64.clamp((x * 2147483648.0).round_ties_even(), -2147483648.0, 2147483647.0).to_i64()
+                    let u = (v + if width == 1 { 2147483648 } else { 0 }).to_u64()
+                    for k in 4 - width..4 { out.push_byte((u >> (8 * k)).to_u8()) }
+                }
+            }
+        }
+    }
+    if size % 2 == 1 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Writes [[librosa.encode_wav]] to `path`.
+pub fn write_wav(path: str, y: Array, sr: f64, format: WavFormat = .Pcm16) needs { std.sys.Fs } fails { Error } {
+    let bytes = encode_wav(y, sr, format)?
+    std.sys.Fs.write(path, bytes) catch { _ => fail audio_io_bad("cannot write $path") }
+}

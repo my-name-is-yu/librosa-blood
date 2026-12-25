@@ -1,0 +1,234 @@
+namespace librosa
+
+pub struct StreamOptions {
+    /// Frames per block.
+    pub block_length: u64
+    /// Samples per frame.
+    pub frame_length: u64
+    /// Samples between frames.
+    pub hop_length: u64
+    /// The rate to resample to; `.None` keeps the source's own.
+    pub sr: Option<f64> = .Some(22050.0)
+    /// Mix all channels into one.
+    pub mono: bool = true
+    /// Where to start, in seconds. Only [[librosa.stream]] accepts negative values, which count from the end.
+    pub offset: f64 = 0.0
+    /// The most seconds to read.
+    pub duration: Option<f64> = .None
+    /// Start with `frame_length - hop_length` zeros, so that the first frame completes one hop into the signal.
+    pub warm_up: bool = false
+    /// Fill blocks at the end of the signal to full length with this value; `.None` leaves them short.
+    pub fill_value: Option<f64> = .None
+    /// One of the `Soxr*` modes.
+    pub res_type: ResampleType = .SoxrHq
+}
+
+/// Cuts a signal that arrives in chunks of any size into the overlapping blocks
+/// [[librosa.stream]] yields. It does no input of its own, so it also serves live sources, for which
+/// Python has the thread-based `StreamBridge`.
+pub struct StreamBuffer {
+    /// Channels in the chunks pushed.
+    pub channels: u64
+    /// Channels in the blocks returned.
+    priv width: u64
+    priv mono: bool
+    priv block_size: u64
+    priv block_hop: u64
+    priv fill_value: Option<f64>
+    priv orig_sr: f64
+    priv sr: f64
+    priv kernel: Option<ResampleKernel>
+    priv to_skip: u64
+    priv remaining: Option<u64>
+    priv has_input: bool
+    /// Input per channel from sample `input_start` on, for the resampler.
+    priv input: Vec<Vec<f64>>
+    priv input_start: u64
+    priv n_input: u64
+    priv n_resampled: u64
+    /// Output per channel from sample `out_start` on; the next block starts at `next`.
+    priv out: Vec<Vec<f64>>
+    priv out_start: u64
+    priv next: u64
+}
+
+/// A buffer for a source of `channels` channels at rate `orig_sr`.
+pub fn StreamBuffer.new(orig_sr: f64, channels: u64, options: StreamOptions) -> StreamBuffer fails { Error } {
+    if options.block_length == 0 { fail .Parameter { message: "block_length=0 must be a positive integer" } }
+    if options.frame_length == 0 { fail .Parameter { message: "frame_length=0 must be a positive integer" } }
+    if options.hop_length == 0 { fail .Parameter { message: "hop_length=0 must be a positive integer" } }
+    if channels == 0 { fail .Parameter { message: "channels=0 must be a positive integer" } }
+    resample_check_rate("orig_sr", orig_sr)?
+    let sr = options.sr ?? orig_sr
+    resample_check_rate("sr", sr)?
+    if !(options.offset >= 0.0) { fail .Parameter { message: "offset=${options.offset} must be non-negative" } }
+    let remaining: Option<u64> = .None
+    if options.duration is .Some(d) {
+        if !(d >= 0.0) { fail .Parameter { message: "duration=$d must be non-negative" } }
+        remaining = .Some(audio_count(d * orig_sr)?)
+    }
+    if options.res_type is .Fft | .Polyphase | .Linear | .ZeroOrderHold {
+        fail .Parameter { message: "${options.res_type} is not a soxr mode; streaming needs one" }
+    }
+    let hop = options.block_length * options.hop_length
+    streaming_chunk_len(hop, orig_sr, sr)?
+    let width = if options.mono { 1 } else { channels }
+    let warm = if options.warm_up && options.frame_length > options.hop_length { options.frame_length - options.hop_length } else { 0 }
+    let kernel: Option<ResampleKernel> = .None
+    if sr != orig_sr { kernel = .Some(resample_soxr_kernel(options.res_type, orig_sr, sr)) }
+    StreamBuffer {
+        channels
+        width
+        mono: options.mono
+        block_size: hop - options.hop_length + options.frame_length
+        block_hop: hop
+        fill_value: options.fill_value
+        orig_sr
+        sr
+        kernel: move kernel
+        to_skip: audio_count(options.offset * orig_sr)?
+        remaining
+        has_input: false
+        input: Vec.filled(width, [])
+        input_start: 0
+        n_input: 0
+        n_resampled: 0
+        out: Vec.filled(width, Vec.filled<f64>(warm, 0.0))
+        out_start: 0
+        next: 0
+    }
+}
+
+/// How many source samples make one block hop. Fails unless that is a whole number.
+priv fn streaming_chunk_len(hop: u64, orig_sr: f64, sr: f64) -> u64 fails { Error } {
+    let exact = hop.to_f64() * orig_sr / sr
+    let whole = exact.round_ties_even()
+    if whole < 1.0 || (exact - whole).abs() > 1e-5 + 1e-7 * whole {
+        fail .Parameter { message: "$hop samples at $sr Hz are a fractional number of samples ($exact) at $orig_sr Hz" }
+    }
+    whole.to_u64()
+}
+
+/// Whether `duration` has been reached, so that further chunks are ignored.
+pub fn StreamBuffer.is_complete(b: StreamBuffer) -> bool { b.remaining is .Some(n) && n == 0 }
+
+/// Takes a chunk of shape `(n)` or `(channels, n)` and returns the blocks it completes, each of
+/// shape `(block)` for one channel or with `mono`, and `(channels, block)` otherwise.
+pub fn StreamBuffer.push(mut b: StreamBuffer, chunk: Array) -> Vec<Array> fails { Error } {
+    if b.is_complete() || chunk.len() == 0 { return [] }
+    if chunk.ndim() == 0 || chunk.ndim() > 2 || chunk.rows() != b.channels {
+        fail .Parameter { message: "a chunk needs shape (channels, n) with ${b.channels} channels" }
+    }
+    if b.mono { audio_validate(chunk)? }
+    let from = std.num.min(b.to_skip, chunk.cols())
+    b.to_skip -= from
+    let to = chunk.cols()
+    if b.remaining is .Some(n) {
+        to = std.num.min(to, from + n)
+        b.remaining = .Some(n - (to - from))
+    }
+    if from == to { return [] }
+    b.has_input = true
+    b.n_input += to - from
+    let y = if b.mono && b.channels > 1 { to_mono(chunk)? } else { chunk.clone() }
+    let direct = b.kernel is .None
+    for c in 0..b.width {
+        let part = y.row(c)[from..to]
+        if direct { b.out[c].append_copy(part.to_vec()) } else { b.input[c].append_copy(part.to_vec()) }
+    }
+    streaming_resample(mut b, false)
+    let blocks: Vec<Array> = []
+    while b.next + b.block_size <= b.out_start + b.out[0].len() { blocks.push(streaming_take(mut b)) }
+    blocks
+}
+
+/// Ends the signal and returns the blocks that remain, of which the last ones may be short.
+pub fn StreamBuffer.flush(mut b: StreamBuffer) -> Vec<Array> {
+    if !b.has_input { return [] }
+    streaming_resample(mut b, true)
+    let blocks: Vec<Array> = []
+    while b.next < b.out_start + b.out[0].len() { blocks.push(streaming_take(mut b)) }
+    b.has_input = false
+    blocks
+}
+
+/// Resamples what the input so far determines, or at the `last` call everything.
+priv fn streaming_resample(mut b: StreamBuffer, last: bool) {
+    let .Some(kernel) = b.kernel else { return }
+    let end = if last { resample_soxr_len(b.n_input, b.orig_sr, b.sr) } else { std.u64.MAX }
+    let k = b.n_resampled
+    while k < end && (last || resample_centre(kernel, k) + kernel.reach < b.n_input) {
+        for c in 0..b.width { b.out[c].push(resample_at(kernel, b.input[c], b.input_start, k)) }
+        k += 1
+    }
+    b.n_resampled = k
+    let first = resample_centre(kernel, k)
+    let keep = if first > kernel.reach { std.num.min(first - kernel.reach, b.n_input) } else { 0 }
+    if keep > b.input_start {
+        for c in 0..b.width { b.input[c].drop_front(keep - b.input_start) }
+        b.input_start = keep
+    }
+}
+
+/// Cuts the next block and forgets the output no later block needs.
+priv fn streaming_take(mut b: StreamBuffer) -> Array {
+    let from = b.next - b.out_start
+    let have = std.num.min(b.block_size, b.out[0].len() - from)
+    let size = if b.fill_value.is_some() { b.block_size } else { have }
+    let fill = b.fill_value ?? 0.0
+    let data: Vec<f64> = Vec.with_capacity(b.width * size)
+    for c in 0..b.width {
+        for i in 0..size { data.push(if i < have { b.out[c][from + i] } else { fill }) }
+    }
+    b.next += b.block_hop
+    let drop = std.num.min(b.next - b.out_start, b.out[0].len())
+    for c in 0..b.width { b.out[c].drop_front(drop) }
+    b.out_start += drop
+    Array.new(if b.width == 1 { [size] } else { [b.width, size] }, move data)
+}
+
+/// The blocks of a sound file, read as they are asked for.
+pub struct Stream {
+    priv source: AudioSource
+    priv buffer: StreamBuffer
+    /// Samples `at..end` of the file are still to be read, `chunk` at a time.
+    priv at: u64
+    priv end: u64
+    priv chunk: u64
+    priv done: bool
+    /// Finished blocks, the next one last.
+    priv ready: Vec<Array>
+}
+
+/// Reads the WAV or FLAC file at `path` in blocks of `block_length` frames; consecutive blocks overlap
+/// so that framing each of them without padding gives every frame once.
+///
+/// A WAV file is read piece by piece, and is opened anew for each piece. A FLAC file is decoded whole
+/// into packed integers first. The block hop must be a whole number of samples at the file's own rate.
+pub fn stream(path: str, options: StreamOptions) -> Stream needs { std.sys.Fs } fails { Error } {
+    let source = audio_io_open(.File(path.clone()))?
+    let native = source.sr.to_f64()
+    // The file is sought to the offset, so the buffer must not skip it again.
+    let inner = StreamOptions { offset: 0.0, ..options.clone() }
+    let buffer = StreamBuffer.new(native, source.channels, inner)?
+    let chunk = streaming_chunk_len(options.block_length * options.hop_length, native, options.sr ?? native)?
+    let (at, count) = audio_io_range(source, options.offset, options.duration)?
+    Stream { source: move source, buffer: move buffer, at, end: at + count, chunk, done: false, ready: [] }
+}
+
+/// The next block, or `.None` at the end; see [[librosa.StreamBuffer.push]] for its shape.
+pub fn Stream.next(mut s: Stream) -> Option<Array> needs { std.sys.Fs } fails { Error } {
+    while s.ready.is_empty() && !s.done {
+        if s.at < s.end {
+            let n = std.num.min(s.chunk, s.end - s.at)
+            let y = audio_io_read(s.source, s.at, n)?
+            s.at += n
+            s.ready = s.buffer.push(y)?
+        } else {
+            s.done = true
+            s.ready = s.buffer.flush()
+        }
+        s.ready.reverse()
+    }
+    s.ready.try_pop()
+}

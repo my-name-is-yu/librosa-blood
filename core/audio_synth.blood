@@ -1,0 +1,323 @@
+namespace librosa
+
+/// Perceptual loudness curves for [[librosa.chirp]] and the Shepard tones.
+@derive(Copy, Eq, Show)
+pub enum ToneWeighting { A, B, C, D, Z }
+
+/// The weight in dB of `frequency`, no lower than -80 except for `.Z`, which is flat.
+priv fn audio_synth_weight(frequency: f64, kind: ToneWeighting) -> f64 {
+    let f = frequency * frequency
+    let top = 2.0 * (12194.217f64).log10()
+    let db = match kind {
+        .Z => return 0.0
+        .A => 2.0 + 20.0 * (top + 2.0 * f.log10() - audio_synth_pole(f, 12194.217) - audio_synth_pole(f, 20.598997) - 0.5 * audio_synth_pole(f, 107.65265) - 0.5 * audio_synth_pole(f, 737.86223))
+        .B => 0.17 + 20.0 * (top + 1.5 * f.log10() - audio_synth_pole(f, 12194.217) - audio_synth_pole(f, 20.598997) - 0.5 * audio_synth_pole(f, 158.48932))
+        .C => 0.062 + 20.0 * (top + f.log10() - audio_synth_pole(f, 12194.217) - audio_synth_pole(f, 20.598997))
+        .D => 20.0 * (0.5 * f.log10() - 2.0 * (0.0083046305f64).log10() + 0.5 * (audio_synth_pair(f, 1018.7, 1039.6) - audio_synth_pair(f, 3136.5, 3424.0) - audio_synth_pole(f, 282.7) - audio_synth_pole(f, 1160.0)))
+    }
+    if db > -80.0 { db } else { -80.0 }
+}
+
+/// `log10(f2 + c^2)`.
+priv fn audio_synth_pole(f2: f64, c: f64) -> f64 { (f2 + c * c).log10() }
+
+/// `log10((a^2 - f2)^2 + b^2 f2)`.
+priv fn audio_synth_pair(f2: f64, a: f64, b: f64) -> f64 { ((a * a - f2) * (a * a - f2) + b * b * f2).log10() }
+
+/// The number of samples `length` or else `duration` asks for.
+priv fn audio_synth_len(length: Option<u64>, duration: Option<f64>, sr: f64) -> u64 fails { Error } {
+    if length is .Some(n) { return n }
+    let .Some(d) = duration else { fail .Parameter { message: "either length or duration must be provided" } }
+    audio_count(d * sr)?
+}
+
+pub struct ClicksOptions {
+    pub sr: f64 = 22050.0
+    /// Samples per frame, for [[librosa.clicks_frames]].
+    pub hop_length: u64 = 512
+    /// Frequency in Hz of the default click.
+    pub click_freq: f64 = 1000.0
+    /// Length in seconds of the default click.
+    pub click_duration: f64 = 0.1
+    /// The sound to place instead of the default one, with any number of channels.
+    pub click: Option<Array> = .None
+    /// Length of the result; by default the last click just fits.
+    pub length: Option<u64> = .None
+}
+
+/// A signal with a click at each of `times`, in seconds.
+pub fn clicks(times: [f64], options: ClicksOptions) -> Array fails { Error } {
+    let at: Vec<u64> = Vec.with_capacity(times.len())
+    for t in times {
+        if t < 0.0 { fail .Parameter { message: "click time $t is negative" } }
+        at.push(audio_count(t * options.sr)?)
+    }
+    audio_synth_clicks(move at, options)?
+}
+
+/// A signal with a click at each of `frames`: Python's `clicks(frames=frames)`.
+pub fn clicks_frames(frames: [u64], options: ClicksOptions) -> Array fails { Error } { audio_synth_clicks([f * options.hop_length for f in frames], options)? }
+
+priv fn audio_synth_clicks(move at: Vec<u64>, options: ClicksOptions) -> Array fails { Error } {
+    let click = if options.click is .Some(c) {
+        audio_validate(c)?
+        c.clone()
+    } else {
+        audio_synth_click(options)?
+    }
+    let width = click.cols()
+    let length: u64 = 0
+    if options.length is .Some(n) {
+        if n == 0 { fail .Parameter { message: "length must be a positive integer" } }
+        length = n
+    } else {
+        if at.is_empty() { fail .Parameter { message: "without clicks, length must be provided" } }
+        for p in at { length = std.num.max(length, p + width) }
+    }
+    let shape = click.shape.clone()
+    shape[shape.len() - 1] = length
+    let out = Array.zeros(move shape)
+    for r in 0..audio_rows(click) {
+        let row = click.row(r)
+        for p in at {
+            if p >= length { continue }
+            for i in 0..std.num.min(width, length - p) { out.data[r * length + p + i] += row[i] }
+        }
+    }
+    out
+}
+
+/// The default click: a sine that decays by 60 dB.
+priv fn audio_synth_click(options: ClicksOptions) -> Array fails { Error } {
+    if !(options.click_duration > 0.0) { fail .Parameter { message: "click_duration must be strictly positive" } }
+    if !(options.click_freq > 0.0) { fail .Parameter { message: "click_freq must be strictly positive" } }
+    let n = audio_count(options.sr * options.click_duration)?
+    let w = std.f64.TAU * options.click_freq / options.sr
+    let step = if n > 1 { -10.0 / (n - 1).to_f64() } else { 0.0 }
+    Array.from_vec([(i.to_f64() * step).exp2() * (w * i.to_f64()).sin() for i in 0..n])
+}
+
+@derive(Copy)
+pub struct ToneOptions {
+    pub sr: f64 = 22050.0
+    /// Samples to make; takes precedence over `duration`.
+    pub length: Option<u64> = .None
+    /// Seconds to make.
+    pub duration: Option<f64> = .None
+    /// Phase offset in radians, by default `-pi / 2`.
+    pub phi: Option<f64> = .None
+    /// Fade in and out over one period, or half the signal if that is shorter.
+    pub taper: bool = false
+}
+
+/// A cosine at `frequency` Hz.
+pub fn tone(frequency: f64, options: ToneOptions) -> Array fails { Error } {
+    let n = audio_synth_len(options.length, options.duration, options.sr)?
+    let phi = options.phi ?? (0.0 - std.f64.HALF_PI)
+    let w = std.f64.TAU * frequency
+    let y = [(w * i.to_f64() / options.sr + phi).cos() for i in 0..n]
+    if options.taper {
+        if !(frequency > 0.0) { fail .Parameter { message: "frequency=$frequency must be strictly positive when taper=true" } }
+        let fade = std.num.min((options.sr / frequency).round_ties_even().to_u64(), n / 2)
+        let step = if fade > 1 { std.f64.HALF_PI / (fade - 1).to_f64() } else { 0.0 }
+        for i in 0..fade {
+            let g = (i.to_f64() * step).sin()
+            y[i] *= g
+            y[n - 1 - i] *= g
+        }
+    }
+    Array.from_vec(move y)
+}
+
+pub struct ChirpOptions {
+    pub fmin: f64
+    pub fmax: f64
+    pub sr: f64 = 22050.0
+    /// Samples to make; takes precedence over `duration`.
+    pub length: Option<u64> = .None
+    /// Seconds to make.
+    pub duration: Option<f64> = .None
+    /// Sweep linearly; otherwise exponentially.
+    pub linear: bool = false
+    /// Phase offset in radians, by default `-pi / 2`.
+    pub phi: Option<f64> = .None
+    /// Shape the amplitude by a loudness curve, silencing anything below 30 Hz.
+    pub weighting: Option<ToneWeighting> = .None
+}
+
+/// A sine sweep from `fmin` to `fmax` Hz, silent where it passes the Nyquist frequency.
+/// As in Python, rounding in `length / sr * sr` can make the result one sample shorter than `length`.
+pub fn chirp(options: ChirpOptions) -> Array fails { Error } {
+    let (f0, f1, sr) = (options.fmin, options.fmax, options.sr)
+    let low = std.num.min(f0, f1)
+    if !(f0 > 0.0 && f1 > 0.0) { fail .Parameter { message: "frequencies fmin=$f0 and fmax=$f1 must be strictly positive" } }
+    let nyquist = sr / 2.0
+    if low >= nyquist { fail .Parameter { message: "min(fmin, fmax)=$low must be strictly less than the Nyquist frequency $nyquist" } }
+    let duration = if options.length is .Some(n) {
+        1.0 / sr * n.to_f64()
+    } else {
+        options.duration ?? fail .Parameter { message: "either length or duration must be provided" }
+    }
+    let phi = options.phi ?? (0.0 - std.f64.HALF_PI)
+    let limited = options.weighting.is_some() || std.num.max(f0, f1) >= nyquist
+    let n = audio_count(duration * sr)?
+    let y: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / sr
+        let cycles = if options.linear {
+            f0 * t + 0.5 * ((f1 - f0) / duration) * t * t
+        } else if f0 == f1 {
+            f0 * t
+        } else {
+            duration / (f1 / f0).ln() * f0 * ((f1 / f0).pow(t / duration) - 1.0)
+        }
+        let x = (std.f64.TAU * cycles + phi).cos()
+        if limited {
+            let f = if options.linear { f0 + (f1 - f0) * (t / duration) } else { f0 * (f1 / f0).pow(t / duration) }
+            if options.weighting is .Some(w) { x *= if f < 30.0 { 0.0 } else { (10.0f64).pow(audio_synth_weight(f, w) / 20.0) } }
+            if f >= nyquist { x = 0.0 }
+        }
+        y.push(x)
+    }
+    Array.from_vec(move y)
+}
+
+@derive(Copy)
+pub struct ShepardToneOptions {
+    pub sr: f64 = 22050.0
+    /// Samples to make; takes precedence over `duration`.
+    pub length: Option<u64> = .None
+    /// Seconds to make.
+    pub duration: Option<f64> = .None
+    /// The loudness curve that weights the octaves; `.None` leaves them equal.
+    pub weighting: Option<ToneWeighting> = .Some(.A)
+    /// Fade each octave in and out as [[librosa.tone]] does.
+    pub taper: bool = false
+}
+
+priv fn audio_synth_check_frequency(frequency: f64, sr: f64) fails { Error } {
+    if !(frequency > 0.0) { fail .Parameter { message: "frequency must be a positive number" } }
+    if frequency >= sr / 2.0 { fail .Parameter { message: "frequency=$frequency must be strictly less than the Nyquist frequency ${sr / 2.0}" } }
+}
+
+/// The octave shifts that keep `high` at or above 30 Hz and `low` below Nyquist.
+priv fn audio_synth_octaves(low: f64, high: f64, sr: f64) -> (i64, i64) {
+    let below = std.f64.from_bits((sr / 2.0).to_bits() - 1)
+    ((30.0 / high).log2().ceil().to_i64(), (below / low).log2().floor().to_i64())
+}
+
+/// All octaves of `frequency` between 30 Hz and the Nyquist frequency, sounding together.
+pub fn shepard_tone(frequency: f64, options: ShepardToneOptions) -> Array fails { Error } {
+    audio_synth_check_frequency(frequency, options.sr)?
+    let n = audio_synth_len(options.length, options.duration, options.sr)?
+    let out = Vec.filled<f64>(n, 0.0)
+    let (first, last) = audio_synth_octaves(frequency, frequency, options.sr)
+    for k in first..last + 1 {
+        let f = frequency * k.to_f64().exp2()
+        let gain = if options.weighting is .Some(w) { (10.0f64).pow(audio_synth_weight(f, w) / 20.0) } else { 1.0 }
+        let part = tone(f, .{ sr: options.sr, length: .Some(n), taper: options.taper })?
+        for i in 0..n { out[i] += gain * part.data[i] }
+    }
+    Array.from_vec(move out)
+}
+
+/// The notes of [[librosa.shepard_scale]].
+pub enum ShepardIntervals {
+    Equal
+    Pythagorean
+    /// Frequency ratios within one octave. Python's just intonations `ji3`, `ji5` and `ji7`
+    /// are the ratios that `plimit_intervals` gives.
+    Ratios { ratios: Vec<f64> }
+}
+
+pub struct ShepardScaleOptions {
+    pub sr: f64 = 22050.0
+    /// Samples to make in all; takes precedence over `duration`.
+    pub length: Option<u64> = .None
+    /// Seconds to make in all.
+    pub duration: Option<f64> = .None
+    pub intervals: ShepardIntervals = .Equal
+    /// Notes to play; negative for a descending scale.
+    pub n_steps: i64 = 12
+    /// Notes per octave; the number of ratios wins when `intervals` lists them.
+    pub bins_per_octave: u64 = 12
+    /// Offset in fractions of a bin, for `.Equal` only.
+    pub tuning: f64 = 0.0
+    pub weighting: Option<ToneWeighting> = .Some(.A)
+}
+
+/// `n` ascending ratios to a base frequency.
+priv fn audio_synth_ratios(n: u64, options: ShepardScaleOptions) -> Vec<f64> fails { Error } {
+    let bins = options.bins_per_octave
+    let octave: Vec<f64> = match options.intervals {
+        .Equal => [((options.tuning + i.to_f64()) / bins.to_f64()).exp2() for i in 0..bins]
+        .Pythagorean => {
+            let r = [(i.to_f64() * (3.0f64).log2()).fract().exp2() for i in 0..bins]
+            r.sort()
+            r
+        }
+        .Ratios(ratios) => ratios.clone()
+    }
+    if octave.is_empty() { fail .Parameter { message: "a scale needs at least one interval per octave" } }
+    let m = octave.len()
+    let out = [(i / m).to_f64().exp2() * octave[i % m] for i in 0..n]
+    out.sort()
+    out
+}
+
+/// A scale of Shepard tones of equal length starting at `frequency`. With negative `n_steps` it
+/// starts at `frequency` and descends.
+pub fn shepard_scale(frequency: f64, options: ShepardScaleOptions) -> Array fails { Error } {
+    audio_synth_check_frequency(frequency, options.sr)?
+    let n = audio_synth_len(options.length, options.duration, options.sr)?
+    if options.n_steps == 0 { fail .Parameter { message: "n_steps must be non-zero" } }
+    let steps = options.n_steps.abs().to_u64()
+    let ratios = audio_synth_ratios(steps, options)?
+    let base = frequency
+    if options.n_steps < 0 {
+        base = frequency / ratios[steps - 1]
+        ratios.reverse()
+    }
+    let width = n.to_f64() / steps.to_f64()
+    let from: u64 = 0
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..steps {
+        let to = if i + 1 == steps { n } else { ((i + 1).to_f64() * width).round_ties_even().to_u64() }
+        let count = to - from
+        from = to
+        if count == 0 { continue }
+        let f = base * ratios[i]
+        while f >= options.sr / 2.0 { f /= 2.0 }
+        let part = shepard_tone(f, .{ sr: options.sr, length: .Some(count), weighting: options.weighting, taper: true })?
+        out.append_copy(part.data)
+    }
+    Array.from_vec(move out)
+}
+
+@derive(Copy)
+pub struct ShepardRissetOptions {
+    /// How far to glide; negative values descend.
+    pub n_octaves: f64 = 1.0
+    pub sr: f64 = 22050.0
+    /// Samples to make; takes precedence over `duration`.
+    pub length: Option<u64> = .None
+    /// Seconds to make.
+    pub duration: Option<f64> = .None
+    pub weighting: Option<ToneWeighting> = .Some(.A)
+}
+
+/// Octave-spaced sweeps that together seem to rise or fall without end.
+pub fn shepard_risset_glissando(frequency: f64, options: ShepardRissetOptions) -> Array fails { Error } {
+    audio_synth_check_frequency(frequency, options.sr)?
+    let n = audio_synth_len(options.length, options.duration, options.sr)?
+    let end = frequency * options.n_octaves.exp2()
+    let (first, last) = audio_synth_octaves(std.num.min(frequency, end), std.num.max(frequency, end), options.sr)
+    let out = Vec.filled<f64>(n, 0.0)
+    for k in first..last + 1 {
+        let scale = k.to_f64().exp2()
+        let part = chirp(.{ fmin: frequency * scale, fmax: end * scale, sr: options.sr, length: options.length, duration: options.duration, weighting: options.weighting })?
+        // Python fails when rounding makes the sweeps a sample short of `length`; here that sample is silent.
+        for i in 0..std.num.min(n, part.len()) { out[i] += part.data[i] }
+    }
+    Array.from_vec(move out)
+}
