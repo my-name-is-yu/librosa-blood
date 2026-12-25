@@ -1,0 +1,524 @@
+namespace librosa.tests
+
+priv fn spectrum_fix(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.testkit.real("spectrum/$name")?
+}
+priv fn spectrum_diff(
+    got: librosa.Array, name: str, rtol: f64 = 1e-9, atol: f64 = 1e-11
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, spectrum_fix(name)?, rtol, atol)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+priv fn spectrum_cdiff(
+    got: librosa.CArray, name: str, rtol: f64 = 1e-9, atol: f64 = 1e-11
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff_complex(got, librosa.testkit.complex("spectrum/$name")?, rtol, atol)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+/// Channel `c` of a stack of signals or spectrograms.
+priv fn spectrum_channel(a: librosa.Array, c: u64) -> librosa.Array {
+    if a.ndim() == 2 { return librosa.Array.from_slice(a.row(c)) }
+    a.batch(c)
+}
+test "real transforms match the complex ones for every length and lane" {
+    for n in 1u64..75 {
+        for lanes in 1u64..6 {
+            let p = librosa.fft.RealPlan.new(n)
+            let w = p.work(lanes)
+            let x = Vec.from_fn(n * lanes) { i => ((i * i % 101).to_f64() * 1.3).sin() }
+            let window = Vec.from_fn(n) { i => 1.0 + i.to_f64() / 10.0 }
+            p.load(mut w, x, n, lanes, window)
+            p.forward(mut w)
+            for b in 0..lanes {
+                let naive = Vec.from_fn(n / 2 + 1) { k =>
+                    let sum = librosa.COMPLEX_ZERO
+                    for i in 0..n {
+                        let turn = -2.0 * std.f64.PI * (i * k % n).to_f64() / n.to_f64()
+                        sum = sum.add(librosa.Complex.from_polar(x[b * n + i] * window[i], turn))
+                    }
+                    sum
+                }
+                for k in 0..n / 2 + 1 {
+                    let z = librosa.Complex.new(w.re[k * lanes + b], w.im[k * lanes + b])
+                    if z.sub(naive[k]).abs() > 1e-10 { assert "n=$n lanes=$lanes bin $k" == "" }
+                }
+            }
+            p.inverse(mut w)
+            for b in 0..lanes {
+                let y = Vec.filled<f64>(n, 0.0)
+                p.overlap_add(w, b, 0, window, mut y)
+                let part = Vec.filled<f64>(n - n / 3, 0.0)
+                p.overlap_add(w, b, n / 3, window, mut part)
+                for i in 0..n {
+                    let want = x[b * n + i] * window[i] * window[i]
+                    if (y[i] - want).abs() > 1e-11 { assert "n=$n lanes=$lanes sample $i" == "" }
+                    if i >= n / 3 && part[i - n / 3] != y[i] { assert "n=$n lanes=$lanes tail $i" == "" }
+                }
+            }
+        }
+    }
+    assert librosa.fft.next_fast_len(1021) == 1024
+}
+
+test "stft matches librosa" {
+    provide { std.sys.Host } {
+        let (y, y2) = (spectrum_fix("y")?, spectrum_fix("y2")?)
+        assert spectrum_cdiff(librosa.stft(y)?, "stft_default")? == ""
+        assert spectrum_cdiff(librosa.stft(y, .{ n_fft: 64 })?, "stft_mono")? == ""
+        assert spectrum_cdiff(librosa.stft(y2, .{ n_fft: 64, hop_length: .Some(30) })?, "stft_stereo")? == ""
+        assert spectrum_cdiff(librosa.stft(y2, .{ n_fft: 75, hop_length: .Some(41) })?, "stft_odd")? == ""
+        assert spectrum_cdiff(librosa.stft(y2, .{ n_fft: 106, hop_length: .Some(60) })?, "stft_prime")? == ""
+        assert spectrum_cdiff(librosa.stft(y2, .{ n_fft: 32, hop_length: .Some(17), center: false })?, "stft_left")? == ""
+        let win = librosa.StftOptions { n_fft: 64, hop_length: .Some(20), win_length: .Some(41), window: .Hamming }
+        assert spectrum_cdiff(librosa.stft(y2, win)?, "stft_win")? == ""
+        assert spectrum_cdiff(librosa.stft(y2, .{ n_fft: 60, hop_length: .Some(90) })?, "stft_sparse")? == ""
+        // A leading axis of one changes nothing else.
+        let d = librosa.stft(y2.reshape([2, 1, 360]), .{ n_fft: 64, hop_length: .Some(30) })?
+        assert d.shape == [2, 1, 33, 13]
+        assert spectrum_cdiff(librosa.CArray.new([2, 33, 13], d.data.clone()), "stft_stereo")? == ""
+    }
+}
+
+test "stft pads like numpy" {
+    provide { std.sys.Host } {
+        let y2 = spectrum_fix("y2")?
+        let modes: Vec<(str, librosa.util.PadMode)> = [
+            ("constant", .Constant),
+            ("edge", .Edge),
+            ("reflect", .Reflect),
+            ("symmetric", .Symmetric),
+            ("linear_ramp", .LinearRamp),
+        ]
+        for (name, pad_mode) in modes {
+            let r = librosa.stft(y2, .{ n_fft: 32, hop_length: .Some(24), pad_mode })?
+            assert spectrum_cdiff(r, "pad_$name")? == ""
+            r = librosa.stft(librosa.util.fix_length(y2, 21)?, .{ n_fft: 32, pad_mode })?
+            assert spectrum_cdiff(r, "padbig_$name")? == ""
+            r = librosa.stft(librosa.util.fix_length(y2, 200)?, .{ n_fft: 32, hop_length: .Some(40), pad_mode })?
+            assert spectrum_cdiff(r, "padtail_$name")? == ""
+        }
+        let statistics: Vec<(str, librosa.util.PadMode)> = [
+            ("maximum", .Maximum),
+            ("mean", .Mean),
+            ("median", .Median),
+            ("minimum", .Minimum),
+            ("linear_ramp", .LinearRamp),
+        ]
+        for (name, mode) in statistics {
+            let r = librosa.util.pad(librosa.util.fix_length(y2, 9)?, 4, 3, .{ mode })?
+            assert spectrum_diff(r, "np_$name")? == ""
+            // Along the first axis, every lane is its own.
+            let t = librosa.util.pad(librosa.util.fix_length(y2, 9)?.transpose(), 4, 3, .{ mode, axis: 0 })?
+            assert spectrum_diff(t.transpose(), "np_$name")? == ""
+            assert mode == .LinearRamp || is_parameter_error(try librosa.stft(y2, .{ n_fft: 64, pad_mode: mode }))
+        }
+    }
+}
+
+test "stft_into keeps extra frames and checks the shape" {
+    provide { std.sys.Host } {
+        let y2 = spectrum_fix("y2")?
+        let options = librosa.StftOptions { n_fft: 64, hop_length: .Some(30) }
+        let out = librosa.CArray.new([2, 33, 15], Vec.filled<librosa.Complex>(990, librosa.Complex.new(7.0, 0.0)))
+        assert librosa.stft_into(y2, mut out, options)? == 13
+        let want = librosa.stft(y2, options)?
+        for r in 0..66 {
+            assert out.row(r)[..13] == want.row(r)
+            assert out.row(r)[13].re == 7.0
+        }
+        let small = librosa.CArray.zeros([2, 33, 12])
+        assert (try librosa.stft_into(y2, mut small, options)).is_err()
+        let y = librosa.Array.filled([2, 360], 5.0)
+        librosa.istft_into(want, mut y, .{ hop_length: .Some(30) })?
+        assert y == librosa.istft(want, .{ hop_length: .Some(30) })?
+        let other = librosa.Array.zeros([2, 361])
+        assert (try librosa.istft_into(want, mut other, .{ hop_length: .Some(30) })).is_err()
+    }
+}
+
+test "stft refuses bad arguments" {
+    let y = librosa.Array.filled([100], 1.0)
+    let max = std.u64.MAX
+    assert is_parameter_error(try librosa.stft(y, .{ n_fft: 0 }))
+    assert is_parameter_error(try librosa.stft(y, .{ n_fft: max }))
+    assert is_parameter_error(try librosa.stft(y, .{ n_fft: 16, hop_length: .Some(0) }))
+    assert is_parameter_error(try librosa.stft(y, .{ n_fft: 16, hop_length: .Some(max) }))
+    assert is_parameter_error(try librosa.stft(y, .{ n_fft: 16, win_length: .Some(3) }))
+    assert is_parameter_error(try librosa.stft(y, .{ n_fft: 16, win_length: .Some(17) }))
+    assert is_parameter_error(try librosa.stft(y, .{ n_fft: 16, win_length: .Some(0), hop_length: .Some(1) }))
+    assert is_parameter_error(try librosa.stft(y, .{ n_fft: 101, center: false }))
+    assert is_parameter_error(try librosa.stft(librosa.Array.from_vec([1.0, std.f64.NAN])))
+    assert is_parameter_error(try librosa.stft(librosa.Array.new([], [1.0])))
+    assert is_parameter_error(try librosa.stft(librosa.Array.zeros([0]), .{ pad_mode: .Reflect }))
+    assert librosa.stft(librosa.Array.zeros([0]), .{ n_fft: 16 })?.shape == [9, 1]
+    assert librosa.stft(librosa.Array.zeros([0, 20]), .{ n_fft: 16 })?.shape == [0, 9, 6]
+    assert librosa.stft(y, .{ n_fft: 1, hop_length: .Some(7) })?.shape == [1, 15]
+}
+
+test "istft matches librosa" {
+    provide { std.sys.Host } {
+        let (y, y2, d) = (spectrum_fix("y")?, spectrum_fix("y2")?, librosa.testkit.complex("spectrum/d")?)
+        let hop: Option<u64> = .Some(40)
+        assert spectrum_diff(librosa.istft(d, .{ hop_length: hop })?, "istft_stereo")? == ""
+        assert spectrum_diff(librosa.istft(d, .{ hop_length: hop, length: .Some(450) })?, "istft_long")? == ""
+        assert spectrum_diff(librosa.istft(d, .{ hop_length: hop, length: .Some(177) })?, "istft_short")? == ""
+        assert spectrum_diff(librosa.istft(d, .{ hop_length: .Some(20), n_fft: .Some(50) })?, "istft_crop")? == ""
+        assert spectrum_diff(librosa.istft(d, .{ hop_length: .Some(20), n_fft: .Some(80) })?, "istft_grow")? == ""
+        let left = librosa.stft(y2, .{ n_fft: 32, hop_length: .Some(17), center: false })?
+        let r = librosa.istft(left, .{ hop_length: .Some(17), center: false, window: .Hamming })?
+        assert spectrum_diff(r, "istft_left")? == ""
+        // The windows nearly vanish at the far end, which amplifies rounding errors.
+        r = librosa.istft(left, .{ hop_length: .Some(17), center: false, length: .Some(390) })?
+        assert spectrum_diff(r, "istft_left_long", 1e-7)? == ""
+        let odd = librosa.stft(y2, .{ n_fft: 75, hop_length: .Some(41) })?
+        r = librosa.istft(odd, .{ hop_length: .Some(41), n_fft: .Some(75) })?
+        assert spectrum_diff(r, "istft_odd", 1e-7)? == ""
+        let win = librosa.stft(y2, .{ n_fft: 64, hop_length: .Some(20), win_length: .Some(41), window: .Hamming })?
+        r = librosa.istft(win, .{ hop_length: .Some(20), win_length: .Some(41), window: .Hamming })?
+        assert spectrum_diff(r, "istft_win")? == ""
+        let few = librosa.CArray.zeros([2, 33, 2])
+        for i in 0..66 { for j in 0..2 { few.data[2 * i + j] = d.data[10 * i + j] } }
+        assert spectrum_diff(librosa.istft(few, .{ hop_length: .Some(20) })?, "istft_few")? == ""
+        // A round trip restores the signal.
+        let back = librosa.istft(librosa.stft(y)?, .{ length: .Some(500) })?
+        assert librosa.testkit.diff(back, y, 0.0, 1e-13) == ""
+    }
+}
+
+test "istft refuses bad arguments" {
+    let d = librosa.CArray.zeros([9, 4])
+    assert is_parameter_error(try librosa.istft(librosa.CArray.zeros([9])))
+    assert is_parameter_error(try librosa.istft(librosa.CArray.zeros([1, 4])))
+    assert is_parameter_error(try librosa.istft(librosa.CArray.zeros([0, 4])))
+    assert is_parameter_error(try librosa.istft(librosa.CArray.zeros([9, 0])))
+    assert is_parameter_error(try librosa.istft(d, .{ hop_length: .Some(0) }))
+    assert is_parameter_error(try librosa.istft(d, .{ hop_length: .Some(std.u64.MAX) }))
+    assert is_parameter_error(try librosa.istft(d, .{ length: .Some(std.u64.MAX) }))
+    assert is_parameter_error(try librosa.istft(d, .{ n_fft: .Some(std.u64.MAX) }))
+    assert is_parameter_error(try librosa.istft(d, .{ win_length: .Some(20) }))
+    assert librosa.istft(librosa.CArray.zeros([9, 0]), .{ length: .Some(5) })? == librosa.Array.zeros([5])
+    assert librosa.istft(librosa.CArray.zeros([9, 1]))?.shape == [0]
+    assert librosa.istft(librosa.CArray.zeros([0, 9, 3]))?.shape == [0, 8]
+}
+
+priv fn check_reassigned(
+    y: librosa.Array, name: str, options: librosa.ReassignedOptions
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let r = librosa.reassigned_spectrogram(y, options)?
+    // Where the spectrum almost vanishes, the estimates are quotients of rounding errors.
+    let d = spectrum_diff(r.freqs, "re_${name}_f", 1e-7, 1e-6)?
+    d.push(spectrum_diff(r.times, "re_${name}_t", 1e-7, 1e-9)?)
+    if name == "default" || name == "win" { d.push(spectrum_diff(r.mags, "re_${name}_m")?) }
+    d
+}
+
+test "reassigned_spectrogram matches librosa" {
+    provide { std.sys.Host } {
+        let y2 = spectrum_fix("y2")?
+        let y = spectrum_channel(y2, 1)
+        let sr = 8000.0
+        assert check_reassigned(y, "default", .{ sr, n_fft: 32 })? == ""
+        assert check_reassigned(y, "raw", .{ sr, n_fft: 32, ref_power: .Value(0.0), clip: false })? == ""
+        assert check_reassigned(y, "fill", .{ sr, n_fft: 32, ref_power: .Value(1e-2), fill_nan: true })? == ""
+        assert check_reassigned(y, "left", .{
+            sr
+            n_fft: 32
+            ref_power: .Median
+            center: false
+            hop_length: .Some(17)
+        })? == ""
+        assert check_reassigned(y, "freqs", .{ sr, n_fft: 32, reassign_times: false })? == ""
+        assert check_reassigned(y, "times", .{ sr, n_fft: 32, reassign_frequencies: false, center: false })? == ""
+        assert check_reassigned(y2, "win", .{
+            sr
+            n_fft: 32
+            hop_length: .Some(20)
+            win_length: .Some(25)
+            window: .Hamming
+            pad_mode: .Reflect
+        })? == ""
+        let r = librosa.reassigned_spectrogram(spectrum_channel(y2, 0), .{ sr, n_fft: 51, hop_length: .Some(20) })?
+        assert spectrum_diff(r.freqs, "re_odd_f", 1e-7, 1e-6)? == ""
+        assert spectrum_diff(r.times, "re_odd_t", 1e-7, 1e-9)? == ""
+        let s = librosa.stft(y, .{ n_fft: 32 })?
+        assert check_reassigned(y, "default", .{ sr, n_fft: 32, s: .Some(move s) })? == ""
+    }
+}
+
+test "reassigned_spectrogram refuses bad arguments and survives silence" {
+    let y = librosa.Array.zeros([100])
+    assert is_parameter_error(try librosa.reassigned_spectrogram(y, .{ n_fft: 16, ref_power: .Value(-1.0) }))
+    assert is_parameter_error(try librosa.reassigned_spectrogram(y, .{ n_fft: 16, reassign_frequencies: false, reassign_times: false }))
+    assert is_parameter_error(try librosa.reassigned_spectrogram(y, .{ n_fft: 16, sr: 0.0 }))
+    assert is_parameter_error(try librosa.reassigned_spectrogram(y, .{ n_fft: 16, win_length: .Some(17) }))
+    assert is_parameter_error(try librosa.reassigned_spectrogram(y, .{ n_fft: 16, s: .Some(librosa.CArray.zeros([9, 3])) }))
+    assert is_parameter_error(try librosa.reassigned_spectrogram(y, .{ n_fft: 16, s: .Some(librosa.CArray.zeros([8, 26])) }))
+    let r = librosa.reassigned_spectrogram(y, .{ n_fft: 16 })?
+    assert r.freqs.shape == [9, 26] && r.freqs.data[30].is_nan() && r.times.data[30].is_nan()
+    r = librosa.reassigned_spectrogram(y, .{ n_fft: 16, fill_nan: true })?
+    assert r.freqs.at(8, 3) == 11025.0
+}
+
+test "magphase and phase_vocoder match librosa" {
+    provide { std.sys.Host } {
+        let d = librosa.testkit.complex("spectrum/d")?
+        let one = d.batch(0)
+        let some = librosa.CArray.zeros([9, 10])
+        for r in 0..9 { for c in 0..10 { some.set(r, c, one.at(4 * r, c)) } }
+        let (mag, phase) = librosa.magphase(some, 1.5)
+        assert spectrum_diff(mag, "mag")? == ""
+        assert spectrum_cdiff(phase, "phase")? == ""
+        let (m, p) = librosa.magphase(librosa.CArray.zeros([1, 1]))
+        assert m.data[0] == 0.0 && p.data[0] == librosa.Complex.new(1.0, 0.0)
+
+        assert spectrum_cdiff(librosa.phase_vocoder(d, .Rate(1.7))?, "pv_fast")? == ""
+        assert spectrum_cdiff(librosa.phase_vocoder(one, .Rate(0.6), .Cubic)?, "pv_slow")? == ""
+        assert spectrum_cdiff(librosa.phase_vocoder(one, .At([0.0, 0.5, 3.25, 2.0, 9.9]))?, "pv_at")? == ""
+        for rate in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY, 1e-300] {
+            assert is_parameter_error(try librosa.phase_vocoder(one, .Rate(rate)))
+        }
+        assert is_parameter_error(try librosa.phase_vocoder(one, .At([10.0])))
+        assert is_parameter_error(try librosa.phase_vocoder(one, .At([-0.5])))
+        assert is_parameter_error(try librosa.phase_vocoder(one, .At([std.f64.NAN])))
+        assert is_parameter_error(try librosa.phase_vocoder(one, .At([])))
+        assert is_parameter_error(try librosa.phase_vocoder(librosa.CArray.zeros([3, 0]), .Rate(1.0)))
+    }
+}
+
+test "griffinlim matches librosa from zero phases" {
+    provide { std.sys.Host } {
+        let s = librosa.testkit.complex("spectrum/d")?.abs()
+        let hop: Option<u64> = .Some(40)
+        // The iteration amplifies rounding errors.
+        let r = librosa.griffinlim(s, .{ n_iter: 5, hop_length: hop, init: .Zero })?
+        assert spectrum_diff(r, "gl_zero", 1e-6, 1e-8)? == ""
+        r = librosa.griffinlim(s.batch(1), .{
+            n_iter: 4
+            hop_length: hop
+            init: .Zero
+            momentum: 0.0
+            length: .Some(360)
+            pad_mode: .Reflect
+            window: .Hamming
+        })?
+        assert spectrum_diff(r, "gl_plain", 1e-6, 1e-8)? == ""
+        r = librosa.griffinlim(s.batch(1), .{ n_iter: 0, hop_length: hop, init: .Zero })?
+        assert spectrum_diff(r, "gl_none")? == ""
+
+        let a = librosa.griffinlim(s, .{ hop_length: hop, seed: 3 })?
+        assert a == librosa.griffinlim(s, .{ hop_length: hop, seed: 3 })?
+        assert a != librosa.griffinlim(s, .{ hop_length: hop, seed: 4 })?
+        let fit = librosa.stft(a, .{ n_fft: 64, hop_length: hop })?.abs()
+        let (error, total) = (0.0f64, 0.0f64)
+        for i in 0..s.len() {
+            error += (fit.data[i] - s.data[i]) * (fit.data[i] - s.data[i])
+            total += s.data[i] * s.data[i]
+        }
+        assert error < 0.02 * total
+        assert is_parameter_error(try librosa.griffinlim(s, .{ hop_length: hop, momentum: -0.1 }))
+        assert is_parameter_error(try librosa.griffinlim(s, .{ hop_length: hop, momentum: std.f64.NAN }))
+        assert is_parameter_error(try librosa.griffinlim(s, .{ hop_length: hop, length: .Some(100) }))
+        assert is_parameter_error(try librosa.griffinlim(s, .{ hop_length: hop, n_fft: .Some(66) }))
+        assert is_parameter_error(try librosa.griffinlim(s, .{ hop_length: hop, pad_mode: .Wrap }))
+        assert is_parameter_error(try librosa.griffinlim(librosa.Array.filled([9, 5], std.f64.NAN)))
+    }
+}
+
+test "decibel conversions match librosa" {
+    provide { std.sys.Host } {
+        let s = librosa.testkit.complex("spectrum/d")?.abs()
+        let p = s.map({ x => x * x })
+        assert spectrum_diff(librosa.power_to_db(p)?, "db_default")? == ""
+        assert spectrum_diff(librosa.power_to_db(p, .{ ref: .Max, top_db: .Some(30.0) })?, "db_max")? == ""
+        let loud = librosa.PowerToDbOptions { ref: .Custom({ xs => librosa.Array.from_slice(xs).max() }), top_db: .Some(30.0) }
+        assert spectrum_diff(librosa.power_to_db(p, loud)?, "db_max")? == ""
+        assert spectrum_diff(librosa.power_to_db(p, .{ ref: .Median, amin: 1e-3, top_db: .None })?, "db_median")? == ""
+        assert spectrum_diff(librosa.power_to_db(p, .{ ref: .Mean, axes: .All, top_db: .Some(25.0) })?, "db_all")? == ""
+        let r = librosa.power_to_db(p, .{ ref: .Min, axes: .Axes([0, -1]), top_db: .Some(20.0) })?
+        assert spectrum_diff(r, "db_axis")? == ""
+        let line = librosa.Array.from_slice(p.batch(0).row(5))
+        assert spectrum_diff(librosa.power_to_db(line, .{ ref: .Value(-3.0), top_db: .Some(10.0) })?, "db_flat")? == ""
+        assert spectrum_diff(librosa.amplitude_to_db(s.map({ x => 0.0 - x }))?, "adb_default")? == ""
+        r = librosa.amplitude_to_db(s, .{ ref: .Max, amin: 1e-2, top_db: .Some(40.0) })?
+        assert spectrum_diff(r, "adb_max")? == ""
+        r = librosa.db_to_power(librosa.power_to_db(p.batch(0), .{ top_db: .None })?, 2.5)
+        assert spectrum_diff(r, "db_power")? == ""
+        r = librosa.db_to_amplitude(librosa.amplitude_to_db(s.batch(0), .{ top_db: .None })?, -2.5)
+        assert spectrum_diff(r, "db_amplitude")? == ""
+
+        let freqs = spectrum_fix("freqs")?.data
+        assert spectrum_diff(librosa.perceptual_weighting(p, freqs, .{ db: .{ ref: .Max } })?, "weighted")? == ""
+        r = librosa.perceptual_weighting(p, freqs, .{ kind: .C, db: .{ top_db: .None } })?
+        assert spectrum_diff(r, "weighted_c")? == ""
+        assert is_parameter_error(try librosa.perceptual_weighting(p, [1.0, 2.0]))
+        assert is_parameter_error(try librosa.perceptual_weighting(line, [1.0]))
+    }
+}
+
+test "decibel conversions of odd inputs" {
+    let one = librosa.Array.new([], [100.0])
+    assert librosa.power_to_db(one)?.data[0] == 20.0
+    let empty = librosa.Array.zeros([0])
+    assert librosa.power_to_db(empty, .{ top_db: .None })?.shape == [0]
+    assert is_parameter_error(try librosa.power_to_db(empty))
+    assert is_parameter_error(try librosa.power_to_db(empty, .{ ref: .Max, top_db: .None }))
+    assert librosa.power_to_db(librosa.Array.zeros([0, 2, 3]))?.shape == [0, 2, 3]
+    assert is_parameter_error(try librosa.power_to_db(one, .{ amin: 0.0 }))
+    assert is_parameter_error(try librosa.amplitude_to_db(one, .{ amin: 0.0 }))
+    assert is_parameter_error(try librosa.power_to_db(one, .{ top_db: .Some(-1.0) }))
+    assert is_parameter_error(try librosa.power_to_db(one, .{ axes: .Axes([0]) }))
+    assert is_parameter_error(try librosa.power_to_db(librosa.Array.zeros([2, 2]), .{ axes: .Axes([0, -2]) }))
+    let holes = librosa.Array.from_vec([1.0, std.f64.NAN])
+    assert librosa.power_to_db(holes, .{ top_db: .None })?.data[1].is_nan()
+    assert librosa.power_to_db(holes)?.data[0].is_nan()
+}
+
+test "fmt matches librosa" {
+    provide { std.sys.Host } {
+        let x = librosa.util.fix_length(spectrum_fix("y2")?, 60)?
+        assert spectrum_cdiff(librosa.fmt(x)?, "fmt_default")? == ""
+        let r = librosa.fmt(x, .{ t_min: 0.8, over_sample: 1.5, kind: .Linear, beta: 0.2 })?
+        assert spectrum_cdiff(r, "fmt_opts")? == ""
+        r = librosa.fmt(x, .{ n_fmt: .Some(90), over_sample: 2.0, kind: .Quadratic })?
+        assert spectrum_cdiff(r, "fmt_n")? == ""
+        assert spectrum_cdiff(librosa.fmt(x.transpose(), .{ n_fmt: .Some(33), axis: 0 })?, "fmt_axis")? == ""
+        let tiny = librosa.Array.from_vec([1.0, 3.0, 2.0])
+        assert spectrum_cdiff(librosa.fmt(tiny, .{ kind: .Linear })?, "fmt_tiny")? == ""
+        assert is_parameter_error(try librosa.fmt(tiny))
+        assert is_parameter_error(try librosa.fmt(librosa.Array.from_vec([1.0, 3.0])))
+        assert is_parameter_error(try librosa.fmt(x, .{ axis: 0 }))
+        assert is_parameter_error(try librosa.fmt(x, .{ axis: 2 }))
+        for t_min in [0.0f64, -1.0, 59.0, 1e9, std.f64.NAN, std.f64.INFINITY] {
+            assert is_parameter_error(try librosa.fmt(x, .{ t_min }))
+        }
+        for over_sample in [0.5f64, 0.0, std.f64.NAN, std.f64.INFINITY] {
+            assert is_parameter_error(try librosa.fmt(x, .{ over_sample }))
+        }
+        assert is_parameter_error(try librosa.fmt(x, .{ n_fmt: .Some(2) }))
+        assert is_parameter_error(try librosa.fmt(x, .{ n_fmt: .Some(std.u64.MAX) }))
+        assert is_parameter_error(try librosa.fmt(librosa.Array.filled([9], std.f64.INFINITY)))
+    }
+}
+
+test "pcen matches librosa" {
+    provide { std.sys.Host } {
+        let s = librosa.testkit.complex("spectrum/d")?.abs()
+        let one = s.batch(0)
+        assert spectrum_diff(librosa.pcen(s)?, "pcen_default")? == ""
+        assert spectrum_diff(librosa.pcen(one, .{ max_size: 3, sr: 8000.0, hop_length: 50 })?, "pcen_max")? == ""
+        let b: Option<f64> = .Some(0.3)
+        assert spectrum_diff(librosa.pcen(s, .{ max_size: 4, max_axis: .Some(-2), b })?, "pcen_max_axis")? == ""
+        assert spectrum_diff(librosa.pcen(one.transpose(), .{ axis: 0, max_size: 3, b })?, "pcen_axis")? == ""
+        b = .Some(0.2)
+        assert spectrum_diff(librosa.pcen(s, .{ power: 0.0, gain: 0.5, b })?, "pcen_log")? == ""
+        assert spectrum_diff(librosa.pcen(s, .{ bias: 0.0, b })?, "pcen_nobias")? == ""
+
+        let (head, tail) = (librosa.Array.zeros([2, 33, 4]), librosa.Array.zeros([2, 33, 6]))
+        let swapped = librosa.Array.zeros([2, 33, 10])
+        for r in 0..66 {
+            for c in 0..10 {
+                let v = s.data[10 * r + c]
+                if c < 4 { head.data[4 * r + c] = v } else { tail.data[6 * r + c - 4] = v }
+                swapped.data[(r + 33) % 66 * 10 + c] = v
+            }
+        }
+        let first = librosa.pcen_with_state(head, .{ b })?
+        assert spectrum_diff(first.s, "pcen_head")? == ""
+        assert spectrum_diff(first.zf, "pcen_zf")? == ""
+        assert spectrum_diff(librosa.pcen(tail, .{ b, zi: .Some(first.zf.clone()) })?, "pcen_tail")? == ""
+        assert spectrum_diff(librosa.pcen(s, .{ b, eps: 1e-3, s_ref: .Some(move swapped) })?, "pcen_ref")? == ""
+
+        let bad: Vec<librosa.PcenOptions> = [
+            .{ power: -1.0 },
+            .{ gain: -1.0 },
+            .{ bias: -1.0 },
+            .{ eps: 0.0 },
+            .{ time_constant: 0.0 },
+            .{ max_size: 0 },
+            .{ hop_length: 0 },
+            .{ b: .Some(1.5) },
+            .{ b: .Some(-0.5) },
+            .{ b: .Some(std.f64.NAN) },
+            .{ b: .Some(0.0) },
+            .{ sr: 0.0 },
+            .{ max_size: 3 },
+            .{ axis: 3 },
+            .{ s_ref: .Some(librosa.Array.zeros([2, 33, 9])) },
+            .{ zi: .Some(librosa.Array.zeros([2, 33, 2])) },
+        ]
+        for i in 0..bad.len() { if !is_parameter_error(try librosa.pcen(s, bad[i])) { assert "case $i" == "" } }
+        assert is_parameter_error(try librosa.pcen(librosa.Array.zeros([9]), .{ max_size: 3 }))
+    }
+}
+
+priv fn iirt_bands(options: librosa.filters.SemitoneFilterbankOptions = .{}) -> librosa.filters.SemitoneFilterbankOptions {
+    librosa.filters.SemitoneFilterbankOptions {
+        bands: .Some(librosa.filters.MrFrequencies {
+            center_freqs: [200.0, 330.0, 700.0]
+            sample_rates: [1000.0, 2000.0, 4000.0]
+        })
+        tuning: options.tuning
+        q: options.q
+        passband_ripple: options.passband_ripple
+        stopband_attenuation: options.stopband_attenuation
+        family: options.family
+    }
+}
+
+test "iirt matches librosa" {
+    provide { std.sys.Host } {
+        let y = spectrum_fix("long")?
+        let sr = 8000.0
+        let r = librosa.iirt(y, .{ sr, res_type: .Polyphase, filterbank: iirt_bands() })?
+        assert spectrum_diff(r, "iirt_sos", 1e-6, 1e-8)? == ""
+        r = librosa.iirt(y, .{
+            sr
+            res_type: .Polyphase
+            flayout: .Ba
+            filterbank: iirt_bands(.{ q: 8.0, passband_ripple: 2.0, stopband_attenuation: 20.0, family: .Butterworth })
+        })?
+        assert spectrum_diff(r, "iirt_ba", 1e-6, 1e-8)? == ""
+        r = librosa.iirt(y, .{
+            sr
+            res_type: .Fft
+            center: false
+            hop_length: .Some(301)
+            win_length: 1001
+            filterbank: iirt_bands()
+        })?
+        assert spectrum_diff(r, "iirt_left", 1e-6, 1e-8)? == ""
+        // The soxr resampler of Python is only approximated.
+        r = librosa.iirt(y, .{ sr, pad_mode: .Mean, hop_length: .Some(700), filterbank: iirt_bands() })?
+        assert spectrum_diff(r, "iirt_reflect", 1e-4, 1e-4)? == ""
+        let back = y.data.clone()
+        back.reverse()
+        let both = librosa.util.stack([y.clone(), librosa.Array.from_vec(move back)])?
+        r = librosa.iirt(both, .{ sr, hop_length: .Some(1700), tuning: 0.2 })?
+        assert spectrum_diff(r, "iirt_default", 1e-4, 1e-4)? == ""
+
+        assert is_parameter_error(try librosa.iirt(y, .{ hop_length: .Some(0) }))
+        assert is_parameter_error(try librosa.iirt(y, .{ win_length: 0 }))
+        assert is_parameter_error(try librosa.iirt(y, .{ win_length: std.u64.MAX }))
+        assert is_parameter_error(try librosa.iirt(y, .{ win_length: 3601, center: false }))
+        assert is_parameter_error(try librosa.iirt(y, .{ sr: 0.0 }))
+        assert is_parameter_error(try librosa.iirt(librosa.Array.from_vec([std.f64.NAN])))
+    }
+}
+
+test "spectrogram takes a signal or a spectrogram" {
+    provide { std.sys.Host } {
+        let y = spectrum_fix("y2")?
+        let r = librosa.spectrogram(.Audio(y), .{ n_fft: .Some(64), hop_length: .None, power: 1.5 })?
+        assert r.n_fft == 64
+        assert spectrum_diff(r.s, "spec")? == ""
+        assert librosa.spectrogram(.Spectrogram(r.s), .{ n_fft: .Some(65) })?.n_fft == 65
+        assert librosa.spectrogram(.Spectrogram(r.s))?.n_fft == 64
+        let same = librosa.spectrogram(.Spectrogram(r.s), .{ n_fft: .None, power: 2.0 })?
+        assert same.n_fft == 64 && same.s == r.s
+        assert (try librosa.spectrogram(.Audio(y), .{ n_fft: .None })).is_err()
+        assert (try librosa.spectrogram(.Spectrogram(librosa.Array.zeros([4])))).is_err()
+        let a = librosa.spectrogram(.Audio(y), .{ n_fft: .Some(64), power: 2.0 })?
+        let b = librosa.stft(y, .{ n_fft: 64, hop_length: .Some(512) })?.abs2()
+        assert a.s == b
+    }
+}

@@ -1,0 +1,346 @@
+namespace librosa
+
+pub struct StftOptions {
+    pub n_fft: u64 = 2048
+    /// `win_length / 4` by default.
+    pub hop_length: Option<u64> = .None
+    /// `n_fft` by default; a shorter window is centred in the frame.
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    /// Centre frame `t` on sample `t * hop_length`, padding the signal, instead of starting it there.
+    pub center: bool = true
+    /// `Constant`, `Edge`, `Reflect`, `Symmetric` or `LinearRamp`.
+    pub pad_mode: librosa.util.PadMode = .Constant
+}
+
+pub struct IstftOptions {
+    /// `win_length / 4` by default.
+    pub hop_length: Option<u64> = .None
+    /// `n_fft` by default.
+    pub win_length: Option<u64> = .None
+    /// `2 * (n_bins - 1)` by default, which is wrong for spectra made with an odd `n_fft`.
+    pub n_fft: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    /// Trim or zero-pad the signal to this many samples; 0 means `.None`.
+    pub length: Option<u64> = .None
+}
+
+/// Lengths above this are refused, which keeps index arithmetic from overflowing.
+priv const SPECTRUM_MAX: u64 = 1 << 40
+
+priv fn spectrum_bad(message: str) -> Error { Error.Parameter { message: message.clone() } }
+
+/// What transforming frames in either direction needs, reused from frame to frame.
+priv struct SpectrumEngine {
+    n_fft: u64
+    hop: u64
+    center: bool
+    window: Vec<f64>
+    plan: librosa.fft.RealPlan
+    work: librosa.fft.Work
+    /// `SPECTRUM_TILE` columns of a spectrum. Going through it touches each row of a large matrix less often.
+    tile: Vec<Complex>
+}
+
+priv const SPECTRUM_TILE: u64 = 32
+
+/// `window`, `win_length` samples long, centred in a frame of `n_fft` samples.
+priv fn spectrum_window(window: librosa.signal.Window, win_length: u64, n_fft: u64) -> Vec<f64> fails { Error } {
+    if n_fft == 0 || n_fft > SPECTRUM_MAX { fail spectrum_bad("n_fft=$n_fft must be a positive integer") }
+    if win_length > n_fft { fail spectrum_bad("Target size ($n_fft) must be at least input size ($win_length)") }
+    let w = librosa.filters.get_window(window, win_length)?
+    if win_length == n_fft { return w }
+    let out = Vec.filled<f64>(n_fft, 0.0)
+    let left = (n_fft - win_length) / 2
+    for i in 0..win_length { out[left + i] = w[i] }
+    out
+}
+
+priv fn spectrum_hop(hop_length: Option<u64>, win_length: u64) -> u64 fails { Error } {
+    let hop = hop_length ?? win_length / 4
+    if hop == 0 || hop > SPECTRUM_MAX { fail spectrum_bad("hop_length=$hop must be a positive integer") }
+    hop
+}
+
+priv fn spectrum_engine(
+    n_fft: u64, hop_length: Option<u64>, win_length: Option<u64>, window: librosa.signal.Window, center: bool
+) -> SpectrumEngine fails { Error } {
+    let length = win_length ?? n_fft
+    let samples = spectrum_window(window, length, n_fft)?
+    let hop = spectrum_hop(hop_length, length)?
+    let plan = librosa.fft.RealPlan.new(n_fft)
+    let work = plan.work(4)
+    let tile = Vec.filled<Complex>(plan.bins() * SPECTRUM_TILE, COMPLEX_ZERO)
+    SpectrumEngine { n_fft, hop, center, window: move samples, plan: move plan, work: move work, tile: move tile }
+}
+
+/// How many frames a signal of `n` samples has.
+priv fn spectrum_frame_count(e: SpectrumEngine, n: u64) -> u64 fails { Error } {
+    let padded = if e.center { n + e.n_fft / 2 * 2 } else { n }
+    if padded < e.n_fft {
+        fail spectrum_bad("n_fft=${e.n_fft} is too large for analysis of an input signal of length=$n")
+    }
+    1 + (padded - e.n_fft) / e.hop
+}
+
+/// Transforms `count` frames of `x`, whose first one starts at its first sample, into columns
+/// `col..` of the `cols` columns of `out`.
+priv fn spectrum_analyze(mut e: SpectrumEngine, x: [f64], count: u64, mut out: [Complex], col: u64, cols: u64) {
+    let bins = e.plan.bins()
+    let t: u64 = 0
+    while t < count {
+        let lanes = std.num.min(count - t, 4)
+        e.plan.load(mut e.work, x[t * e.hop..], e.hop, lanes, e.window)
+        e.plan.forward(mut e.work)
+        let (re, im) = (e.work.re.view_of()[..4 * bins], e.work.im.view_of()[..4 * bins])
+        let c = t % SPECTRUM_TILE
+        for k in 0..bins {
+            let row = k * SPECTRUM_TILE + c
+            for b in 0..4 { e.tile[row + b] = Complex { re: re[4 * k + b], im: im[4 * k + b] } }
+        }
+        t += lanes
+        if t == count || t % SPECTRUM_TILE == 0 {
+            let width = c + lanes
+            for k in 0..bins {
+                let (from, to) = (k * SPECTRUM_TILE, k * cols + col + t - width)
+                for i in 0..width { out[to + i] = e.tile[from + i] }
+            }
+        }
+    }
+}
+
+/// The spectra of all frames of one channel, `cols` columns wide. The frames at each end are taken from a
+/// padded copy of just the samples they need.
+priv fn spectrum_forward(
+    mut e: SpectrumEngine, y: [f64], pad_mode: librosa.util.PadMode, mut out: [Complex], cols: u64
+) fails { Error } {
+    let count = spectrum_frame_count(e, y.len())?
+    if !e.center {
+        spectrum_analyze(mut e, y, count, mut out, 0, cols)
+        return
+    }
+    let (n, half, hop) = (e.n_fft, e.n_fft / 2, e.hop)
+    // Frames before `head` depend on the left padding; frames from `tail` on, on the right padding.
+    let head = (half + hop - 1) / hop
+    let tail = if y.len() + half < n { 0 } else { (y.len() + half - n) / hop + 1 }
+    if tail <= head {
+        let padded = librosa.util.pad(Array.from_slice(y), half, half, .{ mode: pad_mode })?
+        spectrum_analyze(mut e, padded.data, count, mut out, 0, cols)
+        return
+    }
+    if head > 0 {
+        let end = (head - 1) * hop + n + 1 - half
+        let first = librosa.util.pad(Array.from_slice(y[..std.num.min(end, y.len())]), half, 0, .{ mode: pad_mode })?
+        spectrum_analyze(mut e, first.data, head, mut out, 0, cols)
+    }
+    spectrum_analyze(mut e, y[head * hop - half..], tail - head, mut out, head, cols)
+    if tail < count {
+        let last = librosa.util.pad(Array.from_slice(y[tail * hop - half..]), 0, half, .{ mode: pad_mode })?
+        spectrum_analyze(mut e, last.data, count - tail, mut out, tail, cols)
+    }
+}
+
+/// Checks the input of `stft` and returns the engine with the shape of the result.
+priv fn spectrum_stft_plan(y: Array, options: StftOptions) -> (SpectrumEngine, Vec<u64>) fails { Error } {
+    let e = spectrum_engine(options.n_fft, options.hop_length, options.win_length, options.window, options.center)?
+    librosa.util.valid_audio(y)?
+    if options.center && options.pad_mode is .Wrap | .Maximum | .Mean | .Median | .Minimum {
+        fail spectrum_bad("pad_mode=${options.pad_mode} is not supported by librosa.stft")
+    }
+    let shape = y.shape.view_of()[..y.ndim() - 1].to_vec()
+    shape.push(e.plan.bins())
+    shape.push(spectrum_frame_count(e, y.cols())?)
+    (move e, move shape)
+}
+
+/// Short-time Fourier transform of `y`, of shape `(.., 1 + n_fft / 2, n_frames)`.
+pub fn stft(y: Array, options: StftOptions = StftOptions {}) -> CArray fails { Error } {
+    let (e, shape) = spectrum_stft_plan(y, options)?
+    let out = CArray.zeros(move shape)
+    spectrum_forward_all(mut e, y, options.pad_mode, mut out)?
+    out
+}
+
+priv fn spectrum_forward_all(
+    mut e: SpectrumEngine, y: Array, pad_mode: librosa.util.PadMode, mut out: CArray
+) fails { Error } {
+    let (size, cols) = (e.plan.bins() * out.cols(), out.cols())
+    for b in 0..out.batches() {
+        spectrum_forward(mut e, y.row(b), pad_mode, mut out.data.slice_mut(b * size, (b + 1) * size), cols)?
+    }
+}
+
+/// `stft` into the first frames of an existing array, which may have more frames than needed. Returns how
+/// many frames were written; the others keep their values.
+pub fn stft_into(y: Array, mut out: CArray, options: StftOptions = StftOptions {}) -> u64 fails { Error } {
+    let (e, shape) = spectrum_stft_plan(y, options)?
+    let (d, frames) = (shape.len(), shape[shape.len() - 1])
+    if out.ndim() != d || out.shape.view_of()[..d - 1] != shape.view_of()[..d - 1] || out.cols() < frames {
+        fail spectrum_bad("Shape mismatch for provided output array")
+    }
+    spectrum_forward_all(mut e, y, options.pad_mode, mut out)?
+    frames
+}
+
+/// Everything `istft` works out before it touches the data.
+priv struct SpectrumSynthesis {
+    e: SpectrumEngine
+    /// How many frames contribute.
+    frames: u64
+    shape: Vec<u64>
+    /// The summed squares of the windows over each output sample.
+    norm: Vec<f64>
+}
+
+priv fn spectrum_synthesis(shape: [u64], options: IstftOptions) -> SpectrumSynthesis fails { Error } {
+    let d = shape.len()
+    if d < 2 { fail spectrum_bad("the input of istft must have at least two axes") }
+    let (bins, cols) = (shape[d - 2], shape[d - 1])
+    let n_fft = options.n_fft ?? (if bins < 2 { 0 } else { 2 * (bins - 1) })
+    let e = spectrum_engine(n_fft, options.hop_length, options.win_length, options.window, options.center)?
+    let trim = if e.center { n_fft / 2 * 2 } else { 0 }
+    let length = options.length ?? 0
+    if length > SPECTRUM_MAX { fail spectrum_bad("length=$length is too large") }
+    let frames = if length > 0 { std.num.min(cols, (length + trim + e.hop - 1) / e.hop) } else { cols }
+    if frames > SPECTRUM_MAX || (frames.to_f64() + 1.0) * e.hop.to_f64() > 1e15 {
+        fail spectrum_bad("$frames frames with hop_length=${e.hop} are too many")
+    }
+    let full = n_fft + e.hop * frames
+    if length == 0 && full < e.hop + trim { fail spectrum_bad("the input of istft has no frames") }
+    let samples = if length > 0 { length } else { full - e.hop - trim }
+    let norm: Vec<f64> = []
+    if frames > 0 {
+        norm = librosa.filters.window_sumsquare(options.window, frames, .{
+            hop_length: e.hop
+            win_length: options.win_length
+            n_fft
+        })?
+    }
+    let out = shape[..d - 2].to_vec()
+    out.push(samples)
+    SpectrumSynthesis { e: move e, frames, shape: move out, norm: move norm }
+}
+
+/// Adds the frames of one channel up in `y`, which must be zero, and evens out the windows.
+priv fn spectrum_inverse(mut s: SpectrumSynthesis, x: [Complex], cols: u64, mut y: [f64]) {
+    let (n, hop, start) = (s.e.n_fft, s.e.hop, if s.e.center { s.e.n_fft / 2 } else { 0 })
+    let bins = s.e.plan.bins()
+    let given = if cols == 0 { 0 } else { std.num.min(x.len() / cols, bins) }
+    let t: u64 = 0
+    while t < s.frames {
+        let lanes = std.num.min(s.frames - t, 4)
+        {
+            let (re, im) = (s.e.work.re.slice_mut(0, 4 * bins), s.e.work.im.slice_mut(0, 4 * bins))
+            for k in 0..given {
+                let at = k * cols + t
+                for b in 0..lanes {
+                    let z = x[at + b]
+                    re[4 * k + b] = z.re
+                    im[4 * k + b] = z.im
+                }
+            }
+            for i in 4 * given..4 * bins {
+                re[i] = 0.0
+                im[i] = 0.0
+            }
+        }
+        s.e.plan.inverse(mut s.e.work)
+        for b in 0..lanes {
+            // The frame covers samples `at - start .. at - start + n`, which may reach beyond both ends.
+            let at = (t + b) * hop
+            let skip = if at < start { start - at } else { 0 }
+            let stop = std.num.min(n + at, y.len() + start)
+            if at + skip >= stop { continue }
+            s.e.plan.overlap_add(s.e.work, b, skip, s.e.window, mut y[at + skip - start..stop - start])
+        }
+        t += lanes
+    }
+    if s.norm.len() <= start { return }
+    let norm = s.norm.view_of()[start..]
+    for i in 0..std.num.min(y.len(), norm.len()) {
+        if norm[i] > std.f64.MIN_POSITIVE { y[i] /= norm[i] }
+    }
+}
+
+/// The signal whose `stft` is closest to `stft_matrix`, of shape `(.., n_samples)`.
+///
+/// Samples that no window covers are left as they are, so signals can fade at the ends without `center`.
+pub fn istft(stft_matrix: CArray, options: IstftOptions = IstftOptions {}) -> Array fails { Error } {
+    let s = spectrum_synthesis(stft_matrix.shape, options)?
+    let out = Array.zeros(s.shape.clone())
+    spectrum_inverse_all(mut s, stft_matrix, mut out)
+    out
+}
+
+priv fn spectrum_inverse_all(mut s: SpectrumSynthesis, x: CArray, mut out: Array) {
+    let (n, cols) = (out.cols(), x.cols())
+    let size = x.rows() * cols
+    for b in 0..x.batches() {
+        spectrum_inverse(mut s, x.data.view_of()[b * size..(b + 1) * size], cols, mut out.data.slice_mut(b * n, (b + 1) * n))
+    }
+}
+
+/// `istft` into an existing array of exactly the right shape, whose values are overwritten.
+pub fn istft_into(stft_matrix: CArray, mut out: Array, options: IstftOptions = IstftOptions {}) fails { Error } {
+    let s = spectrum_synthesis(stft_matrix.shape, options)?
+    if out.shape != s.shape { fail spectrum_bad("Shape mismatch for provided output array") }
+    for v in mut out.data { v = 0.0 }
+    spectrum_inverse_all(mut s, stft_matrix, mut out)
+}
+
+/// What a feature is computed from: Python's `y=.., S=..` pair of arguments.
+@derive(Copy)
+pub enum SpectrogramSource {
+    /// A signal of shape `(.., n_samples)`.
+    Audio(view Array)
+    /// A spectrogram of shape `(.., n_bins, n_frames)`, used as it is.
+    Spectrogram(view Array)
+}
+
+pub struct SpectrogramOptions {
+    /// With a given spectrogram, only the fallback when its number of bins fits.
+    pub n_fft: Option<u64> = .Some(2048)
+    pub hop_length: Option<u64> = .Some(512)
+    /// The exponent of the magnitudes: 1 for magnitude, 2 for power. Ignored for a given spectrogram.
+    pub power: f64 = 1.0
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+}
+
+pub struct Spectrogram {
+    pub s: Array
+    /// The frame length, inferred from the number of bins if need be.
+    pub n_fft: u64
+}
+
+/// Python's internal `_spectrogram`: the given spectrogram, or that of the given signal.
+pub fn spectrogram(source: SpectrogramSource, options: SpectrogramOptions = SpectrogramOptions {}) -> Spectrogram fails { Error } {
+    match source {
+        .Spectrogram(s) => {
+            if s.ndim() < 2 { fail spectrum_bad("a spectrogram must have at least two axes") }
+            let bins = s.rows()
+            let n_fft = options.n_fft ?? 0
+            if options.n_fft.is_none() || n_fft / 2 + 1 != bins {
+                n_fft = if bins == 0 { 0 } else { 2 * (bins - 1) }
+            }
+            Spectrogram { s: s.to_owned(), n_fft }
+        }
+        .Audio(y) => {
+            let .Some(n_fft) = options.n_fft else { fail spectrum_bad("Unable to compute spectrogram with n_fft=None") }
+            let d = stft(y, StftOptions {
+                n_fft
+                hop_length: options.hop_length
+                win_length: options.win_length
+                window: options.window.clone()
+                center: options.center
+                pad_mode: options.pad_mode
+            })?
+            let p = options.power
+            let s = if p == 1.0 { d.abs() } else if p == 2.0 { d.abs2() } else { d.abs().map({ v => v.pow(p) }) }
+            Spectrogram { s: move s, n_fft }
+        }
+    }
+}

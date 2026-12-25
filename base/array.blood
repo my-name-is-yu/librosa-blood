@@ -23,7 +23,12 @@ pub fn Complex.div(a: Complex, b: Complex) -> Complex {
 }
 pub fn Complex.scale(a: Complex, k: f64) -> Complex { Complex { re: a.re * k, im: a.im * k } }
 pub fn Complex.conj(a: Complex) -> Complex { Complex { re: a.re, im: 0.0 - a.im } }
-pub fn Complex.abs(a: Complex) -> f64 { a.re.hypot(a.im) }
+@inline
+pub fn Complex.abs(a: Complex) -> f64 {
+    let s = a.re * a.re + a.im * a.im
+    // Outside this range the squares lose precision or overflow.
+    if s > 1e-280 && s < 1e280 { s.sqrt() } else { a.re.hypot(a.im) }
+}
 pub fn Complex.abs2(a: Complex) -> f64 { a.re * a.re + a.im * a.im }
 pub fn Complex.angle(a: Complex) -> f64 { a.im.atan2(a.re) }
 
