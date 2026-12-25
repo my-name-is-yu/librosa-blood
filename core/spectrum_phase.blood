@@ -49,6 +49,7 @@ pub fn phase_vocoder(
         if !(t >= 0.0 && t < n.to_f64()) { fail spectrum_bad("t_out values must be in the range [0, $n)") }
     }
     if t_out.is_empty() { fail spectrum_bad("there are no output frames") }
+    if kind is .Linear && n > 1 { return spectrum_vocoder_linear(d, t_out) }
     let mag = librosa.util.interp1d([k.to_f64() for k in 0..n], d.abs(), Array.from_slice(t_out), .{
         kind
         fill_value: .Extrapolate
@@ -58,15 +59,48 @@ pub fn phase_vocoder(
     let phase = Array.zeros(mag.shape.clone())
     let first = [t.to_u64() for t in t_out]
     for r in 0..phase.len() / m {
-        let row = d.row(r)
-        let ph = [z.angle() for z in row]
-        let sum = ph[first[0]]
-        for j in 0..m {
-            phase.data[r * m + j] = sum
-            sum += ph[std.num.min(first[j] + 1, n - 1)] - ph[first[j]]
-        }
+        let ph = Vec.filled<f64>(n, 0.0)
+        librosa.simd.angle(d.row(r), mut ph)
+        spectrum_advance(ph, first, mut phase.data.slice_mut(r * m, (r + 1) * m))
     }
     librosa.util.phasor(phase, .Some(move mag))?
+}
+
+/// The phase of each output frame, which grows from one to the next as it does after the input frame `first[j]`.
+priv fn spectrum_advance(ph: [f64], first: [u64], mut out: [f64]) {
+    let last = ph.len() - 1
+    let sum = ph[first[0]]
+    for j in 0..out.len() {
+        out[j] = sum
+        sum += ph[std.num.min(first[j] + 1, last)] - ph[first[j]]
+    }
+}
+
+/// `phase_vocoder` with linear interpolation, one row at a time so that everything stays in the cache.
+priv fn spectrum_vocoder_linear(d: CArray, t_out: [f64]) -> CArray {
+    let (n, m) = (d.cols(), t_out.len())
+    let first = [t.to_u64() for t in t_out]
+    // Past the last frame the line through the last two is continued.
+    let left = [std.num.min(k, n - 2) for k in first]
+    let slope = [t_out[j] - left[j].to_f64() for j in 0..m]
+    let shape = d.shape.clone()
+    shape[shape.len() - 1] = m
+    let out: Vec<Complex> = Vec.with_capacity(shape_size(shape))
+    let (mag, ph) = (Vec.filled<f64>(n, 0.0), Vec.filled<f64>(n, 0.0))
+    let (level, phase, row) = (Vec.filled<f64>(m, 0.0), Vec.filled<f64>(m, 0.0), Vec.filled<Complex>(m, COMPLEX_ZERO))
+    for r in 0..d.len() / n {
+        librosa.simd.abs(d.row(r), mut mag)
+        librosa.simd.angle(d.row(r), mut ph)
+        for j in 0..m {
+            let (lo, hi, k) = (mag[left[j]], mag[left[j] + 1], slope[j])
+            // Frames that are hit exactly do not depend on their neighbours, which may be infinite.
+            level[j] = if k == 0.0 { lo } else if k == 1.0 { hi } else { lo + k * (hi - lo) }
+        }
+        spectrum_advance(ph, first, mut phase)
+        librosa.simd.polar(level, phase, mut row)
+        out.append_copy(row)
+    }
+    CArray.new(move shape, move out)
 }
 
 priv fn spectrum_vocoder_times(times: VocoderTimes, n: u64) -> Vec<f64> fails { Error } {

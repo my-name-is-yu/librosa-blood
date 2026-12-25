@@ -105,11 +105,12 @@ pub fn abs2(x: librosa.CArray) -> librosa.Array { x.abs2() }
 pub fn phasor(
     angles: librosa.Array, mag: Option<librosa.Array> = .None
 ) -> librosa.CArray fails { librosa.Error } {
-    let out: Vec<librosa.Complex> = Vec.with_capacity(angles.len())
-    for a in angles.data {
-        let (s, c) = a.sin_cos()
-        out.push(librosa.Complex.new(c, s))
+    let out = Vec.filled<librosa.Complex>(angles.len(), librosa.COMPLEX_ZERO)
+    if mag is .Some(m) && m.shape == angles.shape {
+        librosa.simd.polar(m.data, angles.data, mut out)
+        return librosa.CArray.new(angles.shape.clone(), move out)
     }
+    librosa.simd.polar(Vec.filled<f64>(angles.len(), 1.0), angles.data, mut out)
     if mag is .Some(m) {
         if broadcast_shape(angles.shape, m.shape) != .Some(angles.shape.clone()) {
             fail util_bad("mag does not broadcast to the shape of angles")
