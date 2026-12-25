@@ -11,7 +11,7 @@ pub struct FindFilesOptions {
     pub offset: i64 = 0,
 }
 
-const AUDIO_EXTENSIONS: [str; 7] = ["aac", "au", "flac", "m4a", "mp3", "ogg", "wav"]
+priv const AUDIO_EXTENSIONS: [str; 7] = ["aac", "au", "flac", "m4a", "mp3", "ogg", "wav"]
 
 /// The files under `directory` with the given extensions, sorted by path. Hidden files are left
 /// out, symbolic links to directories are not followed, and unreadable directories count as empty.

@@ -28,7 +28,7 @@ priv fn axis_resized(shape: [u64], k: u64, n: u64) -> Vec<u64> {
 }
 
 /// The index that `axis_select` replaces with its fill value.
-const AXIS_FILL: u64 = std.u64.MAX
+priv const AXIS_FILL: u64 = std.u64.MAX
 
 /// Positions `index` along the lanes, with `AXIS_FILL` standing for `fill`.
 priv fn axis_select<T: std.Copy>(data: [T], l: Lanes, index: [u64], fill: T) -> Vec<T> {

@@ -61,7 +61,7 @@ priv fn match_partition(keys: [f64], mut r: [u64], low: u64, high: u64) -> u64 {
     i
 }
 
-const MATCH_EMPTY: u64 = std.u64.MAX
+priv const MATCH_EMPTY: u64 = std.u64.MAX
 
 /// Puts `x` in the slot numba's hash table would use.
 priv fn match_insert(mut table: [u64], x: u64) {
