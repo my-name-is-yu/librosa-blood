@@ -8,8 +8,13 @@ priv const STRIP: u64 = 12
 /// Strips that `sweep` handles together, so that they stay in the second-level cache between its two products.
 priv const SWEEP_STRIPS: u64 = 8
 /// Parts of a strip that `rows_times` and `cols_times` combine with all components at a time, for the first-level cache.
+/// `rows_times` takes fewer when it reads ahead.
 priv const ROWS_PARTS: u64 = 11
+priv const AHEAD_PARTS: u64 = 5
 priv const COLS_PARTS: u64 = 3
+/// Elements of a part in one cache line, and the lines of a part.
+priv const LINE: u64 = 8
+priv const PART_LINES: u64 = 18
 
 /// `STRIP x STRIP` elements. They start at a cache line, which spares half of all vector loads from crossing two.
 @align(64)
@@ -173,15 +178,27 @@ priv fn unspread(kk: u64, strips: u64, s: u64, from: [Part], mut lanes: [f64]) {
 }
 
 /// `out = x[first..end] @ h.T` as lanes, for some strips of `x` and the panels `h` of `k` components.
+///
+/// The data comes from memory here, and waiting for it takes a fifth of the time when all components are combined with a
+/// block at once. With many components, the work on one block therefore loads the next one, line by line and in order,
+/// which the processor recognises and runs ahead of.
 priv fn rows_times(x: Strips, first: u64, end: u64, k: u64, h: [Part], mut out: [f64]) {
     for v in mut out { v = 0.0 }
     let kk = pad_components(k)
+    // With one line for each part of a block, that many groups of four components get through all of them.
+    let ahead = kk / 4 >= PART_LINES
+    let most = if ahead { AHEAD_PARTS } else { ROWS_PARTS }
+    let data = x.data.view_of()
+    let seen: u64 = 0
     let from: u64 = 0
     while from < x.wide {
-        let to = std.num.min(from + ROWS_PARTS, x.wide)
+        let to = std.num.min(from + most, x.wide)
         for s in first..end {
-            let strip = x.data.view_of()[s * x.wide + from..s * x.wide + to]
-            let (left, panel): (u64, u64) = (0, 0)
+            let strip = data[s * x.wide + from..s * x.wide + to]
+            let next = if !ahead { data[..0] }
+                else if s + 1 < end { data[(s + 1) * x.wide + from..(s + 1) * x.wide + to] }
+                else { data[first * x.wide + to..first * x.wide + std.num.min(to + most, x.wide)] }
+            let (left, panel, line): (u64, u64, u64) = (0, 0, 0)
             while left < kk {
                 let width = panel_width(kk - left)
                 let other = h[panel * x.wide + from..panel * x.wide + to]
@@ -196,7 +213,12 @@ priv fn rows_times(x: Strips, first: u64, end: u64, k: u64, h: [Part], mut out: 
                         }
                         c += 3
                     } else {
-                        if width == 12 { rows_of_4(other, 12, c - left, strip, mut out[at..at + 48]) } else {
+                        if line < next.len() * PART_LINES {
+                            seen ^= if width == 12 { rows_of_4_ahead(other, 12, c - left, strip, next, line, mut out[at..at + 48]) } else {
+                                rows_of_4_ahead(other, 8, c - left, strip, next, line, mut out[at..at + 48])
+                            }
+                            line += strip.len()
+                        } else if width == 12 { rows_of_4(other, 12, c - left, strip, mut out[at..at + 48]) } else {
                             rows_of_4(other, 8, c - left, strip, mut out[at..at + 48])
                         }
                         c += 4
@@ -208,6 +230,8 @@ priv fn rows_times(x: Strips, first: u64, end: u64, k: u64, h: [Part], mut out: 
         }
         from = to
     }
+    // The loads must not look useless.
+    let _ = seen.black_box()
 }
 
 /// `out += w.T @ x[first..end]` as panels, for some strips of `x` and the panels `w` of their rows.
@@ -318,7 +342,24 @@ priv fn gram_times(kk: u64, gram: [f64], f: [f64], mut out: [f64]) {
 priv fn rows_of_4(h: [Part], width: u64, c: u64, x: [Part], mut out: [f64]) {
     finish_12(parts_product(h, width, c, x), mut out)
 }
-/// The same for the components `c..c + 3`.
+/// The same, and loads one line of `next` from `line` on with each part. Returns something that depends on them.
+@inline(always)
+priv fn rows_of_4_ahead(
+    h: [Part], width: u64, c: u64, x: [Part], next: [Part], line: u64, mut out: [f64]
+) -> u64 {
+    assert h.len() == x.len() && c + 4 <= width
+    let sums = [std.simd.f64x4.splat(0.0); 12]
+    let seen: u64 = 0
+    for p in 0..x.len() {
+        let now = line + p
+        if now / PART_LINES < next.len() { seen ^= next[now / PART_LINES].v[now % PART_LINES * LINE].to_bits() }
+        let u = h[p].v[c..c + 11 * width + 4]
+        for i in 0..STRIP { step_12(u, i * width, 1, x[p].v, 12 * i, mut sums) }
+    }
+    finish_12(sums, mut out)
+    seen
+}
+/// Like `rows_of_4` for the components `c..c + 3`.
 @inline(always)
 priv fn rows_of_3(h: [Part], width: u64, c: u64, x: [Part], mut out: [f64]) {
     assert h.len() == x.len() && c + 3 <= width && out.len() == 36
