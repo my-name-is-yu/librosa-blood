@@ -1,0 +1,191 @@
+namespace librosa.tests
+
+test "spectral statistics match librosa" {
+    provide { std.sys.Host } {
+        let y = feature_fix("y")?
+        let left = librosa.Array.from_slice(y.row(0))
+        let sr = FEATURE_SR
+        let r = librosa.feature.spectral_centroid(.Audio(y), .{ sr, n_fft: 256, hop_length: 300 })?
+        assert feature_diff(r, "centroid")? == ""
+        assert feature_diff(librosa.feature.spectral_centroid(.Audio(left))?, "centroid_default")? == ""
+        r = librosa.feature.spectral_bandwidth(.Audio(y), .{ sr, n_fft: 256, hop_length: 300 })?
+        assert feature_diff(r, "bandwidth")? == ""
+        assert feature_diff(librosa.feature.spectral_bandwidth(.Audio(left))?, "bandwidth_default")? == ""
+        r = librosa.feature.spectral_rolloff(.Audio(y), .{ sr, n_fft: 256, hop_length: 300 })?
+        assert feature_diff(r, "rolloff")? == ""
+        assert feature_diff(librosa.feature.spectral_rolloff(.Audio(left))?, "rolloff_default")? == ""
+        r = librosa.feature.spectral_flatness(.Audio(y), .{ n_fft: 256, hop_length: 300 })?
+        assert feature_diff(r, "flatness")? == ""
+        assert feature_diff(librosa.feature.spectral_flatness(.Audio(left))?, "flatness_default")? == ""
+        r = librosa.feature.spectral_contrast(.Audio(y), .{ sr, n_fft: 256, hop_length: 300, fmin: 100.0, n_bands: 5 })?
+        assert feature_diff(r, "contrast")? == ""
+        assert feature_diff(librosa.feature.spectral_contrast(.Audio(left))?, "contrast_default")? == ""
+        r = librosa.feature.poly_features(.Audio(y), .{ sr, n_fft: 256, hop_length: 300 })?
+        assert feature_diff(r, "poly")? == ""
+        assert feature_diff(librosa.feature.poly_features(.Audio(left))?, "poly_default")? == ""
+    }
+}
+
+test "spectral statistics pass the framing on" {
+    provide { std.sys.Host } {
+        let y = feature_fix("y")?
+        let sr = FEATURE_SR
+        let (n_fft, hop_length, win_length, center) = (201u64, 350u64, Option.Some(150u64), false)
+        let r = librosa.feature.spectral_centroid(.Audio(y), .{ sr, n_fft, hop_length, win_length, window: .Hamming, center })?
+        assert feature_diff(r, "centroid_odd")? == ""
+        r = librosa.feature.spectral_bandwidth(.Audio(y), .{ sr, n_fft, hop_length, win_length, window: .Hamming, center })?
+        assert feature_diff(r, "bandwidth_odd")? == ""
+        r = librosa.feature.spectral_rolloff(.Audio(y), .{ sr, n_fft, hop_length, win_length, window: .Hamming, center })?
+        assert feature_diff(r, "rolloff_odd")? == ""
+        r = librosa.feature.spectral_flatness(.Audio(y), .{ n_fft, hop_length, win_length, window: .Hamming, center })?
+        assert feature_diff(r, "flatness_odd")? == ""
+        r = librosa.feature.spectral_contrast(.Audio(y), .{
+            sr, n_fft, hop_length, win_length, window: .Hamming, center, fmin: 100.0, n_bands: 5
+        })?
+        assert feature_diff(r, "contrast_odd")? == ""
+        r = librosa.feature.poly_features(.Audio(y), .{ sr, n_fft, hop_length, win_length, window: .Hamming, center, order: 2 })?
+        assert feature_diff(r, "poly_odd")? == ""
+    }
+}
+
+test "spectral statistics take frequencies" {
+    provide { std.sys.Host } {
+        let (s, freqs) = (feature_fix("S")?, feature_fix("freqs")?)
+        let freq = Option.Some(freqs.clone())
+        let one = Option.Some(freqs.batch(0))
+        let r = librosa.feature.spectral_centroid(.Spectrogram(s), .{ freq: freq.clone() })?
+        assert feature_diff(r, "centroid_freqs")? == ""
+        r = librosa.feature.spectral_centroid(.Spectrogram(s), .{ freq: one.clone() })?
+        assert feature_diff(r, "centroid_freq2")? == ""
+        r = librosa.feature.spectral_bandwidth(.Spectrogram(s), .{ freq: freq.clone(), p: 3.0, norm: false })?
+        assert feature_diff(r, "bandwidth_freqs")? == ""
+        let centroid = Option.Some(librosa.Array.filled([2, 1, s.cols()], 700.0))
+        r = librosa.feature.spectral_bandwidth(.Spectrogram(s), .{ sr: FEATURE_SR, p: 1.5, centroid: move centroid })?
+        assert feature_diff(r, "bandwidth_given")? == ""
+        r = librosa.feature.spectral_rolloff(.Spectrogram(s), .{ freq: freq.clone(), roll_percent: 0.2 })?
+        assert feature_diff(r, "rolloff_freqs")? == ""
+        r = librosa.feature.poly_features(.Spectrogram(s), .{ freq: freq.clone(), order: 3 })?
+        assert feature_diff(r, "poly_freqs", 1e-8, 1e-11)? == ""
+        r = librosa.feature.poly_features(.Spectrogram(s), .{ freq: one.clone(), order: 0 })?
+        assert feature_diff(r, "poly_freq2")? == ""
+        r = librosa.feature.spectral_contrast(.Spectrogram(s), .{
+            sr: FEATURE_SR, freq: .Some(feature_fix("f1")?), fmin: 300.0, n_bands: 3
+        })?
+        assert feature_diff(r, "contrast_freq")? == ""
+        let sorted = feature_fix("f1")?
+        sorted.data.sort()
+        r = librosa.feature.spectral_contrast(.Spectrogram(s), .{
+            sr: FEATURE_SR, freq: .Some(move sorted), fmin: 125.0, n_bands: 4, linear: true
+        })?
+        assert feature_diff(r, "contrast_wrap")? == ""
+    }
+}
+
+test "spectral options and unusual spectrograms match librosa" {
+    provide { std.sys.Host } {
+        let s = feature_fix("S")?
+        let sr = FEATURE_SR
+        let r = librosa.feature.spectral_flatness(.Spectrogram(s), .{ power: 0.7, amin: 0.3 })?
+        assert feature_diff(r, "flatness_power")? == ""
+        r = librosa.feature.spectral_contrast(.Spectrogram(s), .{ sr, n_bands: 3, quantile: 0.3, ref: .Max, top_db: .Some(10.0) })?
+        assert feature_diff(r, "contrast_db")? == ""
+        r = librosa.feature.spectral_contrast(.Spectrogram(s), .{ sr, n_bands: 3, quantile: 0.7, linear: true })?
+        assert feature_diff(r, "contrast_linear")? == ""
+        let cols = s.cols()
+        for k in 0..129 {
+            s.data[k * cols + 2] = 0.0
+            s.data[(129 + k) * cols + 3] = std.f64.NAN
+        }
+        s.data[(129 + 5) * cols + 4] = std.f64.INFINITY
+        r = librosa.feature.spectral_rolloff(.Spectrogram(s), .{ sr })?
+        assert feature_diff(r, "rolloff_nonfinite")? == ""
+        r = librosa.feature.spectral_flatness(.Spectrogram(s))?
+        assert feature_diff(r, "flatness_nonfinite")? == ""
+        r = librosa.feature.spectral_contrast(.Spectrogram(s), .{ sr, n_bands: 3, top_db: .None })?
+        assert feature_diff(r, "contrast_nonfinite")? == ""
+    }
+}
+
+test "rms and zero_crossing_rate match librosa" {
+    provide { std.sys.Host } {
+        let (y, s) = (feature_fix("y")?, feature_fix("S")?)
+        let left = librosa.Array.from_slice(y.row(0))
+        let r = librosa.feature.rms(.Audio(y), .{ frame_length: 200, hop_length: 300 })?
+        assert feature_diff(r, "rms")? == ""
+        r = librosa.feature.rms(.Audio(y), .{ frame_length: 201, hop_length: 310, pad_mode: .Reflect })?
+        assert feature_diff(r, "rms_reflect")? == ""
+        r = librosa.feature.rms(.Audio(y), .{ frame_length: 400, hop_length: 310, pad_mode: .Median })?
+        assert feature_diff(r, "rms_median")? == ""
+        r = librosa.feature.rms(.Audio(y), .{ frame_length: 201, hop_length: 300, center: false })?
+        assert feature_diff(r, "rms_left")? == ""
+        assert feature_diff(librosa.feature.rms(.Audio(left))?, "rms_default")? == ""
+        assert feature_diff(librosa.feature.rms(.Spectrogram(s), .{ frame_length: 256 })?, "rms_S")? == ""
+        assert feature_diff(librosa.feature.rms(.Spectrogram(s), .{ frame_length: 257 })?, "rms_Sodd")? == ""
+
+        r = librosa.feature.zero_crossing_rate(y, .{ frame_length: 200, hop_length: 300 })?
+        assert feature_diff(r, "zcr")? == ""
+        r = librosa.feature.zero_crossing_rate(y, .{
+            frame_length: 201, hop_length: 310, center: false, pad: true, zero_pos: false, threshold: 0.2, ref_magnitude: .Max
+        })?
+        assert feature_diff(r, "zcr_left")? == ""
+        r = librosa.feature.zero_crossing_rate(y, .{
+            frame_length: 201, hop_length: 310, threshold: 0.4, ref_magnitude: .Median
+        })?
+        assert feature_diff(r, "zcr_median")? == ""
+        assert feature_diff(librosa.feature.zero_crossing_rate(left)?, "zcr_default")? == ""
+    }
+}
+
+test "spectral features refuse bad arguments" {
+    let s = librosa.Array.filled([129, 3], 1.0)
+    let y = librosa.Array.filled([500], 1.0)
+    let negative = librosa.Array.filled([129, 3], -1.0)
+    assert is_parameter_error(try librosa.feature.spectral_centroid(.Spectrogram(negative)))
+    assert is_parameter_error(try librosa.feature.spectral_bandwidth(.Spectrogram(negative)))
+    assert is_parameter_error(try librosa.feature.spectral_rolloff(.Spectrogram(negative)))
+    assert is_parameter_error(try librosa.feature.spectral_flatness(.Spectrogram(negative)))
+    let shapes: Vec<Vec<u64>> = [[129], [0, 3], [1, 3]]
+    for shape in shapes {
+        let x = librosa.Array.zeros(shape.clone())
+        assert is_parameter_error(try librosa.feature.spectral_centroid(.Spectrogram(x)))
+        assert is_parameter_error(try librosa.feature.spectral_contrast(.Spectrogram(x)))
+        assert is_parameter_error(try librosa.feature.poly_features(.Spectrogram(x)))
+        assert is_parameter_error(try librosa.feature.rms(.Spectrogram(x)))
+    }
+    let short = Option.Some(librosa.Array.zeros([128]))
+    assert is_parameter_error(try librosa.feature.spectral_centroid(.Spectrogram(s), .{ freq: short.clone() }))
+    assert is_parameter_error(try librosa.feature.spectral_contrast(.Spectrogram(s), .{ freq: short.clone() }))
+    assert is_parameter_error(try librosa.feature.poly_features(.Spectrogram(s), .{ freq: short.clone() }))
+    let nan = Option.Some(librosa.Array.filled([129], std.f64.NAN))
+    assert is_parameter_error(try librosa.feature.poly_features(.Spectrogram(s), .{ freq: nan.clone() }))
+    assert is_parameter_error(try librosa.feature.poly_features(.Spectrogram(s), .{ sr: std.f64.INFINITY }))
+    assert is_parameter_error(try librosa.feature.poly_features(.Spectrogram(s), .{ order: std.u64.MAX }))
+    assert is_parameter_error(try librosa.feature.spectral_bandwidth(.Spectrogram(s), .{ p: 0.0 }))
+    assert is_parameter_error(try librosa.feature.spectral_flatness(.Spectrogram(s), .{ amin: 0.0 }))
+    for q in [0.0f64, 1.0, -1.0, std.f64.NAN] {
+        assert is_parameter_error(try librosa.feature.spectral_contrast(.Spectrogram(s), .{ quantile: q }))
+        assert is_parameter_error(try librosa.feature.spectral_rolloff(.Spectrogram(s), .{ roll_percent: q }))
+    }
+    for fmin in [0.0f64, -200.0, 11025.0, std.f64.NAN, std.f64.INFINITY] {
+        assert is_parameter_error(try librosa.feature.spectral_contrast(.Spectrogram(s), .{ fmin }))
+    }
+    for n_bands in [0u64, 7, std.u64.MAX] {
+        assert is_parameter_error(try librosa.feature.spectral_contrast(.Spectrogram(s), .{ n_bands }))
+    }
+    for sr in [0.0f64, std.f64.NAN, std.f64.INFINITY] {
+        assert is_parameter_error(try librosa.feature.spectral_contrast(.Spectrogram(s), .{ sr }))
+    }
+    // No frequency between fmin and 2 * fmin.
+    assert is_parameter_error(try librosa.feature.spectral_contrast(.Spectrogram(s), .{ fmin: 20.0 }))
+    assert is_parameter_error(try librosa.feature.rms(.Spectrogram(s)))
+    for n in [0u64, 1 << 60, std.u64.MAX] {
+        assert is_parameter_error(try librosa.feature.rms(.Audio(y), .{ frame_length: n }))
+        assert is_parameter_error(try librosa.feature.zero_crossing_rate(y, .{ frame_length: n }))
+    }
+    assert is_parameter_error(try librosa.feature.rms(.Audio(y), .{ hop_length: 0 }))
+    assert is_parameter_error(try librosa.feature.rms(.Audio(y), .{ center: false }))
+    let gap = librosa.Array.filled([500], std.f64.NAN)
+    assert is_parameter_error(try librosa.feature.rms(.Audio(gap)))
+    assert is_parameter_error(try librosa.feature.zero_crossing_rate(gap))
+    assert is_parameter_error(try librosa.feature.zero_crossing_rate(librosa.Array.zeros([0])))
+}
