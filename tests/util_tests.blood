@@ -567,3 +567,24 @@ test "median agrees with sorting" {
         }
     }
 }
+
+test "util Csr.matmul matches a dense product" {
+    let rng = std.rand.seeded(3)
+    for (rows, cols, n, keep) in [(5u64, 9u64, 1u64, 0.4f64), (7, 11, 6, 0.9), (13, 10, 300, 1.0), (6, 40, 131, 0.1)] {
+        let a = librosa.Array.zeros([rows, cols])
+        for v in mut a.data { if rng.unit() < keep { v = rng.normal() } }
+        let x = librosa.Array.zeros([cols, n])
+        for v in mut x.data { v = rng.normal() }
+        let got = librosa.util.Csr.from_dense(a)?.matmul(x)?
+        for r in 0..rows {
+            for t in 0..n {
+                let (sum, size): (f64, f64) = (0.0, 0.0)
+                for c in 0..cols {
+                    sum += a.at(r, c) * x.at(c, t)
+                    size += (a.at(r, c) * x.at(c, t)).abs()
+                }
+                assert (got.at(r, t) - sum).abs() <= 8.0 * std.f64.EPSILON * size
+            }
+        }
+    }
+}

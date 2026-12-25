@@ -680,3 +680,19 @@ test "iirt bands peak at the clicks" {
         assert librosa.iirt(librosa.Array.zeros([22050]), .{ win_length: 512 * k, hop_length: .Some(512) })?.cols() == 44
     }
 }
+
+test "spectrogram equals the magnitudes of stft exactly" {
+    let rng = std.rand.seeded(4)
+    // Squares overflow, lose precision or vanish at some of these scales; the middle of the signal is silent.
+    for scale in [1.0f64, 1e-150, 1e-170, 1e-300, 5e-324, 1e150, 1e160, 1e300] {
+        let y = librosa.Array.zeros([2, 700])
+        for i in 0..y.len() { if i % 700 < 250 || i % 700 > 450 { y.data[i] = scale * rng.normal() } }
+        let d = librosa.stft(y, .{ n_fft: 64, hop_length: .Some(20) })?
+        for power in [1.0f64, 2.0, 0.5] {
+            let s = librosa.spectrogram(.Audio(y), .{ n_fft: .Some(64), hop_length: .Some(20), power })?.s
+            let want = if power == 2.0 { d.abs2() } else { d.abs() }
+            assert s.shape == want.shape
+            for i in 0..s.len() { assert s.data[i] == if power == 0.5 { want.data[i].pow(0.5) } else { want.data[i] } }
+        }
+    }
+}

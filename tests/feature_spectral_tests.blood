@@ -193,3 +193,33 @@ test "spectral features refuse bad arguments" {
     assert is_parameter_error(try librosa.feature.zero_crossing_rate(gap))
     assert is_parameter_error(try librosa.feature.zero_crossing_rate(librosa.Array.zeros([0])))
 }
+
+test "spectral_contrast finds the same extremes as sorting" {
+    let rng = std.rand.seeded(5)
+    let freq = librosa.Array.from_vec([i.to_f64() for i in 0..40u64])
+    for cols in [1u64, 4, 67, 130] {
+        let s = librosa.Array.zeros([40, cols])
+        // Rounding makes ties, and there are infinities and zeros.
+        for v in mut s.data { v = (4.0 * rng.normal()).abs().floor() / 8.0 + 0.001 * (rng.unit() * 3.0).floor() }
+        s.data[cols / 2] = std.f64.INFINITY
+        for quantile in [0.02f64, 0.1, 0.45] {
+            let got = librosa.feature.spectral_contrast(.Spectrogram(s), .{
+                sr: 100.0, freq: .Some(freq.clone()), fmin: 10.0, n_bands: 1, quantile, linear: true
+            })?
+            // The bands take in bins 0 to 10, less the last one, and 9 to 39.
+            for (k, from, to, size) in [(0u64, 0u64, 10u64, 11.0f64), (1, 9, 40, 31.0)] {
+                let n = std.num.max((quantile * size).round_ties_even().to_u64(), 1)
+                for t in 0..cols {
+                    let xs: Vec<f64> = [s.at(i, t) for i in from..to]
+                    xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                    let (low, high): (f64, f64) = (0.0, 0.0)
+                    for i in 0..n {
+                        low += xs[i]
+                        high += xs[xs.len() - n + i]
+                    }
+                    assert got.at(k, t) == high / n.to_f64() - low / n.to_f64()
+                }
+            }
+        }
+    }
+}

@@ -213,19 +213,19 @@ priv fn sparse_add(mut ys: [f64], v: f64, xs: [f64]) {
 /// Adds `v[0] * a + v[1] * b + v[2] * c + v[3] * d` to `ys`.
 priv fn sparse_add4(mut ys: [f64], v: [f64; 4], a: [f64], b: [f64], c: [f64], d: [f64]) {
     let n = ys.len()
-    let (a, b, c, d) = (a[..n], b[..n], c[..n], d[..n])
+    let (p, q, r, s) = (a[..n], b[..n], c[..n], d[..n])
     let (va, vb) = (std.simd.f64x4.splat(v[0]), std.simd.f64x4.splat(v[1]))
     let (vc, vd) = (std.simd.f64x4.splat(v[2]), std.simd.f64x4.splat(v[3]))
     let j: u64 = 0
     while j + 4 <= n {
-        let y = std.simd.f64x4.fma(va, std.simd.f64x4.load_slice(a, j), std.simd.f64x4.load_slice(ys, j))
-        y = std.simd.f64x4.fma(vb, std.simd.f64x4.load_slice(b, j), y)
-        y = std.simd.f64x4.fma(vc, std.simd.f64x4.load_slice(c, j), y)
-        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vd, std.simd.f64x4.load_slice(d, j), y), mut ys, j)
+        let y = std.simd.f64x4.fma(va, std.simd.f64x4.load_slice(p, j), std.simd.f64x4.load_slice(ys, j))
+        y = std.simd.f64x4.fma(vb, std.simd.f64x4.load_slice(q, j), y)
+        y = std.simd.f64x4.fma(vc, std.simd.f64x4.load_slice(r, j), y)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(vd, std.simd.f64x4.load_slice(s, j), y), mut ys, j)
         j += 4
     }
     while j < n {
-        ys[j] = ys[j] + v[0] * a[j] + v[1] * b[j] + v[2] * c[j] + v[3] * d[j]
+        ys[j] = ys[j] + v[0] * p[j] + v[1] * q[j] + v[2] * r[j] + v[3] * s[j]
         j += 1
     }
 }
