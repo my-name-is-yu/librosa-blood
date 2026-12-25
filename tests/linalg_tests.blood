@@ -1,0 +1,394 @@
+namespace librosa.linalg.tests
+
+priv fn load(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } { librosa.testkit.real("linalg/$name")? }
+priv fn vec(move xs: Vec<f64>) -> librosa.Array { librosa.Array.from_vec(move xs) }
+priv fn same(a: librosa.Array, b: librosa.Array) -> str { librosa.testkit.diff(a, b) }
+priv fn scale_columns(a: librosa.Array, k: [f64]) -> librosa.Array {
+    let out = a.clone()
+    for i in 0..a.rows() { for j in 0..k.len() { out.data[i * k.len() + j] *= k[j] } }
+    out
+}
+/// `|a.T @ a - I|` stays at rounding level.
+priv fn orthonormal(a: librosa.Array) -> str fails { librosa.Error } {
+    librosa.testkit.diff(librosa.linalg.gram(a)?, librosa.linalg.eye(a.cols()), 0.0, 1e-12)
+}
+
+test "products match numpy" {
+    provide { std.sys.Host } {
+        let a = load("prod_a")?
+        let b = load("prod_b")?
+        assert same(librosa.linalg.matmul(a, b)?, load("prod_ab")?) == ""
+        assert same(librosa.linalg.matmul_tn(a.transpose(), b)?, load("prod_ab")?) == ""
+        assert same(librosa.linalg.gram(a)?, load("prod_ata")?) == ""
+        let col = [b.at(i, 3) for i in 0..7]
+        let want = load("prod_ab")?
+        assert same(vec(librosa.linalg.matvec(a, col)?), vec([want.at(i, 3) for i in 0..9])) == ""
+        assert (try librosa.linalg.matmul(b, a)).is_err()
+        assert (try librosa.linalg.matvec(a, [1.0])).is_err()
+        assert (librosa.linalg.norm([3e200, 4e200]) / 5e200 - 1.0).abs() < 1e-15
+        assert librosa.linalg.norm([]) == 0.0
+    }
+}
+
+test "solvers match numpy and scipy" {
+    provide { std.sys.Host } {
+        let a = load("solve_a")?
+        let b = load("solve_b")?
+        assert same(librosa.linalg.solve(a, b)?, load("solve_x")?) == ""
+        let first = [b.at(i, 0) for i in 0..12]
+        assert same(librosa.linalg.solve(a, vec(first.clone()))?, load("solve_x1")?) == ""
+        assert same(librosa.linalg.inv(a)?, load("solve_inv")?) == ""
+        let l = librosa.linalg.cholesky(load("spd")?)?
+        assert same(l, load("spd_chol")?) == ""
+        assert same(vec(librosa.linalg.cho_solve(l, first)?), load("spd_x")?) == ""
+        let x = librosa.linalg.solve_toeplitz(load("toep_c")?.data, load("toep_r")?.data, load("toep_b")?.data)?
+        assert same(vec(move x), load("toep_x")?) == ""
+        let (filter, err) = librosa.linalg.levinson(load("lev_r")?.data, 8)?
+        assert same(vec(move filter), load("lev_a")?) == ""
+        assert same(vec([err]), load("lev_err")?) == ""
+    }
+}
+
+test "solvers refuse singular and misshapen input" {
+    let ones = librosa.Array.filled([3, 3], 1.0)
+    assert (try librosa.linalg.solve(ones, vec([1.0, 2.0, 3.0]))).is_err()
+    assert (try librosa.linalg.solve(librosa.linalg.eye(3), vec([1.0]))).is_err()
+    assert (try librosa.linalg.inv(librosa.Array.zeros([2, 3]))).is_err()
+    let indefinite = librosa.Array.new([2, 2], [1.0, 2.0, 2.0, 1.0])
+    assert (try librosa.linalg.cholesky(indefinite)).is_err()
+    assert (try librosa.linalg.solve_toeplitz([0.0, 1.0], [0.0, 1.0], [1.0, 1.0])).is_err()
+    assert (try librosa.linalg.levinson([1.0], 1)).is_err()
+}
+
+const SVD_CASES: [str; 4] = ["tall", "wide", "low", "graded"]
+
+test "svd reconstructs with orthonormal factors and numpy's singular values" {
+    provide { std.sys.Host } {
+        for name in SVD_CASES {
+            let a = load("svd_$name")?
+            let d = librosa.linalg.svd(a)?
+            assert librosa.testkit.diff(vec(d.s.clone()), load("svd_${name}_s")?, 1e-10, 1e-13) == ""
+            assert orthonormal(d.u)? == ""
+            assert orthonormal(d.vt.transpose())? == ""
+            let back = librosa.linalg.matmul(scale_columns(d.u, d.s), d.vt)?
+            assert librosa.testkit.diff(back, a, 0.0, 1e-12) == ""
+        }
+        let zero = librosa.linalg.svd(librosa.Array.zeros([4, 3]))?
+        assert zero.s == [0.0, 0.0, 0.0]
+        assert orthonormal(zero.u)? == ""
+        assert orthonormal(zero.vt)? == ""
+        assert (try librosa.linalg.svd(librosa.Array.filled([2, 2], std.f64.NAN))).is_err()
+    }
+}
+
+test "qr factors tall and wide matrices" {
+    provide { std.sys.Host } {
+        for name in SVD_CASES {
+            let a = load("svd_$name")?
+            let (q, r) = librosa.linalg.qr(a)?
+            assert orthonormal(q)? == ""
+            assert librosa.testkit.diff(librosa.linalg.matmul(q, r)?, a, 0.0, 1e-12) == ""
+            for i in 1..r.rows() { for j in 0..i { assert r.at(i, j) == 0.0 } }
+        }
+    }
+}
+
+test "pinv and lstsq match numpy" {
+    provide { std.sys.Host } {
+        for name in SVD_CASES {
+            let a = load("svd_$name")?
+            // The graded matrix has condition number 1e7, which amplifies rounding.
+            let rtol = if name == "graded" { 1e-6 } else { 1e-9 }
+            assert librosa.testkit.diff(librosa.linalg.pinv(a)?, load("pinv_$name")?, rtol) == ""
+            let f = librosa.linalg.lstsq(a, load("lstsq_${name}_b")?)?
+            assert librosa.testkit.diff(f.x, load("lstsq_${name}_x")?, rtol) == ""
+            assert same(vec(f.residuals.clone()), load("lstsq_${name}_res")?) == ""
+            assert f.rank.to_f64() == load("lstsq_${name}_rank")?.data[0]
+        }
+        let a = load("svd_tall")?
+        let both = load("lstsq_tall_b")?
+        let one = librosa.linalg.lstsq(a, vec([both.at(i, 0) for i in 0..30]))?
+        assert one.x.shape == [12]
+        assert (one.x.data[5] - load("lstsq_tall_x")?.at(5, 0)).abs() < 1e-10
+        assert librosa.linalg.lstsq(a, both, .Some(0.5))?.rank < 12
+        assert (try librosa.linalg.lstsq(a, vec([1.0]))).is_err()
+    }
+}
+
+test "polynomial fits match numpy.polyfit and poly_features" {
+    provide { std.sys.Host } {
+        let x = load("poly_x")?.data
+        let y = load("poly_y")?
+        for order in [0u64, 1, 3] {
+            assert librosa.testkit.diff(librosa.linalg.polyfit(x, y, order)?, load("poly_$order")?, 1e-7, 1e-15) == ""
+            let p = librosa.linalg.matmul(librosa.linalg.polyfit_matrix(x, order)?, y)?
+            assert librosa.testkit.diff(p, load("poly_feature_$order")?, 1e-7, 1e-15) == ""
+        }
+        let line = librosa.linalg.polyfit([0.0, 1.0, 2.0], vec([1.0, 3.0, 5.0]), 1)?
+        assert same(line, vec([2.0, 1.0])) == ""
+        assert (try librosa.linalg.polyfit(x, vec([1.0]), 1)).is_err()
+        assert (try librosa.linalg.polyfit([], vec([]), 1)).is_err()
+    }
+}
+
+/// `""` when the columns of `e` are orthonormal eigenvectors of `a` for the values `want`.
+priv fn check_eigen(a: librosa.Array, e: librosa.linalg.Eigh, want: [f64]) -> str fails { librosa.Error } {
+    let values = librosa.testkit.diff(vec(e.values.clone()), vec(want.to_vec()), 1e-10, 1e-11)
+    if values != "" { return values }
+    let turned = orthonormal(e.vectors)?
+    if turned != "" { return turned }
+    librosa.testkit.diff(librosa.linalg.matmul(a, e.vectors)?, scale_columns(e.vectors, e.values), 0.0, 1e-11)
+}
+
+test "eigh gives eigenpairs for dense and block Laplacian matrices" {
+    provide { std.sys.Host } {
+        for name in ["eigh", "lap"] {
+            let a = load("${name}_a")?
+            let w = load("${name}_w")?.data
+            let n = w.len()
+            assert check_eigen(a, librosa.linalg.eigh(a)?, w)? == ""
+            for k in [1u64, 5, n / 2, n - 3] {
+                assert check_eigen(a, librosa.linalg.eigh(a, .Smallest(k))?, w.view_of()[0..k])? == ""
+                assert check_eigen(a, librosa.linalg.eigh(a, .Largest(k))?, w.view_of()[n - k..])? == ""
+            }
+        }
+    }
+}
+
+test "eigh handles degenerate, tiny and invalid input" {
+    let flat = librosa.linalg.eigh(librosa.linalg.eye(6), .Smallest(3))?
+    assert flat.values == [1.0, 1.0, 1.0]
+    assert orthonormal(flat.vectors)? == ""
+    // The complete graph has one zero eigenvalue and eight equal ones.
+    let full = librosa.Array.filled([9, 9], -1.0)
+    for i in 0..9 { full.data[i * 10] = 8.0 }
+    let want = Vec.filled<f64>(9, 9.0)
+    want[0] = 0.0
+    assert check_eigen(full, librosa.linalg.eigh(full)?, want)? == ""
+    assert check_eigen(full, librosa.linalg.eigh(full, .Smallest(4))?, want.view_of()[0..4])? == ""
+    assert librosa.linalg.eigh(librosa.Array.new([1, 1], [-2.5]))?.values == [-2.5]
+    assert librosa.linalg.eigh(librosa.Array.zeros([3, 3]))?.values == [0.0, 0.0, 0.0]
+    assert (try librosa.linalg.eigh(full, .Largest(10))).is_err()
+    assert (try librosa.linalg.eigh(librosa.Array.zeros([2, 3]))).is_err()
+}
+
+priv fn rosen(x: [f64], mut g: [f64]) -> f64 {
+    let f = 0.0
+    for i in 0..g.len() { g[i] = 0.0 }
+    for i in 0..x.len() - 1 {
+        let a = x[i + 1] - x[i] * x[i]
+        f += 100.0 * a * a + (1.0 - x[i]) * (1.0 - x[i])
+        g[i] += -400.0 * a * x[i] - 2.0 * (1.0 - x[i])
+        g[i + 1] += 200.0 * a
+    }
+    f
+}
+
+test "fmin_l_bfgs_b follows scipy's iterates" {
+    provide { std.sys.Host } {
+        let x0 = load("bfgs_x0")?.data
+        let lo = load("bfgs_lo")?.data
+        let hi = load("bfgs_hi")?.data
+        for bounded in 0..2u64 {
+            for (m, its) in [(10u64, 1u64), (10, 3), (10, 8), (3, 12), (2, 15000), (10, 15000)] {
+                let o = librosa.linalg.LbfgsbOptions { m, maxiter: its }
+                let r = if bounded == 1 { librosa.linalg.fmin_l_bfgs_b({ x, mut g => rosen(x, mut g) }, x0, lo, hi, o)? }
+                    else { librosa.linalg.fmin_l_bfgs_b({ x, mut g => rosen(x, mut g) }, x0, [], [], o)? }
+                let got = r.x.clone()
+                got.push(r.f)
+                got.push(r.nit.to_f64())
+                got.push(r.nfev.to_f64())
+                got.push(match r.status { .Converged => 0.0, .LimitReached => 1.0, .Abnormal => 2.0 })
+                assert same(vec(move got), load("bfgs_${bounded}_${m}_$its")?) == ""
+            }
+        }
+        let start = librosa.linalg.fmin_l_bfgs_b({ x, mut g => rosen(x, mut g) }, [1.0, 1.0], [], [], .{})?
+        assert start.nit == 0 && start.nfev == 1 && start.status is .Converged
+        assert (try librosa.linalg.fmin_l_bfgs_b({ x, mut g => rosen(x, mut g) }, x0, hi, lo, .{})).is_err()
+        assert (try librosa.linalg.fmin_l_bfgs_b({ x, mut g => rosen(x, mut g) }, x0, [0.0], [], .{})).is_err()
+    }
+}
+
+test "nnls matches scipy" {
+    provide { std.sys.Host } {
+        for name in ["tall", "wide", "one"] {
+            let a = load("nnls_${name}_a")?
+            let b = load("nnls_${name}_b")?.data
+            let (x, r) = librosa.linalg.nnls(a, b)?
+            assert same(vec(move x), load("nnls_${name}_x")?) == ""
+            assert same(vec([r]), load("nnls_${name}_r")?) == ""
+        }
+        let a = load("nnls_tall_a")?
+        assert (try librosa.linalg.nnls(a, [1.0])).is_err()
+        assert (try librosa.linalg.nnls(a, load("nnls_tall_b")?.data, .Some(1))).is_err()
+        let (none, r) = librosa.linalg.nnls(librosa.Array.new([2, 1], [1.0, 1.0]), [-3.0, -4.0])?
+        assert none == [0.0] && r == 5.0
+    }
+}
+
+test "util.nnls matches librosa for vectors, stacks and options" {
+    provide { std.sys.Host } {
+        let a = load("unnls_a")?
+        let b = load("unnls_b")?
+        assert same(librosa.util.nnls(a, b)?, load("unnls_x")?) == ""
+        let one = b.batch(0)
+        let few = librosa.util.nnls(a, one, .Some(.{ m: 4, maxiter: 3 }))?
+        assert same(few, load("unnls_x3")?) == ""
+        let col = vec([one.at(i, 0) for i in 0..one.rows()])
+        assert same(librosa.util.nnls(a, col)?, load("unnls_x1")?) == ""
+        assert (try librosa.util.nnls(a, a.transpose())).is_err()
+        assert (try librosa.util.nnls(col, col)).is_err()
+    }
+}
+
+test "util.nnls splits long targets into librosa's blocks" {
+    provide { std.sys.Host } {
+        let a = load("blocks_a")?
+        let part = load("blocks_b41")?
+        let b = librosa.Array.new([2, 16400], [part.data[i / 16400 * 41 + i % 16400 % 41] for i in 0..32800])
+        let x = librosa.util.nnls(a, b)?
+        assert x.shape == [2, 16400]
+        let tail = librosa.Array.new([2, 41], [x.data[i / 41 * 16400 + 16359 + i % 41] for i in 0..82])
+        assert librosa.testkit.diff(tail, load("blocks_x41")?) == ""
+    }
+}
+
+priv fn check_nmf(name: str, options: librosa.linalg.NmfOptions) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let r = librosa.linalg.nmf(load("nmf_x")?, 4, options)?
+    let w = librosa.testkit.diff(r.w, load("nmf_${name}_w")?, 1e-6, 1e-7)
+    if w != "" { return w }
+    let h = librosa.testkit.diff(r.h, load("nmf_${name}_h")?, 1e-6, 1e-7)
+    if h != "" { return h }
+    librosa.testkit.diff(vec([r.n_iter.to_f64(), r.reconstruction_err]), load("nmf_${name}_info")?)
+}
+
+test "nmf matches scikit-learn's coordinate descent" {
+    provide { std.sys.Host } {
+        let w = load("nmf_w0")?
+        let h = load("nmf_h0")?
+        assert check_nmf("custom", .{ init: .Custom { w: w.clone(), h: h.clone() } })? == ""
+        assert check_nmf("loose", .{ init: .Custom { w: w.clone(), h: h.clone() }, tol: 1e-2, max_iter: 30 })? == ""
+        let p = librosa.linalg.NmfOptions { init: .Custom { w: move w, h: move h }, alpha_w: 0.01, alpha_h: .Some(0.02), l1_ratio: 0.3 }
+        assert check_nmf("penalty", p)? == ""
+        assert check_nmf("auto", .{ seed: 5 })? == ""
+        assert check_nmf("nndsvd", .{ init: .Nndsvd })? == ""
+        let act = librosa.linalg.nmf_transform(load("nmf_x")?, load("nmf_auto_h")?, .{})?
+        assert librosa.testkit.diff(act, load("nmf_transform")?, 1e-6, 1e-7) == ""
+    }
+}
+
+test "seeded nmf is reproducible and fits" {
+    provide { std.sys.Host } {
+        let x = librosa.linalg.matmul(load("nmf_w0")?, load("nmf_h0")?)?
+        let a = librosa.linalg.nmf(x, 5, .{ init: .Random, seed: 3, tol: 1e-6, max_iter: 2000 })?
+        let b = librosa.linalg.nmf(x, 5, .{ init: .Random, seed: 3, tol: 1e-6, max_iter: 2000 })?
+        assert a.w == b.w && a.h == b.h
+        assert a.w.min() >= 0.0 && a.h.min() >= 0.0
+        let c = librosa.linalg.nmf(x, 5, .{ init: .Nndsvdar, seed: 4, shuffle: true, tol: 1e-6, max_iter: 2000 })?
+        let size = librosa.linalg.norm(x.data)
+        assert a.reconstruction_err < 0.01 * size && c.reconstruction_err < 0.01 * size
+        assert librosa.linalg.nmf(x, 11, .{})?.w.shape == [12, 11]
+    }
+}
+
+test "nmf refuses invalid input" {
+    let x = librosa.Array.filled([3, 4], 1.0)
+    assert (try librosa.linalg.nmf(x, 0, .{})).is_err()
+    assert (try librosa.linalg.nmf(x, 4, .{ init: .Nndsvd })).is_err()
+    assert (try librosa.linalg.nmf(librosa.Array.filled([3, 4], -1.0), 2, .{})).is_err()
+    let w = librosa.Array.zeros([3, 2])
+    let h = librosa.Array.filled([2, 4], 1.0)
+    assert (try librosa.linalg.nmf(x, 2, .{ init: .Custom { w: move w, h: h.clone() } })).is_err()
+    assert (try librosa.linalg.nmf_transform(x, h.transpose(), .{})).is_err()
+    assert (try librosa.linalg.nmf(x, 2, .{ l1_ratio: 2.0 })).is_err()
+}
+
+test "splines match scipy" {
+    provide { std.sys.Host } {
+        let x = load("spline_x")?.data
+        let y = load("spline_y")?
+        let q = load("spline_q")?.data
+        for k in 0..4u64 {
+            assert same(librosa.linalg.make_interp_spline(x, y, k)?.eval(q), load("spline_$k")?) == ""
+        }
+        let natural = librosa.linalg.make_interp_spline(x, y, 3, .Natural)?
+        assert same(natural.eval(q), load("spline_natural")?) == ""
+        let two = librosa.Array.new([2, 2], y.data.view_of()[0..4].to_vec())
+        let mid = librosa.linalg.make_interp_spline(x.view_of()[0..2], two, 3, .Natural)?.eval([(x[0] + x[1]) / 2.0])
+        assert same(mid.reshape([2]), load("spline_natural2")?) == ""
+        assert natural.eval([-1.0, std.f64.NAN], false).data[0].is_nan()
+        assert natural.eval([std.f64.NAN]).data[1].is_nan()
+        assert (try librosa.linalg.make_interp_spline([0.0, 1.0, 1.0, 2.0], vec([0.0, 1.0, 2.0, 3.0]))).is_err()
+        assert (try librosa.linalg.make_interp_spline([0.0, 1.0, 2.0], vec([0.0, 1.0, 2.0]))).is_err()
+        assert (try librosa.linalg.make_interp_spline(x, y, 4)) is .Err(.Unsupported(_))
+    }
+}
+
+test "interp1d matches librosa for every kind and fill" {
+    provide { std.sys.Host } {
+        let x = load("interp_x")?.data
+        let y = load("interp_y")?
+        let q = load("interp_q")?
+        let oob = load("interp_oob")?
+        let z = librosa.CArray.new([2, 6], [librosa.Complex { re: y.data[3 * i], im: y.data[3 * i + 1] } for i in 0..12])
+        let kinds: Vec<(str, librosa.util.InterpKind)> = [
+            ("linear", .Linear), ("nearest", .Nearest), ("nearest_up", .NearestUp), ("zero", .Zero),
+            ("previous", .Previous), ("next", .Next), ("quadratic", .Quadratic), ("cubic", .Cubic),
+        ]
+        let perm = load("interp_perm")?.data
+        let xp = [x[p.to_u64()] for p in perm]
+        let yp = librosa.Array.zeros([2, 6, 3])
+        for b in 0..2 { for i in 0..6 { for j in 0..3 {
+            yp.data[(b * 6 + i) * 3 + j] = y.data[(b * 6 + perm[i].to_u64()) * 3 + j]
+        } } }
+        for (name, kind) in kinds {
+            let inside = load("interp_${name}_in")?
+            assert same(librosa.util.interp1d(x, y, q, .{ axis: 1, kind })?, inside) == ""
+            assert same(librosa.util.interp1d(xp, yp, q, .{ axis: -2, kind })?, inside) == ""
+            let nan = librosa.util.interp1d(x, y, oob, .{ axis: 1, kind, bounds_error: .Some(false) })?
+            assert same(nan, load("interp_${name}_nan")?) == ""
+            let pair = librosa.util.interp1d(x, y, oob, .{ axis: 1, kind, bounds_error: .Some(false), fill_value: .Pair { below: -1.0, above: 2.0 } })?
+            assert same(pair, load("interp_${name}_pair")?) == ""
+            let ext = librosa.util.interp1d(xp, yp, oob, .{ axis: 1, kind, fill_value: .Extrapolate })?
+            assert same(ext, load("interp_${name}_ext")?) == ""
+            let got = librosa.util.interp1d_complex(x, z, oob, .{ kind, bounds_error: .Some(false), fill_value: .Constant(3.0) })?
+            let want = librosa.testkit.complex("linalg/interp_${name}_complex")?
+            // `diff_complex` has no NaN rule, so the parts are compared separately.
+            assert same(librosa.Array.new([2, 6], [v.re for v in got.data]), librosa.Array.new([2, 6], [v.re for v in want.data])) == ""
+            assert same(librosa.Array.new([2, 6], [v.im for v in got.data]), librosa.Array.new([2, 6], [v.im for v in want.data])) == ""
+        }
+        let below = librosa.Array.new([2, 1, 3], [y.data[i / 3 * 18 + i % 3] for i in 0..6])
+        let above = librosa.Array.new([1, 1, 1], [y.data[0]])
+        let filled = librosa.util.interp1d(x, y, oob, .{ axis: 1, bounds_error: .Some(false), fill_value: .Arrays { below: move below, above: move above } })?
+        assert same(filled, load("interp_arrays")?) == ""
+    }
+}
+
+test "interp1d keeps repeated, infinite and single coordinates finite" {
+    provide { std.sys.Host } {
+        let x = load("interp_dup_x")?.data
+        let y = load("interp_dup_y")?
+        let q = load("interp_dup_q")?
+        let kinds: Vec<(str, librosa.util.InterpKind)> = [
+            ("linear", .Linear), ("nearest", .Nearest), ("nearest_up", .NearestUp), ("zero", .Zero), ("previous", .Previous), ("next", .Next),
+        ]
+        for (name, kind) in kinds {
+            assert same(librosa.util.interp1d(x, y, q, .{ kind })?, load("interp_dup_$name")?) == ""
+        }
+        let one = librosa.util.interp1d([2.0], librosa.Array.new([2, 1], [5.0, 6.0]), vec([1.0, 2.0, 3.0]), .{ fill_value: .Extrapolate })?
+        assert same(one, load("interp_single")?) == ""
+    }
+}
+
+test "interp1d refuses invalid input" {
+    let y = vec([1.0, 2.0, 3.0])
+    let q = vec([0.5])
+    assert (try librosa.util.interp1d([0.0, 1.0], y, q, .{})).is_err()
+    assert (try librosa.util.interp1d([], vec([]), q, .{})).is_err()
+    assert (try librosa.util.interp1d([0.0, 1.0, 2.0], y, q, .{ axis: 1 })).is_err()
+    assert (try librosa.util.interp1d([0.0, 1.0, 2.0], y, vec([2.5]), .{})).is_err()
+    assert (try librosa.util.interp1d([0.0, 1.0, 2.0], y, q, .{ bounds_error: .Some(true), fill_value: .Extrapolate })).is_err()
+    assert (try librosa.util.interp1d([0.0, 1.0, 2.0], y, q, .{ kind: .Cubic })).is_err()
+    let wide = librosa.Array.zeros([4])
+    assert (try librosa.util.interp1d([0.0, 1.0, 2.0], y, q, .{ fill_value: .Arrays { below: wide.clone(), above: move wide } })).is_err()
+}

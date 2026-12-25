@@ -1,0 +1,294 @@
+namespace librosa.linalg
+
+/// A thin singular value decomposition `a = u @ diag(s) @ vt`. Singular values are descending.
+/// The sign of each singular pair is arbitrary, as it is in NumPy.
+pub struct Svd { pub u: librosa.Array, pub s: Vec<f64>, pub vt: librosa.Array }
+
+/// Applies the reflection `I - tau v v^T` to `x`.
+priv fn reflect(tau: f64, v: [f64], mut x: [f64]) { axpy(0.0 - tau * dot(v, x), v, mut x) }
+
+/// Turns `x` into `[beta, v[1..]]`, where the reflection by `v` (with `v[0] = 1`) maps the old `x`
+/// to `beta e0`. Returns `tau`.
+priv fn householder(mut x: [f64]) -> f64 {
+    let tail = norm(x[1..])
+    if tail == 0.0 { return 0.0 }
+    let alpha = x[0]
+    let beta = 0.0 - alpha.hypot(tail).copysign(alpha)
+    for i in 1..x.len() { x[i] /= alpha - beta }
+    x[0] = beta
+    (beta - alpha) / beta
+}
+
+/// Thin QR decomposition without pivoting: `q` is `m x k` with orthonormal columns and `r` is
+/// `k x n`, for `k = min(m, n)`.
+pub fn qr(a: librosa.Array) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
+    let (m, n) = dims2(a, "a")?
+    let k = std.num.min(m, n)
+    let w = a.transpose()
+    // Column `j` of `a` is row `j` of `w`, so each reflection works on contiguous rows.
+    let taus: Vec<f64> = []
+    for i in 0..k { taus.push(qr_step(mut w.data, m, n, i)) }
+    let r = librosa.Array.zeros([k, n])
+    for j in 0..n {
+        for i in 0..std.num.min(j + 1, k) { r.data[i * n + j] = w.data[j * m + i] }
+    }
+    let qt = librosa.Array.zeros([k, m])
+    for i in 0..k {
+        qt.data[i * m + i] = 1.0
+        apply_q(w.data, m, taus, mut qt.data.items.slice_mut(i * m, (i + 1) * m))
+    }
+    (qt.transpose(), move r)
+}
+
+/// Step `k` of a Householder QR of the matrix whose `n` columns of length `m` are the rows of `w`.
+/// The reflector stays below the diagonal, its leading 1 implied. Returns its `tau`.
+priv fn qr_step(mut w: Vec<f64>, m: u64, n: u64, k: u64) -> f64 {
+    let tau = householder(mut w.items.slice_mut(k * m + k, (k + 1) * m))
+    if tau != 0.0 {
+        let v = w.view_of()[k * m + k..(k + 1) * m].to_vec()
+        v[0] = 1.0
+        for j in k + 1..n { reflect(tau, v, mut w.items.slice_mut(j * m + k, (j + 1) * m)) }
+    }
+    tau
+}
+/// `x = q @ x` for the reflectors `qr_step` left in `w`.
+priv fn apply_q(w: [f64], m: u64, taus: [f64], mut x: [f64]) {
+    for step in 0..taus.len() {
+        let k = taus.len() - 1 - step
+        let tau = taus[k]
+        if tau == 0.0 { continue }
+        let v = w[k * m + k + 1..(k + 1) * m]
+        let f = tau * (x[k] + dot(v, x[k + 1..]))
+        x[k] -= f
+        axpy(0.0 - f, v, mut x[k + 1..])
+    }
+}
+
+const MAX_SWEEPS: u64 = 60
+
+/// Thin SVD of an `m x n` matrix: `u` is `m x r`, `vt` is `r x n`, for `r = min(m, n)`.
+/// Uses one-sided Jacobi rotations on a pivoted triangular factor, so small singular values keep
+/// their relative accuracy. Fails when `a` holds a NaN or infinity.
+pub fn svd(a: librosa.Array) -> Svd fails { librosa.Error } {
+    let (m, n) = dims2(a, "a")?
+    if !all_finite(a.data) { fail bad("a must be finite") }
+    if m >= n { return svd_tall(a.transpose())? }
+    let Svd { u, s, vt } = svd_tall(a)?
+    Svd { u: vt.transpose(), s: move s, vt: u.transpose() }
+}
+
+/// SVD of the matrix whose columns are the rows of `cols`; there are at least as many elements in a
+/// column as there are columns.
+priv fn svd_tall(cols: librosa.Array) -> Svd fails { librosa.Error } {
+    let (n, m) = (cols.shape[0], cols.shape[1])
+    let scale = max_abs(cols.data)
+    let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 }
+    let w = [x * inv for x in cols.data]
+    let order: Vec<u64> = [j for j in 0..n]
+    let taus: Vec<f64> = []
+    for k in 0..n {
+        let best = k
+        let most = -1.0f64
+        for j in k..n {
+            let t = w.view_of()[j * m + k..(j + 1) * m]
+            let e = dot(t, t)
+            if e > most {
+                most = e
+                best = j
+            }
+        }
+        if best != k {
+            swap_rows(mut w, best, k, m)
+            let t = order[k]
+            order[k] = order[best]
+            order[best] = t
+        }
+        taus.push(qr_step(mut w, m, n, k))
+    }
+    let x = Vec.filled<f64>(n * n, 0.0)
+    for j in 0..n { for i in 0..j + 1 { x[i * n + j] = w[j * m + i] } }
+    let rot = eye(n)
+    let e = jacobi_rows(mut x, mut rot.data, n)?
+    let rank = [i for i in 0..n]
+    rank.sort_by({ p, q => if e[p] > e[q] { .Less } else if e[p] < e[q] { .Greater } else { p.cmp(q) } })
+    let top = if n > 0 { e[rank[0]] } else { 0.0 }
+    let tiny = top * std.f64.EPSILON * n.to_f64()
+    let ut = librosa.Array.zeros([n, m])
+    let vt = librosa.Array.zeros([n, n])
+    let s: Vec<f64> = []
+    for r in 0..n {
+        let src = rank[r]
+        s.push(e[src] * (if scale > 0.0 { scale } else { 1.0 }))
+        for i in 0..n { ut.data[r * m + i] = rot.data[src * n + i] }
+        apply_q(w, m, taus, mut ut.data.items.slice_mut(r * m, (r + 1) * m))
+        if e[src] > tiny {
+            for j in 0..n { vt.data[r * n + order[j]] = x[src * n + j] / e[src] }
+        } else {
+            for j in 0..n { vt.data[r * n + order[j]] = x[src * n + j] }
+            complete_row(mut vt.data, r, n)
+        }
+    }
+    Svd { u: ut.transpose(), s: move s, vt: move vt }
+}
+
+/// Rotates the rows of the `n x n` matrix `x` until they are mutually orthogonal, applying the same
+/// rotations to `rot`. Returns the row norms.
+priv fn jacobi_rows(mut x: Vec<f64>, mut rot: Vec<f64>, n: u64) -> Vec<f64> fails { librosa.Error } {
+    let tol = std.f64.EPSILON * n.to_f64().sqrt()
+    let e: Vec<f64> = []
+    for _sweep in 0..MAX_SWEEPS {
+        e = [dot(x.view_of()[i * n..(i + 1) * n], x.view_of()[i * n..(i + 1) * n]) for i in 0..n]
+        let top = max_abs(e)
+        // Rows this small are rounding noise; their directions are rebuilt afterwards.
+        let floor = top * (std.f64.EPSILON * n.to_f64()) * (std.f64.EPSILON * n.to_f64())
+        let turned = false
+        for p in 0..n {
+            for q in p + 1..n {
+                if e[p] <= floor || e[q] <= floor { continue }
+                let g = dot(x.view_of()[p * n..(p + 1) * n], x.view_of()[q * n..(q + 1) * n])
+                if g.abs() <= tol * (e[p] * e[q]).sqrt() { continue }
+                turned = true
+                let zeta = (e[q] - e[p]) / (2.0 * g)
+                let t = 1.0f64.copysign(zeta) / (zeta.abs() + 1.0f64.hypot(zeta))
+                let c = 1.0 / (1.0 + t * t).sqrt()
+                let s = c * t
+                rotate(mut x, p * n, q * n, n, c, s)
+                rotate(mut rot, p * n, q * n, n, c, s)
+                e[p] = (e[p] - t * g).max(0.0)
+                e[q] += t * g
+            }
+        }
+        if !turned { return [norm(x.view_of()[i * n..(i + 1) * n]) for i in 0..n] }
+    }
+    fail bad("SVD did not converge")
+}
+
+/// Replaces row `r` with a unit vector orthogonal to the rows above it, keeping its direction
+/// when that is well defined.
+priv fn complete_row(mut v: Vec<f64>, r: u64, n: u64) {
+    let row = v.view_of()[r * n..(r + 1) * n].to_vec()
+    loop (try_axis: u64 = 0) {
+        let before = norm(row)
+        if before > 0.0 {
+            for x in mut row { x /= before }
+            for _pass in 0..2u64 {
+                for i in 0..r {
+                    let q = v.view_of()[i * n..(i + 1) * n]
+                    axpy(0.0 - dot(q, row), q, mut row)
+                }
+            }
+            let left = norm(row)
+            if left > 0.5 / (n + 1).to_f64().sqrt() {
+                for j in 0..n { v[r * n + j] = row[j] / left }
+                break
+            }
+        }
+        // Some coordinate axis keeps at least 1/sqrt(n) of its length outside the span.
+        assert try_axis < n
+        for j in 0..n { row[j] = if j == try_axis { 1.0 } else { 0.0 } }
+        continue(try_axis + 1)
+    }
+}
+
+/// Moore-Penrose pseudo-inverse. Singular values at most `rtol` times the largest count as zero;
+/// `rtol` defaults to `max(m, n)` times the machine epsilon.
+pub fn pinv(a: librosa.Array, rtol: Option<f64> = .None) -> librosa.Array fails { librosa.Error } {
+    let (m, n) = dims2(a, "a")?
+    if m == 0 || n == 0 { return librosa.Array.zeros([n, m]) }
+    let d = svd(a)?
+    let r = d.s.len()
+    let cut = (rtol ?? default_rtol(m, n)) * d.s[0]
+    let vt = d.vt
+    for i in 0..r {
+        let k = if d.s[i] > cut { 1.0 / d.s[i] } else { 0.0 }
+        for j in 0..n { vt.data[i * n + j] *= k }
+    }
+    matmul_tn(vt, d.u.transpose())?
+}
+priv fn default_rtol(m: u64, n: u64) -> f64 { std.num.max(m, n).to_f64() * std.f64.EPSILON }
+
+/// What `numpy.linalg.lstsq` returns.
+pub struct Lstsq {
+    /// The minimum-norm solution, `(n,)` or `(n, k)`.
+    pub x: librosa.Array
+    /// Sum of squared residuals per right-hand side; empty when `a` lacks full column rank or `m <= n`.
+    pub residuals: Vec<f64>
+    pub rank: u64
+    pub s: Vec<f64>
+}
+
+/// Least-squares solution of `a @ x = b` for `b` of shape `(m,)` or `(m, k)`. `rcond` is the cutoff
+/// for small singular values, relative to the largest; it defaults to `max(m, n)` times the machine epsilon.
+pub fn lstsq(a: librosa.Array, b: librosa.Array, rcond: Option<f64> = .None) -> Lstsq fails { librosa.Error } {
+    let (m, n) = dims2(a, "a")?
+    if b.shape.is_empty() || b.shape.len() > 2 || b.shape[0] != m { fail bad("b must have $m rows") }
+    if m == 0 || n == 0 { fail bad("a must not be empty") }
+    let k = b.data.len() / m
+    let d = svd(a)?
+    let r = d.s.len()
+    let cut = (rcond ?? default_rtol(m, n)) * d.s[0]
+    let rhs = librosa.Array.new([m, k], b.data.clone())
+    let y = matmul_tn(d.u, rhs)?
+    let rank: u64 = 0
+    for i in 0..r {
+        let keep = d.s[i] > cut
+        if keep { rank += 1 }
+        for j in 0..k { y.data[i * k + j] = if keep { y.data[i * k + j] / d.s[i] } else { 0.0 } }
+    }
+    let x = matmul_tn(d.vt, y)?
+    let residuals: Vec<f64> = []
+    if rank == n && m > n {
+        let fit = matmul(a, x)?
+        residuals = Vec.filled<f64>(k, 0.0)
+        for i in 0..m {
+            for j in 0..k {
+                let e = rhs.data[i * k + j] - fit.data[i * k + j]
+                residuals[j] += e * e
+            }
+        }
+    }
+    let shape = b.shape.clone()
+    shape[0] = n
+    Lstsq { x: x.reshape(move shape), residuals: move residuals, rank, s: d.s.clone() }
+}
+
+/// Columns `x^order, .., x, 1` scaled to unit length, and the scales.
+priv fn scaled_vander(x: [f64], order: u64) -> (librosa.Array, Vec<f64>) {
+    let (m, n) = (x.len(), order + 1)
+    let v = librosa.Array.zeros([m, n])
+    for i in 0..m {
+        let p = 1.0
+        for j in 0..n {
+            v.data[i * n + (n - 1 - j)] = p
+            p *= x[i]
+        }
+    }
+    let scale = Vec.filled<f64>(n, 0.0)
+    for i in 0..m { for j in 0..n { scale[j] += v.data[i * n + j] * v.data[i * n + j] } }
+    for s in mut scale { s = if s == 0.0 { 1.0 } else { s.sqrt() } }
+    for i in 0..m { for j in 0..n { v.data[i * n + j] /= scale[j] } }
+    (move v, move scale)
+}
+
+/// The `(order + 1) x x.len()` matrix that maps samples taken at `x` to the coefficients of their
+/// least-squares polynomial, highest power first. `librosa.feature.poly_features` multiplies by it.
+pub fn polyfit_matrix(x: [f64], order: u64) -> librosa.Array fails { librosa.Error } {
+    if x.is_empty() { fail bad("x must not be empty") }
+    let (v, scale) = scaled_vander(x, order)
+    let p = pinv(v, .Some(x.len().to_f64() * std.f64.EPSILON))?
+    let m = x.len()
+    for i in 0..order + 1 { for j in 0..m { p.data[i * m + j] /= scale[i] } }
+    p
+}
+
+/// Least-squares polynomial of degree `deg`, highest power first, as `numpy.polyfit`. `y` is `(m,)`,
+/// or `(m, k)` to fit each column.
+pub fn polyfit(x: [f64], y: librosa.Array, deg: u64) -> librosa.Array fails { librosa.Error } {
+    if x.is_empty() { fail bad("x must not be empty") }
+    if y.shape.is_empty() || y.shape.len() > 2 || y.shape[0] != x.len() { fail bad("y must have ${x.len()} rows") }
+    let (v, scale) = scaled_vander(x, deg)
+    let c = lstsq(v, y, .Some(x.len().to_f64() * std.f64.EPSILON))?.x
+    let k = c.data.len() / (deg + 1)
+    for i in 0..deg + 1 { for j in 0..k { c.data[i * k + j] /= scale[i] } }
+    c
+}

@@ -1,0 +1,173 @@
+namespace librosa.linalg
+
+/// End conditions of an interpolating spline.
+@derive(Copy, Eq, Show)
+pub enum SplineEnds {
+    /// The two outermost intervals at each end share one polynomial.
+    NotAKnot
+    /// Zero second derivative at both ends; cubic splines only.
+    Natural
+}
+
+/// A spline of degree `k` in the B-spline basis, like `scipy.interpolate.BSpline`.
+pub struct BSpline {
+    /// Knots.
+    pub t: Vec<f64>
+    /// Coefficients: one row per basis function, trailing axes as in the interpolated data.
+    pub c: librosa.Array
+    pub k: u64
+}
+
+/// The spline of degree `k` (0 to 3) through the points `(x[i], y[i, ..])`, as
+/// `scipy.interpolate.make_interp_spline` with `axis=0`. `x` must be strictly increasing.
+pub fn make_interp_spline(x: [f64], y: librosa.Array, k: u64 = 3, ends: SplineEnds = .NotAKnot) -> BSpline fails { librosa.Error } {
+    let n = x.len()
+    if k > 3 { fail .Unsupported("splines of degree $k are not supported") }
+    if n == 0 || y.shape.is_empty() || y.shape[0] != n { fail bad("shapes of x and y are incompatible") }
+    if !all_finite(x) || !all_finite(y.data) { fail bad("x and y must be finite") }
+    for i in 1..n { if x[i] <= x[i - 1] { fail bad("x must be strictly increasing") } }
+    let natural = ends is .Natural
+    if natural && k != 3 { fail bad("natural end conditions need a cubic spline") }
+    if k < 2 {
+        let t = x.to_vec()
+        t.push(x[n - 1])
+        if k == 1 { t = [if i == 0 { x[0] } else { x[std.num.min(i - 1, n - 1)] } for i in 0..n + 2] }
+        return BSpline { t: move t, c: y.clone(), k }
+    }
+    if n < 2 || (!natural && n < k + 1) { fail bad("a spline of degree $k needs more than $n points") }
+    let t = Vec.filled<f64>(k + 1, x[0])
+    if natural { for i in 1..n - 1 { t.push(x[i]) } }
+    else if k == 3 { for i in 2..n - 2 { t.push(x[i]) } }
+    else { for i in 1..n - 2 { t.push((x[i] + x[i + 1]) / 2.0) } }
+    for _i in 0..k + 1 { t.push(x[n - 1]) }
+
+    let size = t.len() - k - 1
+    let lead: u64 = if natural { 1 } else { 0 }
+    let width = y.data.len() / n
+    let c = Vec.filled<f64>(size * width, 0.0)
+    let band = Band { n: size, k, a: Vec.filled<f64>(size * (3 * k + 1), 0.0) }
+    for i in 0..n {
+        let at = find_interval(t, k, size, x[i])
+        let h = basis(t, k, x[i], at, 0)
+        for j in 0..k + 1 { band_set(mut band, i + lead, at - k + j, h[j]) }
+        for j in 0..width { c[(i + lead) * width + j] = y.data[i * width + j] }
+    }
+    if natural {
+        let first = basis(t, k, x[0], k, 2)
+        let last = basis(t, k, x[n - 1], size - 1, 2)
+        for j in 0..k + 1 {
+            band_set(mut band, 0, j, first[j])
+            band_set(mut band, size - 1, size - 1 - k + j, last[j])
+        }
+    }
+    band_solve(mut band, mut c, width)?
+    let shape = y.shape.clone()
+    shape[0] = size
+    BSpline { t: move t, c: librosa.Array.new(move shape, move c), k }
+}
+
+/// Values at `x`, shaped `(x.len(), ..)`. Outside the data the end polynomials continue, or the
+/// result is NaN when `extrapolate` is false.
+pub fn BSpline.eval(s: BSpline, x: [f64], extrapolate: bool = true) -> librosa.Array {
+    let k = s.k
+    let size = s.t.len() - k - 1
+    let width = s.c.data.len() / s.c.shape[0]
+    let out: Vec<f64> = Vec.with_capacity(x.len() * width)
+    for v in x {
+        if v.is_nan() || (!extrapolate && (v < s.t[k] || v > s.t[size])) {
+            for _j in 0..width { out.push(std.f64.NAN) }
+            continue
+        }
+        let at = find_interval(s.t, k, size, v)
+        let h = basis(s.t, k, v, at, 0)
+        for j in 0..width {
+            let sum = 0.0
+            for i in 0..k + 1 { sum += h[i] * s.c.data[(at - k + i) * width + j] }
+            out.push(sum)
+        }
+    }
+    let shape = s.c.shape.clone()
+    shape[0] = x.len()
+    librosa.Array.new(move shape, move out)
+}
+
+/// The largest `i` in `k..size` with `t[i] <= x`, or `k` when there is none.
+priv fn find_interval(t: [f64], k: u64, size: u64, x: f64) -> u64 {
+    let (lo, hi) = (k, size)
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if t[mid] <= x { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Derivatives of order `nu` at `x` of the `k + 1` B-splines that are non-zero on `[t[at], t[at + 1]]`.
+priv fn basis(t: [f64], k: u64, x: f64, at: u64, nu: u64) -> [f64; 4] {
+    let h: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+    for j in 1..k + 1 {
+        let old = h
+        h[0] = 0.0
+        for n in 1..j + 1 {
+            let hi = t[at + n]
+            let lo = t[at + n - j]
+            h[n] = 0.0
+            if hi == lo { continue }
+            let w = old[n - 1] / (hi - lo)
+            if j + nu <= k {
+                h[n - 1] += w * (hi - x)
+                h[n] = w * (x - lo)
+            } else {
+                h[n - 1] -= j.to_f64() * w
+                h[n] = j.to_f64() * w
+            }
+        }
+    }
+    h
+}
+
+/// A banded matrix with `k` diagonals on each side, and room for the fill that pivoting makes.
+priv struct Band { n: u64, k: u64, a: Vec<f64> }
+priv fn band_index(b: Band, i: u64, j: u64) -> u64 { i * (3 * b.k + 1) + (j + b.k - i) }
+priv fn band_set(mut b: Band, i: u64, j: u64, v: f64) {
+    if v == 0.0 && (j + b.k < i || j > i + b.k) { return }
+    let at = band_index(b, i, j)
+    b.a[at] = v
+}
+/// Overwrites the right-hand sides `c`, `width` per row, with the solution.
+priv fn band_solve(mut b: Band, mut c: Vec<f64>, width: u64) fails { librosa.Error } {
+    let (n, k) = (b.n, b.k)
+    for i in 0..n {
+        let below = std.num.min(i + k + 1, n)
+        let right = std.num.min(i + 2 * k + 1, n)
+        let p = i
+        for r in i + 1..below { if b.a[band_index(b, r, i)].abs() > b.a[band_index(b, p, i)].abs() { p = r } }
+        if p != i {
+            for j in i..right {
+                let (u, v) = (band_index(b, i, j), band_index(b, p, j))
+                let t = b.a[u]
+                b.a[u] = b.a[v]
+                b.a[v] = t
+            }
+            swap_rows(mut c, i, p, width)
+        }
+        let pivot = b.a[band_index(b, i, i)]
+        if pivot == 0.0 { fail bad("collocation matrix is singular") }
+        for r in i + 1..below {
+            let f = b.a[band_index(b, r, i)] / pivot
+            if f == 0.0 { continue }
+            for j in i..right {
+                let u = band_index(b, r, j)
+                b.a[u] -= f * b.a[band_index(b, i, j)]
+            }
+            for j in 0..width { c[r * width + j] -= f * c[i * width + j] }
+        }
+    }
+    for step in 0..n {
+        let i = n - 1 - step
+        for r in i + 1..std.num.min(i + 2 * k + 1, n) {
+            let f = b.a[band_index(b, i, r)]
+            for j in 0..width { c[i * width + j] -= f * c[r * width + j] }
+        }
+        for j in 0..width { c[i * width + j] /= b.a[band_index(b, i, i)] }
+    }
+}

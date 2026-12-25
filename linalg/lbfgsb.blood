@@ -1,0 +1,693 @@
+namespace librosa.linalg
+
+/// Limits and tolerances of `fmin_l_bfgs_b`, with SciPy's names and defaults.
+@derive(Copy)
+pub struct LbfgsbOptions {
+    /// How many corrections the Hessian approximation remembers.
+    pub m: u64 = 10
+    /// Stop once an iteration lowers `f` by less than `factr` machine epsilons, relative to its size.
+    pub factr: f64 = 1e7
+    /// Stop once every component of the projected gradient is at most this.
+    pub pgtol: f64 = 1e-5
+    pub maxfun: u64 = 15000
+    pub maxiter: u64 = 15000
+    /// Line-search steps allowed in one iteration.
+    pub maxls: u64 = 20
+}
+
+/// Why `fmin_l_bfgs_b` stopped; SciPy's `warnflag` 0, 1 and 2.
+@derive(Copy, Eq, Show)
+pub enum LbfgsbStatus { Converged, LimitReached, Abnormal }
+
+pub struct LbfgsbResult {
+    pub x: Vec<f64>
+    pub f: f64
+    pub grad: Vec<f64>
+    pub nfev: u64
+    pub nit: u64
+    pub status: LbfgsbStatus
+}
+
+/// A square matrix that grows with the number of stored corrections.
+priv struct Corr { cap: u64, a: Vec<f64> }
+priv fn corr_new() -> Corr { Corr { cap: 0, a: [] } }
+priv fn corr_reserve(mut c: Corr, n: u64) {
+    if n <= c.cap { return }
+    let cap = std.num.max(n, 2 * c.cap)
+    let a = Vec.filled<f64>(cap * cap, 0.0)
+    for i in 0..c.cap { for j in 0..c.cap { a[i * cap + j] = c.a[i * c.cap + j] } }
+    c.cap = cap
+    c.a = move a
+}
+/// Drops the first row and column of the leading `n x n` block.
+priv fn corr_shift(mut c: Corr, n: u64) {
+    if n == 0 { return }
+    for i in 1..n { for j in 1..n { c.a[(i - 1) * c.cap + j - 1] = c.a[i * c.cap + j] } }
+}
+
+/// The limited-memory model `B = theta I - W M W^T` with `W = [Y, theta S]`.
+priv struct Memory {
+    theta: f64
+    /// Corrections, oldest first: steps `s` and gradient changes `y`.
+    s: Vec<Vec<f64>>
+    y: Vec<Vec<f64>>
+    /// `sy[i][j] = s_i . y_j` for `j <= i`, and `ss[j][i] = s_i . s_j` for `j <= i`.
+    sy: Corr
+    ss: Corr
+    /// Upper Cholesky factor of `theta S'S + L D^-1 L'`.
+    wt: Corr
+    /// How many corrections the three matrices below cover.
+    seen: u64
+    /// Which variables were free when they were computed.
+    was_free: Vec<bool>
+    /// Lower triangles of `Y'Y` over free and of `S'S` over fixed variables.
+    yy: Corr
+    sa: Corr
+    /// `s_i . y_j` over fixed variables for `j < i`, and over free variables otherwise.
+    mix: Corr
+}
+priv fn memory_new(n: u64) -> Memory {
+    Memory {
+        theta: 1.0,
+        s: [],
+        y: [],
+        sy: corr_new(),
+        ss: corr_new(),
+        wt: corr_new(),
+        seen: 0,
+        was_free: Vec.filled<bool>(n, false),
+        yy: corr_new(),
+        sa: corr_new(),
+        mix: corr_new(),
+    }
+}
+priv fn memory_clear(mut w: Memory) {
+    w.theta = 1.0
+    w.s = []
+    w.y = []
+    w.seen = 0
+}
+
+/// Stores the correction `(s, y)`. False when the factor `wt` is not positive definite.
+priv fn memory_push(mut w: Memory, m: u64, move s: Vec<f64>, move y: Vec<f64>, rr: f64, dr: f64) -> bool {
+    let col = w.s.len()
+    if col == m {
+        let _ = Vec.remove(mut w.s, 0) catch { NotFound => [] }
+        let _ = Vec.remove(mut w.y, 0) catch { NotFound => [] }
+        corr_shift(mut w.sy, col)
+        corr_shift(mut w.ss, col)
+        if w.seen > 0 {
+            corr_shift(mut w.yy, w.seen)
+            corr_shift(mut w.sa, w.seen)
+            corr_shift(mut w.mix, w.seen)
+            w.seen -= 1
+        }
+        col -= 1
+    }
+    w.s.push(move s)
+    w.y.push(move y)
+    w.theta = rr / dr
+    corr_reserve(mut w.sy, col + 1)
+    corr_reserve(mut w.ss, col + 1)
+    for j in 0..col + 1 {
+        w.sy.a[col * w.sy.cap + j] = dot(w.s[col], w.y[j])
+        w.ss.a[j * w.ss.cap + col] = dot(w.s[col], w.s[j])
+    }
+    w.sy.a[col * w.sy.cap + col] = dr
+    let n = col + 1
+    corr_reserve(mut w.wt, n)
+    let (cs, ct) = (w.sy.cap, w.wt.cap)
+    for i in 0..n {
+        for j in i..n {
+            let t = w.theta * w.ss.a[i * w.ss.cap + j]
+            for k in 0..i { t += w.sy.a[i * cs + k] * w.sy.a[j * cs + k] / w.sy.a[k * cs + k] }
+            w.wt.a[i * ct + j] = t
+        }
+    }
+    chol_upper(mut w.wt.a, 0, ct, n)
+}
+
+/// `p = M v` for the `2c x 2c` middle matrix.
+priv fn middle(w: Memory, v: [f64], mut p: [f64]) {
+    let c = w.s.len()
+    let (sy, cs) = (w.sy.a.view_of(), w.sy.cap)
+    for i in 0..c {
+        let t = v[c + i]
+        for k in 0..i { t += sy[i * cs + k] * v[k] / sy[k * cs + k] }
+        p[c + i] = t
+    }
+    solve_upper_t(w.wt.a, w.wt.cap, c, mut p[c..2 * c])
+    solve_upper(w.wt.a, w.wt.cap, c, mut p[c..2 * c])
+    for i in 0..c {
+        let dii = sy[i * cs + i]
+        let t = 0.0 - v[i]
+        for k in i + 1..c { t += sy[k * cs + i] * p[c + k] }
+        p[i] = t / dii
+    }
+}
+
+/// Where a variable stands relative to its bounds.
+@derive(Copy, Eq)
+priv enum Place {
+    Free
+    /// Has no bounds at all.
+    Unbounded
+    AtLower
+    AtUpper
+    /// Free, but its gradient component is zero.
+    Flat
+    /// Its two bounds coincide.
+    Pinned
+}
+priv fn is_fixed(p: Place) -> bool { p is .AtLower | .AtUpper | .Pinned }
+
+/// Generalised Cauchy point `z`: the first local minimiser of the model along the projected gradient
+/// path. Returns `W^T (z - x)`.
+priv fn cauchy(w: Memory, x: [f64], lower: [f64], upper: [f64], g: [f64], mut place: [Place], mut z: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let col = w.s.len()
+    let c2 = 2 * col
+    let d = Vec.filled<f64>(n, 0.0)
+    let when = Vec.filled<f64>(n, 0.0)
+    let heap: Vec<u64> = []
+    let bounded = true
+    let moving = false
+    let f1 = 0.0
+    for i in 0..n {
+        z[i] = x[i]
+        let neg = 0.0 - g[i]
+        if !(place[i] is .Pinned | .Unbounded) {
+            place[i] = if x[i] <= lower[i] && neg <= 0.0 { .AtLower } else if x[i] <= lower[i] { .Free }
+                else if x[i] >= upper[i] && neg >= 0.0 { .AtUpper } else if x[i] >= upper[i] { .Free }
+                else if neg == 0.0 { .Flat } else { .Free }
+        }
+        if !(place[i] is .Free | .Unbounded) { continue }
+        d[i] = neg
+        f1 -= neg * neg
+        if neg < 0.0 && lower[i].is_finite() {
+            when[i] = (x[i] - lower[i]) / (0.0 - neg)
+            heap.push(i)
+        } else if neg > 0.0 && upper[i].is_finite() {
+            when[i] = (upper[i] - x[i]) / neg
+            heap.push(i)
+        } else {
+            moving = true
+            if neg != 0.0 { bounded = false }
+        }
+    }
+    let c = Vec.filled<f64>(c2, 0.0)
+    if heap.is_empty() && !moving { return c }
+    let p = Vec.filled<f64>(c2, 0.0)
+    for j in 0..col {
+        p[j] = dot(w.y[j], d)
+        p[col + j] = w.theta * dot(w.s[j], d)
+    }
+    let v = Vec.filled<f64>(c2, 0.0)
+    let wbp = Vec.filled<f64>(c2, 0.0)
+    let f2 = 0.0 - w.theta * f1
+    let f2_first = f2
+    if col > 0 {
+        middle(w, p, mut v)
+        f2 -= dot(v, p)
+    }
+    let dtm = 0.0 - f1 / f2
+    let tsum = 0.0
+    let breaks = heap.len()
+    if breaks > 1 { for s in 0..breaks / 2 { sift_down(mut heap, when, breaks / 2 - 1 - s) } }
+    let before = 0.0
+    let stopped = false
+    while !heap.is_empty() {
+        let i = heap[0]
+        let dt = when[i] - before
+        if dtm < dt { break }
+        before = when[i]
+        let _ = heap.swap_remove(0) catch { NotFound => 0 }
+        if heap.len() > 1 { sift_down(mut heap, when, 0) }
+        tsum += dt
+        let di = d[i]
+        d[i] = 0.0
+        if di > 0.0 {
+            z[i] = upper[i]
+            place[i] = .AtUpper
+        } else {
+            z[i] = lower[i]
+            place[i] = .AtLower
+        }
+        let zi = z[i] - x[i]
+        if heap.is_empty() && breaks == n {
+            dtm = dt
+            stopped = true
+            break
+        }
+        f1 += dt * f2 + di * di - w.theta * di * zi
+        f2 -= w.theta * di * di
+        if col > 0 {
+            axpy(dt, p, mut c)
+            for j in 0..col {
+                wbp[j] = w.y[j][i]
+                wbp[col + j] = w.theta * w.s[j][i]
+            }
+            middle(w, wbp, mut v)
+            let (wmc, wmp, wmw) = (dot(c, v), dot(p, v), dot(wbp, v))
+            axpy(0.0 - di, wbp, mut p)
+            f1 += di * wmc
+            f2 += 2.0 * di * wmp - di * di * wmw
+        }
+        f2 = std.f64.max(std.f64.EPSILON * f2_first, f2)
+        if heap.is_empty() && bounded {
+            dtm = 0.0
+            break
+        }
+        dtm = 0.0 - f1 / f2
+    }
+    if !stopped {
+        dtm = std.f64.max(dtm, 0.0)
+        tsum += dtm
+        axpy(tsum, d, mut z)
+    }
+    axpy(dtm, p, mut c)
+    c
+}
+/// Restores the min-heap order of `heap` by `key` below position `at`.
+priv fn sift_down(mut heap: Vec<u64>, key: [f64], at: u64) {
+    let i = at
+    let n = heap.len()
+    while 2 * i + 1 < n {
+        let c = 2 * i + 1
+        if c + 1 < n && key[heap[c + 1]] < key[heap[c]] { c += 1 }
+        if key[heap[i]] <= key[heap[c]] { return }
+        let t = heap[i]
+        heap[i] = heap[c]
+        heap[c] = t
+        i = c
+    }
+}
+
+/// Brings the free/fixed inner products up to date with the current free set.
+priv fn update_products(mut w: Memory, free: [bool]) {
+    let col = w.s.len()
+    let n = free.len()
+    corr_reserve(mut w.yy, col)
+    corr_reserve(mut w.sa, col)
+    corr_reserve(mut w.mix, col)
+    let cap = w.yy.cap
+    let old = w.seen
+    if old > 0 {
+        let changed = [i for i in 0..n if free[i] != w.was_free[i]]
+        if !changed.is_empty() {
+            let sign = [if free[i] { 1.0f64 } else { -1.0f64 } for i in changed]
+            let ys = [gather(w.y[j], changed, .None) for j in 0..old]
+            let ss = [gather(w.s[j], changed, .None) for j in 0..old]
+            for i in 0..old {
+                let yi = gather(w.y[i], changed, .Some(sign.clone()))
+                let si = gather(w.s[i], changed, .Some(sign.clone()))
+                for j in 0..old {
+                    if j <= i {
+                        w.yy.a[i * cap + j] += dot(yi, ys[j])
+                        w.sa.a[i * cap + j] -= dot(si, ss[j])
+                    }
+                    let t = dot(si, ys[j])
+                    w.mix.a[i * cap + j] += if j < i { 0.0 - t } else { t }
+                }
+            }
+        }
+    }
+    for i in old..col {
+        let yf = [if free[k] { w.y[i][k] } else { 0.0 } for k in 0..n]
+        let sa = [if free[k] { 0.0 } else { w.s[i][k] } for k in 0..n]
+        for j in 0..i + 1 {
+            w.yy.a[i * cap + j] = dot(yf, w.y[j])
+            w.sa.a[i * cap + j] = dot(sa, w.s[j])
+            w.mix.a[i * cap + j] = dot(sa, w.y[j])
+        }
+        for j in 0..i + 1 { w.mix.a[j * cap + i] = dot(yf, w.s[j]) }
+    }
+    w.seen = col
+    w.was_free = free.to_vec()
+}
+/// The elements of `v` at `at`, multiplied by `sign` when given.
+priv fn gather(v: [f64], at: [u64], move sign: Option<Vec<f64>>) -> Vec<f64> {
+    if sign is .Some(k) { [v[at[i]] * k[i] for i in 0..at.len()] } else { [v[i] for i in at] }
+}
+
+/// The `L E L^T` factorisation of the indefinite `2c x 2c` system behind the subspace step, as an
+/// upper triangle. `.None` when it breaks down.
+priv fn factor_subspace(w: Memory) -> Option<Vec<f64>> {
+    let c = w.s.len()
+    let ld = 2 * c
+    let cap = w.yy.cap
+    let k = Vec.filled<f64>(ld * ld, 0.0)
+    for i in 0..c {
+        for j in 0..i + 1 {
+            k[j * ld + i] = w.yy.a[i * cap + j] / w.theta
+            k[(c + j) * ld + c + i] = w.sa.a[i * cap + j] * w.theta
+        }
+        for j in 0..c {
+            let t = w.mix.a[i * cap + j]
+            k[j * ld + c + i] = if j < i { 0.0 - t } else { t }
+        }
+        k[i * ld + i] += w.sy.a[i * w.sy.cap + i]
+    }
+    if !chol_upper(mut k, 0, ld, c) { return .None }
+    for i in 0..c {
+        for j in c..ld { k[i * ld + j] /= k[i * ld + i] }
+        for r in i + 1..c {
+            let f = k[i * ld + r]
+            for j in c..ld { k[r * ld + j] -= f * k[i * ld + j] }
+        }
+    }
+    for i in 0..c {
+        for r in c..ld {
+            let f = k[i * ld + r]
+            for j in r..ld { k[r * ld + j] += f * k[i * ld + j] }
+        }
+    }
+    if chol_upper(mut k, c * ld + c, ld, c) { .Some(move k) } else { .None }
+}
+
+/// Minimises the model over the free variables from the Cauchy point `z`, projecting onto the bounds.
+/// `c` is `W^T (z - x)`.
+priv fn subspace_step(w: Memory, k: [f64], x: [f64], g: [f64], lower: [f64], upper: [f64], free: [bool], c: [f64], mut z: [f64]) {
+    let col = w.s.len()
+    let n = x.len()
+    let theta = w.theta
+    let p = Vec.filled<f64>(2 * col, 0.0)
+    middle(w, c, mut p)
+    // The negative reduced gradient of the model at the Cauchy point.
+    let r = [0.0 - theta * (z[i] - x[i]) - g[i] for i in 0..n]
+    for j in 0..col {
+        axpy(p[j], w.y[j], mut r)
+        axpy(theta * p[col + j], w.s[j], mut r)
+    }
+    for i in 0..n { if !free[i] { r[i] = 0.0 } }
+    let v = Vec.filled<f64>(2 * col, 0.0)
+    for j in 0..col {
+        v[j] = dot(w.y[j], r)
+        v[col + j] = theta * dot(w.s[j], r)
+    }
+    solve_upper_t(k, 2 * col, 2 * col, mut v)
+    for j in 0..col { v[j] = 0.0 - v[j] }
+    solve_upper(k, 2 * col, 2 * col, mut v)
+    for j in 0..col {
+        axpy(v[j] / theta, w.y[j], mut r)
+        axpy(v[col + j], w.s[j], mut r)
+    }
+    for i in 0..n { r[i] = if free[i] { r[i] / theta } else { 0.0 } }
+
+    let start = z.to_vec()
+    let hit = false
+    for i in 0..n {
+        if !free[i] { continue }
+        z[i] = std.f64.min(upper[i], std.f64.max(lower[i], start[i] + r[i]))
+        if z[i] == lower[i] || z[i] == upper[i] { hit = true }
+    }
+    if !hit { return }
+    let slope = 0.0
+    for i in 0..n { slope += (z[i] - x[i]) * g[i] }
+    if slope <= 0.0 { return }
+    // Projection lost descent, so backtrack towards the Cauchy point instead.
+    let alpha: f64 = 1.0
+    let stop: Option<u64> = .None
+    for i in 0..n {
+        z[i] = start[i]
+        if !free[i] { continue }
+        let reach = alpha
+        if r[i] < 0.0 && lower[i].is_finite() {
+            let gap = lower[i] - start[i]
+            if gap >= 0.0 { reach = 0.0 } else if r[i] * alpha < gap { reach = gap / r[i] }
+        } else if r[i] > 0.0 && upper[i].is_finite() {
+            let gap = upper[i] - start[i]
+            if gap <= 0.0 { reach = 0.0 } else if r[i] * alpha > gap { reach = gap / r[i] }
+        }
+        if reach < alpha {
+            alpha = reach
+            stop = .Some(i)
+        }
+    }
+    if stop is .Some(i) {
+        z[i] = if r[i] > 0.0 { upper[i] } else { lower[i] }
+        r[i] = 0.0
+    }
+    axpy(alpha, r, mut z)
+}
+
+/// Largest component of the projected gradient.
+priv fn projected_norm(x: [f64], lower: [f64], upper: [f64], g: [f64]) -> f64 {
+    let m = 0.0
+    for i in 0..x.len() {
+        let gi = g[i]
+        if gi < 0.0 { gi = std.f64.max(x[i] - upper[i], gi) } else { gi = std.f64.min(x[i] - lower[i], gi) }
+        if gi.abs() > m { m = gi.abs() }
+    }
+    m
+}
+
+/// Minimises `fun` subject to `lower <= x <= upper` with the L-BFGS-B method, as
+/// `scipy.optimize.fmin_l_bfgs_b` does. `fun(x, mut g)` writes the gradient to `g` and returns the value.
+/// Use infinities for missing bounds, or empty slices when there are none. `x0` is clipped first.
+pub fn fmin_l_bfgs_b(
+    fun: ([f64], mut [f64]) -> f64,
+    x0: [f64],
+    lower: [f64],
+    upper: [f64],
+    options: LbfgsbOptions,
+) -> LbfgsbResult fails { librosa.Error } {
+    let n = x0.len()
+    let lo = if lower.is_empty() { Vec.filled<f64>(n, std.f64.NEG_INFINITY) } else { lower.to_vec() }
+    let hi = if upper.is_empty() { Vec.filled<f64>(n, std.f64.INFINITY) } else { upper.to_vec() }
+    if lo.len() != n || hi.len() != n { fail bad("bounds must have as many elements as x0") }
+    if options.m == 0 || options.maxls == 0 { fail bad("m and maxls must be positive") }
+    let x = x0.to_vec()
+    let constrained = false
+    let boxed = true
+    let place: Vec<Place> = []
+    for i in 0..n {
+        if lo[i] > hi[i] { fail bad("a lower bound is greater than its upper bound") }
+        x[i] = std.f64.min(std.f64.max(x[i], lo[i]), hi[i])
+        let (has_lo, has_hi) = (lo[i].is_finite(), hi[i].is_finite())
+        if has_lo || has_hi { constrained = true }
+        if !(has_lo && has_hi) { boxed = false }
+        place.push(if !has_lo && !has_hi { .Unbounded } else if lo[i] == hi[i] { .Pinned } else { .Free })
+    }
+    let g = Vec.filled<f64>(n, 0.0)
+    let f = fun(x, mut g)
+    let nfev: u64 = 1
+    let nit: u64 = 0
+    let tol = options.factr * std.f64.EPSILON
+    let w = memory_new(n)
+    let z = Vec.filled<f64>(n, 0.0)
+    let size = projected_norm(x, lo, hi, g)
+    if size <= options.pgtol {
+        return LbfgsbResult { x: move x, f, grad: move g, nfev, nit, status: .Converged }
+    }
+    let status: LbfgsbStatus = loop {
+        let col = w.s.len()
+        let c = if size == 0.0 || !constrained && col > 0 {
+            for i in 0..n { z[i] = x[i] }
+            Vec.filled<f64>(2 * col, 0.0)
+        } else { cauchy(w, x, lo, hi, g, mut place, mut z) }
+        if col > 0 {
+            let free = [!is_fixed(p) for p in place]
+            if free.contains(true) {
+                update_products(mut w, free)
+                if factor_subspace(w) is .Some(k) {
+                    subspace_step(w, k, x, g, lo, hi, free, c, mut z)
+                } else {
+                    memory_clear(mut w)
+                    continue
+                }
+            }
+        }
+
+        let d = [z[i] - x[i] for i in 0..n]
+        let dtd = dot(d, d)
+        let reach: f64 = 1e10
+        if constrained {
+            if nit == 0 { reach = 1.0 } else {
+                for i in 0..n {
+                    if d[i] < 0.0 && lo[i].is_finite() {
+                        let gap = lo[i] - x[i]
+                        if gap >= 0.0 { reach = 0.0 } else if d[i] * reach < gap { reach = gap / d[i] }
+                    } else if d[i] > 0.0 && hi[i].is_finite() {
+                        let gap = hi[i] - x[i]
+                        if gap <= 0.0 { reach = 0.0 } else if d[i] * reach > gap { reach = gap / d[i] }
+                    }
+                }
+            }
+        }
+        let first = if nit == 0 && !boxed { std.f64.min(1.0 / dtd.sqrt(), reach) } else { 1.0 }
+        let gd0 = dot(g, d)
+        let found = false
+        let x_old = x.clone()
+        let g_old = g.clone()
+        let f_old = f
+        let gd = gd0
+        let stp = first
+        if gd0 < 0.0 {
+            let ls = search_new(f, gd0, first, reach)
+            for _try in 0..options.maxls {
+                stp = ls.stp
+                for i in 0..n {
+                    let t = if stp == 1.0 { z[i] } else { stp * d[i] + x_old[i] }
+                    x[i] = std.f64.min(std.f64.max(t, lo[i]), hi[i])
+                }
+                f = fun(x, mut g)
+                nfev += 1
+                gd = dot(g, d)
+                if search_step(mut ls, f, gd) {
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found {
+            x = move x_old
+            g = move g_old
+            f = f_old
+            if col == 0 { break .Abnormal }
+            memory_clear(mut w)
+            continue
+        }
+        nit += 1
+        if nit >= options.maxiter || nfev > options.maxfun { break .LimitReached }
+        size = projected_norm(x, lo, hi, g)
+        if size <= options.pgtol { break .Converged }
+        if f_old - f <= tol * std.f64.max(std.f64.max(f_old.abs(), f.abs()), 1.0) { break .Converged }
+
+        let y = [g[i] - g_old[i] for i in 0..n]
+        let rr = dot(y, y)
+        let dr = (gd - gd0) * stp
+        if dr > std.f64.EPSILON * (0.0 - gd0 * stp) {
+            if stp != 1.0 { for v in mut d { v *= stp } }
+            if !memory_push(mut w, options.m, move d, move y, rr, dr) { memory_clear(mut w) }
+        }
+    }
+    LbfgsbResult { x: move x, f, grad: move g, nfev, nit, status }
+}
+
+/// State of the More-Thuente line search. `x` marks the best step so far, `y` the other end of the
+/// interval of uncertainty.
+priv struct Search {
+    stp: f64
+    max: f64
+    f0: f64
+    g0: f64
+    bracketed: bool = false
+    second: bool = false
+    x: f64 = 0.0
+    fx: f64
+    gx: f64
+    y: f64 = 0.0
+    fy: f64
+    gy: f64
+    lo: f64 = 0.0
+    hi: f64
+    width: f64
+    width1: f64
+}
+const SEARCH_FTOL: f64 = 1e-3
+const SEARCH_GTOL: f64 = 0.9
+const SEARCH_XTOL: f64 = 0.1
+
+priv fn search_new(f: f64, g: f64, stp: f64, max: f64) -> Search {
+    Search { stp, max, f0: f, g0: g, fx: f, gx: g, fy: f, gy: g, hi: 5.0 * stp, width: max, width1: 2.0 * max }
+}
+
+/// Takes the value and slope at the current step. True when that step is acceptable, or the best the
+/// search can do; otherwise `stp` is the next step to try.
+priv fn search_step(mut s: Search, f: f64, g: f64) -> bool {
+    let gtest = SEARCH_FTOL * s.g0
+    let ftest = s.f0 + s.stp * gtest
+    if !s.second && f <= ftest && g >= 0.0 { s.second = true }
+    if s.bracketed && (s.stp <= s.lo || s.stp >= s.hi || s.hi - s.lo <= SEARCH_XTOL * s.hi) { return true }
+    if s.stp == s.max && f <= ftest && g <= gtest { return true }
+    if s.stp == 0.0 && (f > ftest || g >= gtest) { return true }
+    if f <= ftest && g.abs() <= SEARCH_GTOL * (0.0 - s.g0) { return true }
+    if !s.second && f <= s.fx && f > ftest {
+        s.fx -= s.x * gtest
+        s.fy -= s.y * gtest
+        s.gx -= gtest
+        s.gy -= gtest
+        search_interval(mut s, f - s.stp * gtest, g - gtest)
+        s.fx += s.x * gtest
+        s.fy += s.y * gtest
+        s.gx += gtest
+        s.gy += gtest
+    } else { search_interval(mut s, f, g) }
+    if s.bracketed {
+        if (s.y - s.x).abs() >= 0.66 * s.width1 { s.stp = s.x + 0.5 * (s.y - s.x) }
+        s.width1 = s.width
+        s.width = (s.y - s.x).abs()
+        s.lo = std.f64.min(s.x, s.y)
+        s.hi = std.f64.max(s.x, s.y)
+    } else {
+        s.lo = s.stp + 1.1 * (s.stp - s.x)
+        s.hi = s.stp + 4.0 * (s.stp - s.x)
+    }
+    s.stp = std.f64.min(std.f64.max(s.stp, 0.0), s.max)
+    if s.bracketed && (s.stp <= s.lo || s.stp >= s.hi || s.hi - s.lo <= SEARCH_XTOL * s.hi) { s.stp = s.x }
+    false
+}
+
+/// MINPACK-2 `dcstep`: a safeguarded cubic or quadratic step, and the updated interval.
+priv fn search_interval(mut s: Search, fp: f64, dp: f64) {
+    let (stp, x, y, fx, fy, dx, dy) = (s.stp, s.x, s.y, s.fx, s.fy, s.gx, s.gy)
+    let opposite = dp * (dx / dx.abs()) < 0.0
+    let next = 0.0
+    if fp > fx {
+        let theta = 3.0 * (fx - fp) / (stp - x) + dx + dp
+        let gamma = cubic_gamma(theta, dx, dp).copysign(stp - x)
+        let r = ((gamma - dx) + theta) / (((gamma - dx) + gamma) + dp)
+        let cubic = x + r * (stp - x)
+        let quad = x + ((dx / ((fx - fp) / (stp - x) + dx)) / 2.0) * (stp - x)
+        next = if (cubic - x).abs() < (quad - x).abs() { cubic } else { cubic + (quad - cubic) / 2.0 }
+        s.bracketed = true
+    } else if opposite {
+        let theta = 3.0 * (fx - fp) / (stp - x) + dx + dp
+        let gamma = cubic_gamma(theta, dx, dp).copysign(x - stp)
+        let r = ((gamma - dp) + theta) / (((gamma - dp) + gamma) + dx)
+        let cubic = stp + r * (x - stp)
+        let quad = stp + (dp / (dp - dx)) * (x - stp)
+        next = if (cubic - stp).abs() > (quad - stp).abs() { cubic } else { quad }
+        s.bracketed = true
+    } else if dp.abs() < dx.abs() {
+        let theta = 3.0 * (fx - fp) / (stp - x) + dx + dp
+        let gamma = cubic_gamma(theta, dx, dp).copysign(x - stp)
+        let r = ((gamma - dp) + theta) / ((gamma + (dx - dp)) + gamma)
+        let cubic = if r < 0.0 && gamma != 0.0 { stp + r * (x - stp) } else if stp > x { s.hi } else { s.lo }
+        let quad = stp + (dp / (dp - dx)) * (x - stp)
+        if s.bracketed {
+            next = if (cubic - stp).abs() < (quad - stp).abs() { cubic } else { quad }
+            let edge = stp + 0.66 * (y - stp)
+            next = if stp > x { std.f64.min(edge, next) } else { std.f64.max(edge, next) }
+        } else {
+            next = if (cubic - stp).abs() > (quad - stp).abs() { cubic } else { quad }
+            next = std.f64.min(std.f64.max(next, s.lo), s.hi)
+        }
+    } else if s.bracketed {
+        let theta = 3.0 * (fp - fy) / (y - stp) + dy + dp
+        let gamma = cubic_gamma(theta, dy, dp).copysign(y - stp)
+        let r = ((gamma - dp) + theta) / (((gamma - dp) + gamma) + dy)
+        next = stp + r * (y - stp)
+    } else { next = if stp > x { s.hi } else { s.lo } }
+    if fp > fx {
+        s.y = stp
+        s.fy = fp
+        s.gy = dp
+    } else {
+        if opposite {
+            s.y = x
+            s.fy = fx
+            s.gy = dx
+        }
+        s.x = stp
+        s.fx = fp
+        s.gx = dp
+    }
+    s.stp = next
+}
+/// Magnitude of the cubic interpolation discriminant, scaled against overflow.
+priv fn cubic_gamma(theta: f64, da: f64, db: f64) -> f64 {
+    let s = std.f64.max(theta.abs(), std.f64.max(da.abs(), db.abs()))
+    s * std.f64.max(0.0, (theta / s) * (theta / s) - (da / s) * (db / s)).sqrt()
+}

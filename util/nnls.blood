@@ -1,0 +1,73 @@
+namespace librosa.util
+
+/// Bytes of target data `nnls` optimises at a time, as librosa's `MAX_MEM_BLOCK`.
+const NNLS_BLOCK: u64 = 262144
+
+priv fn nnls_bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// Non-negative least squares: the `x >= 0` minimising `|a @ x - b|^2` for `a` of shape `(m, n)`.
+/// A vector `b` goes to the active-set solver `librosa.linalg.nnls`; `b` of shape `(.., m, N)` is solved in
+/// blocks of columns by L-BFGS-B, started from the clipped pseudo-inverse solution, giving
+/// `(.., n, N)`. Unless given, `options.m` is `n`.
+pub fn nnls(
+    a: librosa.Array,
+    b: librosa.Array,
+    options: Option<librosa.linalg.LbfgsbOptions> = .None,
+) -> librosa.Array fails { librosa.Error } {
+    if a.shape.len() != 2 { fail nnls_bad("a must be 2-dimensional") }
+    let (m, n) = (a.shape[0], a.shape[1])
+    if b.shape.is_empty() { fail nnls_bad("b must have at least 1 dimension") }
+    if b.shape.len() == 1 {
+        let (x, _) = librosa.linalg.nnls(a, b.data)?
+        return librosa.Array.from_vec(move x)
+    }
+    if b.rows() != m { fail nnls_bad("a has $m rows but b has ${b.rows()}") }
+    let shape = b.shape.clone()
+    let nd = shape.len()
+    shape[nd - 2] = n
+    let out = librosa.Array.zeros(move shape)
+    if out.data.is_empty() || b.data.is_empty() { return out }
+    let o = options ?? .{ m: n }
+    let pinv = librosa.linalg.pinv(a)?
+    let (batches, cols) = (b.batches(), b.cols())
+    let step = std.num.max(NNLS_BLOCK / (batches * m * 8), 1)
+    let from: u64 = 0
+    while from < cols {
+        let to = std.num.min(from + step, cols)
+        nnls_block(a, pinv, b, from, to, o, mut out)?
+        from = to
+    }
+    out
+}
+
+/// Solves columns `from..to` of every matrix in the stack as one problem.
+priv fn nnls_block(
+    a: librosa.Array,
+    pinv: librosa.Array,
+    b: librosa.Array,
+    from: u64,
+    to: u64,
+    o: librosa.linalg.LbfgsbOptions,
+    mut out: librosa.Array,
+) fails { librosa.Error } {
+    let (m, n) = (a.shape[0], a.shape[1])
+    let (batches, cols, width) = (b.batches(), b.cols(), to - from)
+    // Stacked matrices are laid side by side, which leaves the objective unchanged.
+    let wide = batches * width
+    let target = librosa.Array.zeros([m, wide])
+    for k in 0..batches {
+        for i in 0..m {
+            for j in 0..width { target.data[i * wide + k * width + j] = b.data[(k * m + i) * cols + from + j] }
+        }
+    }
+    let start = librosa.linalg.matmul(pinv, target)?
+    for v in mut start.data { v = std.f64.max(v, 0.0) }
+    let zeros = Vec.filled<f64>(n * wide, 0.0)
+    let k = 1.0 / (m * wide).to_f64()
+    let found = librosa.linalg.fmin_l_bfgs_b({ x, mut g => librosa.linalg.half_squares(a, target, k, x, mut g) }, start.data, zeros, [], o)?
+    for q in 0..batches {
+        for i in 0..n {
+            for j in 0..width { out.data[(q * n + i) * cols + from + j] = found.x[i * wide + q * width + j] }
+        }
+    }
+}

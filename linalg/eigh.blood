@@ -1,0 +1,299 @@
+namespace librosa.linalg
+
+/// Eigenvalues in ascending order; column `j` of `vectors` belongs to `values[j]`.
+/// The sign of each vector is arbitrary, as it is in NumPy.
+pub struct Eigh { pub values: Vec<f64>, pub vectors: librosa.Array }
+
+/// Which eigenpairs `eigh` computes.
+@derive(Copy, Eq, Show)
+pub enum EighRange {
+    All
+    /// The `k` smallest eigenvalues.
+    Smallest { k: u64 }
+    /// The `k` largest eigenvalues, still in ascending order.
+    Largest { k: u64 }
+}
+
+/// Eigendecomposition of a real symmetric matrix; only its lower triangle is read.
+/// Asking for a few eigenpairs costs roughly a quarter of the full decomposition or less.
+pub fn eigh(a: librosa.Array, range: EighRange = .All) -> Eigh fails { librosa.Error } {
+    let n = square(a, "a")?
+    if !all_finite(a.data) { fail bad("a must be finite") }
+    let k = match range { .All => n, .Smallest(k) => k, .Largest(k) => k }
+    if k > n { fail bad("cannot compute $k eigenpairs of a $n x $n matrix") }
+    if n == 0 || k == 0 { return Eigh { values: [], vectors: librosa.Array.zeros([n, 0]) } }
+    let scale = max_abs(a.data)
+    if scale == 0.0 { scale = 1.0 }
+    let w = [x / scale for x in a.data]
+    let (d, e, tau) = tridiagonalize(mut w, n)
+    // Rows of `z` are eigenvectors until the final transpose.
+    let z = librosa.Array.zeros([k, n])
+    let values: Vec<f64> = []
+    if 2 * k > n {
+        let full = eye(n)
+        for i in 0..n { back_transform(w, tau, n, mut full.data.items.slice_mut(i * n, (i + 1) * n)) }
+        tridiagonal_ql(mut d, mut e, mut full.data, n)?
+        let order = ascending_order(d)
+        let first = if range is .Largest(_) { n - k } else { 0 }
+        for r in 0..k {
+            let src = order[first + r]
+            values.push(d[src] * scale)
+            for j in 0..n { z.data[r * n + j] = full.data[src * n + j] }
+        }
+    } else {
+        for v in tridiagonal_some(d, mut e, k, range is .Largest(_), mut z.data)? { values.push(v * scale) }
+        for r in 0..k { back_transform(w, tau, n, mut z.data.items.slice_mut(r * n, (r + 1) * n)) }
+    }
+    Eigh { values: move values, vectors: z.transpose() }
+}
+
+priv fn ascending_order(d: [f64]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..d.len()]
+    order.sort_by({ p, q => if d[p] < d[q] { .Less } else if d[p] > d[q] { .Greater } else { p.cmp(q) } })
+    order
+}
+
+/// Householder reduction of the lower triangle of `a` to a tridiagonal matrix with diagonal `d` and
+/// off-diagonal `e` (`e[i]` couples `i` and `i + 1`). Row `i` keeps the reflector over `0..i`.
+priv fn tridiagonalize(mut a: Vec<f64>, n: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let d = Vec.filled<f64>(n, 0.0)
+    let e = Vec.filled<f64>(n, 0.0)
+    let tau = Vec.filled<f64>(n, 0.0)
+    let v = Vec.filled<f64>(n, 0.0)
+    let p = Vec.filled<f64>(n, 0.0)
+    for step in 0..n - 1 {
+        let i = n - 1 - step
+        let at = i * n
+        d[i] = a[at + i]
+        let tail = norm(a.view_of()[at..at + i - 1])
+        let alpha = a[at + i - 1]
+        if tail == 0.0 {
+            e[i - 1] = alpha
+            continue
+        }
+        let beta = 0.0 - alpha.hypot(tail).copysign(alpha)
+        let t = (beta - alpha) / beta
+        for j in 0..i - 1 {
+            a[at + j] /= alpha - beta
+            v[j] = a[at + j]
+            p[j] = 0.0
+        }
+        a[at + i - 1] = 1.0
+        v[i - 1] = 1.0
+        p[i - 1] = 0.0
+        e[i - 1] = beta
+        tau[i] = t
+        for r in 0..i {
+            let row = a.view_of()[r * n..r * n + r]
+            p[r] += dot(row, v.view_of()[0..r]) + a[r * n + r] * v[r]
+            axpy(v[r], row, mut p.items.slice_mut(0, r))
+        }
+        for r in 0..i { p[r] *= t }
+        let h = -0.5 * t * dot(p.view_of()[0..i], v.view_of()[0..i])
+        axpy(h, v.view_of()[0..i], mut p.items.slice_mut(0, i))
+        for r in 0..i {
+            axpy(0.0 - v[r], p.view_of()[0..r + 1], mut a.items.slice_mut(r * n, r * n + r + 1))
+            axpy(0.0 - p[r], v.view_of()[0..r + 1], mut a.items.slice_mut(r * n, r * n + r + 1))
+        }
+    }
+    d[0] = a[0]
+    (move d, move e, move tau)
+}
+
+/// Takes an eigenvector of the tridiagonal matrix to one of the original matrix.
+priv fn back_transform(a: [f64], tau: [f64], n: u64, mut x: [f64]) {
+    for i in 1..n {
+        if tau[i] != 0.0 { reflect(tau[i], a[i * n..i * n + i], mut x[0..i]) }
+    }
+}
+
+/// Implicit QL iteration on a tridiagonal matrix. `d` becomes the unsorted eigenvalues; the rows of
+/// `z`, `width` long, are rotated along. `z` may be empty.
+priv fn tridiagonal_ql(mut d: [f64], mut e: [f64], mut z: [f64], width: u64) fails { librosa.Error } {
+    let n = d.len()
+    let vectors = !z.is_empty()
+    for l in 0..n {
+        let tries: u64 = 0
+        loop {
+            let m = l
+            while m + 1 < n && !negligible(d[m], e[m], d[m + 1]) { m += 1 }
+            if m == l { break }
+            if tries == 60 { fail bad("eigenvalue iteration did not converge") }
+            tries += 1
+            let g = (d[l + 1] - d[l]) / (2.0 * e[l])
+            let r = g.hypot(1.0)
+            g = d[m] - d[l] + e[l] / (g + r.copysign(g))
+            let (s, c, p) = (1.0f64, 1.0f64, 0.0f64)
+            let i = m
+            let split = false
+            while i > l {
+                i -= 1
+                let f = s * e[i]
+                let b = c * e[i]
+                r = f.hypot(g)
+                e[i + 1] = r
+                if r == 0.0 {
+                    d[i + 1] -= p
+                    e[m] = 0.0
+                    split = true
+                    break
+                }
+                s = f / r
+                c = g / r
+                g = d[i + 1] - p
+                r = (d[i] - g) * s + 2.0 * c * b
+                p = s * r
+                d[i + 1] = g + p
+                g = c * r - b
+                if vectors { rotate(mut z, i * width, (i + 1) * width, width, c, s) }
+            }
+            if !split {
+                d[l] -= p
+                e[l] = g
+                e[m] = 0.0
+            }
+        }
+    }
+}
+priv fn negligible(a: f64, e: f64, b: f64) -> bool {
+    // The absolute term suits a matrix scaled to a largest element of about one.
+    e.abs() <= std.f64.EPSILON * (a.abs() + b.abs()) || e.abs() < 1e-18
+}
+
+@derive(Copy)
+priv struct Found { value: f64, from: u64, to: u64 }
+
+/// The `k` smallest or largest eigenpairs of a tridiagonal matrix. Eigenvalues come from QL without
+/// vectors, eigenvectors from inverse iteration; both treat each unreduced block separately.
+priv fn tridiagonal_some(d: [f64], mut e: [f64], k: u64, largest: bool, mut z: [f64]) -> Vec<f64> fails { librosa.Error } {
+    let n = d.len()
+    let found: Vec<Found> = Vec.with_capacity(n)
+    let no_vectors: Vec<f64> = []
+    let from: u64 = 0
+    for i in 0..n {
+        if i + 1 < n && !negligible(d[i], e[i], d[i + 1]) { continue }
+        e[i] = 0.0
+        let to = i + 1
+        let vals = d[from..to].to_vec()
+        let off = e[from..to].to_vec()
+        tridiagonal_ql(mut vals, mut off, mut no_vectors, 0)?
+        for v in vals { found.push(Found { value: v, from, to }) }
+        from = to
+    }
+    found.sort_by({ p, q => if p.value < q.value { .Less } else if p.value > q.value { .Greater } else { p.from.cmp(q.from) } })
+    let first = if largest { n - k } else { 0 }
+    let rng = std.rand.seeded(1)
+    let values: Vec<f64> = []
+    for r in 0..k {
+        let f = found[first + r]
+        values.push(f.value)
+        // Orthogonalise against earlier vectors of the block that belong to close eigenvalues.
+        let size = block_norm(d[f.from..f.to], e[f.from..f.to])
+        let near: Vec<u64> = []
+        let last = f.value
+        let step = r
+        while step > 0 {
+            step -= 1
+            let g = found[first + step]
+            if g.from != f.from { continue }
+            if last - g.value > 1e-3 * size { break }
+            near.push(step)
+            last = g.value
+        }
+        // Equal eigenvalues get distinct shifts, or every start would lead to the same vector.
+        let shift = f.value + near.len().to_f64() * 10.0 * std.f64.EPSILON * size
+        let x = inverse_iteration(d[f.from..f.to], e[f.from..f.to], shift, size, mut rng, near, z, n, f.from)?
+        for j in 0..x.len() { z[r * n + f.from + j] = x[j] }
+    }
+    values
+}
+priv fn block_norm(d: [f64], e: [f64]) -> f64 {
+    let m = 0.0
+    for i in 0..d.len() {
+        let s = d[i].abs() + e[i].abs() + if i > 0 { e[i - 1].abs() } else { 0.0 }
+        if s > m { m = s }
+    }
+    m
+}
+
+/// A unit eigenvector of one block for the eigenvalue near `shift`, orthogonal to the rows `near` of `z`.
+priv fn inverse_iteration(
+    d: [f64],
+    e: [f64],
+    shift: f64,
+    size: f64,
+    mut rng: std.rand.Rng,
+    near: [u64],
+    z: [f64],
+    n: u64,
+    at: u64,
+) -> Vec<f64> fails { librosa.Error } {
+    let m = d.len()
+    if m == 1 { return [1.0] }
+    // LU with partial pivoting: `u0`, `u1`, `u2` are the diagonals of U.
+    let u0 = [x - shift for x in d]
+    let u1 = e.to_vec()
+    let u2 = Vec.filled<f64>(m, 0.0)
+    let mult = Vec.filled<f64>(m, 0.0)
+    let swapped = Vec.filled<bool>(m, false)
+    let least = std.f64.EPSILON * size
+    for i in 0..m - 1 {
+        let sub = e[i]
+        if sub.abs() > u0[i].abs() {
+            swapped[i] = true
+            let f = u0[i] / sub
+            mult[i] = f
+            u0[i] = sub
+            let t = u1[i]
+            u1[i] = u0[i + 1]
+            u2[i] = u1[i + 1]
+            u0[i + 1] = t - f * u1[i]
+            u1[i + 1] = 0.0 - f * u2[i]
+        } else {
+            if u0[i] == 0.0 { u0[i] = least }
+            mult[i] = sub / u0[i]
+            u0[i + 1] -= mult[i] * u1[i]
+        }
+    }
+    for u in mut u0 { if u.abs() < least { u = least.copysign(u) } }
+    let x = [rng.unit() - 0.5 for _i in 0..m]
+    let good: u64 = 0
+    for _try in 0..12u64 {
+        normalize_row(mut x)
+        for i in 0..m - 1 {
+            if swapped[i] {
+                let t = x[i]
+                x[i] = x[i + 1]
+                x[i + 1] = t - mult[i] * x[i]
+            } else { x[i + 1] -= mult[i] * x[i] }
+        }
+        for step in 0..m {
+            let i = m - 1 - step
+            let s = x[i]
+            if i + 1 < m { s -= u1[i] * x[i + 1] }
+            if i + 2 < m { s -= u2[i] * x[i + 2] }
+            x[i] = s / u0[i]
+        }
+        let growth = norm(x)
+        normalize_row(mut x)
+        for _pass in 0..2u64 {
+            for r in near {
+                let q = z[r * n + at..r * n + at + m]
+                axpy(0.0 - dot(q, x), q, mut x)
+            }
+        }
+        let left = norm(x)
+        if left < 1e-3 {
+            for i in 0..m { x[i] = rng.unit() - 0.5 }
+            continue
+        }
+        normalize_row(mut x)
+        if growth * left > 0.01 / (std.f64.EPSILON * size * m.to_f64()) { good += 1 }
+        if good == 3 { return x }
+    }
+    fail bad("inverse iteration did not converge")
+}
+priv fn normalize_row(mut x: [f64]) {
+    let s = 1.0 / norm(x)
+    for v in mut x { v *= s }
+}
