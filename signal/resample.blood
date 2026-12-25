@@ -196,7 +196,8 @@ pub fn resample_sinc(y: librosa.Array, orig: f64, target: f64, quality: SincQual
         .High => SincKernel.new(ratio, 0.92, 130.0)
         .VeryHigh => SincKernel.new(ratio, 0.92, 175.0)
     }
-    let width = 2 * (kernel.half.ceil().to_u64() + 1)
+    // A row that reaches `n` samples to both sides covers the whole line.
+    let width = 2 * (kernel.half.min(n.to_f64()).ceil().to_u64() + 1)
     // Rows repeat with period `up`; tabulate them when that saves work and fits in memory.
     let tabulate = up > 0 && up <= size && up * width <= 8388608
     let rows = Vec.filled<f64>(if tabulate { up * width } else { width }, 0.0)

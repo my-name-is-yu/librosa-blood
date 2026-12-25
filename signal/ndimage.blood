@@ -26,8 +26,9 @@ priv enum WindowOp {
 /// Slides a window of `size` samples along one axis.
 priv fn windowed(x: librosa.Array, size: u64, op: WindowOp, opts: FilterOptions) -> librosa.Array fails { librosa.Error } {
     if size == 0 { fail bad_parameter("the filter size must be positive") }
-    let before = (size / 2).to_i64() + opts.origin
-    if before < 0 || before >= size.to_i64() { fail bad_parameter("invalid filter origin ${opts.origin}") }
+    let centre = (size / 2).to_i64()
+    if opts.origin < -centre || opts.origin >= size.to_i64() - centre { fail bad_parameter("invalid filter origin ${opts.origin}") }
+    let before = centre + opts.origin
     require_samples(x)?
     let n = x.shape[resolve_axis(x, opts.axis)?]
     // Output `i` sees `ext[i..i + size]`.
@@ -130,6 +131,7 @@ pub fn convolve1d(x: librosa.Array, weights: [f64], opts: FilterOptions = .{}) -
     let w = weights.to_vec()
     w.reverse()
     let n = w.len()
+    if opts.origin == std.i64.MIN { fail bad_parameter("invalid filter origin ${opts.origin}") }
     let mirrored = FilterOptions { origin: mirrored_origin(n, opts.origin), ..opts }
     windowed(x, n, .Weights(move w), mirrored)?
 }
@@ -190,13 +192,15 @@ pub fn rotate(x: librosa.Array, angle: f64) -> librosa.Array fails { librosa.Err
     let oy = (span([0.0, s * ix, c * iy, c * iy + s * ix]) + 0.5).to_u64()
     let ox = (span([0.0, c * ix, -s * iy, c * ix - s * iy]) + 0.5).to_u64()
     let (hy, hx) = ((oy.to_f64() - 1.0) / 2.0, (ox.to_f64() - 1.0) / 2.0)
-    let shift_y = (iy - 1.0) / 2.0 - (c * hy + s * hx)
-    let shift_x = (ix - 1.0) / 2.0 - (-s * hy + c * hx)
+    // Rounding decides whether a point on the edge of the input counts as inside. These fused
+    // products and the order of the sums below give the same edge points as SciPy.
+    let shift_y = (iy - 1.0) / 2.0 - c.fma(hy, s * hx)
+    let shift_x = (ix - 1.0) / 2.0 - (-s).fma(hy, c * hx)
     let out = librosa.Array.zeros([oy, ox])
     for r in 0..oy {
         for q in 0..ox {
-            let y = c * r.to_f64() + s * q.to_f64() + shift_y
-            let t = -s * r.to_f64() + c * q.to_f64() + shift_x
+            let y = shift_y + c * r.to_f64() + s * q.to_f64()
+            let t = shift_x - s * r.to_f64() + c * q.to_f64()
             if y < 0.0 || y > iy - 1.0 || t < 0.0 || t > ix - 1.0 { continue }
             let (wy, wx) = (quintic_weights(y - y.floor()), quintic_weights(t - t.floor()))
             let acc: f64 = 0.0
@@ -222,14 +226,32 @@ priv fn span(xs: [f64]) -> f64 {
     hi - lo
 }
 
-/// Exact at multiples of 90 degrees.
+/// Exact at multiples of 90 degrees. The reduction and polynomials are those of Cephes, which SciPy
+/// uses too, so that both round alike.
 priv fn sin_cos_degrees(angle: f64) -> (f64, f64) {
-    let a = angle.rem_euclid(360.0)
-    if a == 0.0 { return (0.0, 1.0) }
-    if a == 90.0 { return (1.0, 0.0) }
-    if a == 180.0 { return (0.0, -1.0) }
-    if a == 270.0 { return (-1.0, 0.0) }
-    (angle * std.f64.PI / 180.0).sin_cos()
+    let a = angle.abs()
+    let octant = (a / 45.0).floor()
+    let k = octant.rem_euclid(8.0).to_u64()
+    if k % 2 == 1 {
+        octant += 1.0
+        k = (k + 1) % 8
+    }
+    let z = (a - octant * 45.0) * 0.017453292519943295
+    let u = z * z
+    let s = z + z * (u * polynomial(u, SIN_COEFFS))
+    let c = 1.0 - u * polynomial(u, COS_COEFFS)
+    let (sin, cos) = match k { 0 => (s, c), 2 => (c, -s), 4 => (-s, -c), _ => (-c, s) }
+    (if angle < 0.0 { -sin } else { sin }, cos)
+}
+priv const SIN_COEFFS: [f64; 6] = [1.5896230157221844e-10, -2.5050747762850355e-8, 2.7557313621385676e-6,
+    -0.0001984126982958954, 0.008333333333322118, -0.1666666666666663]
+priv const COS_COEFFS: [f64; 7] = [1.1367817138204455e-11, -2.0875883375768363e-9, 2.7557315542981663e-7,
+    -2.480158729361863e-5, 0.0013888888888880667, -0.04166666666666664, 0.5]
+/// Horner's scheme, highest power first.
+priv fn polynomial(x: f64, coeffs: [f64]) -> f64 {
+    let acc: f64 = 0.0
+    for c in coeffs { acc = acc * x + c }
+    acc
 }
 
 /// Quintic B-spline weights of the samples at offsets `-2..=3` from a point `f` past sample 0.

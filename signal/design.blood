@@ -3,13 +3,37 @@ namespace librosa.signal
 @derive(Copy, Eq, Show)
 pub enum BandType { Lowpass, Highpass, Bandpass, Bandstop }
 
+/// The families of filters that `iirdesign` can choose from.
+@derive(Copy, Eq, Show)
+pub enum FilterFamily {
+    /// Ripples in both bands, for the lowest order.
+    Elliptic
+    /// Flat in both bands.
+    Butterworth
+    /// Ripples in the passband.
+    ChebyshevI
+    /// Ripples in the stopband.
+    ChebyshevII
+}
+
+/// The family for one of SciPy's `ftype` names: `ellip`, `butter`, `cheby1` or `cheby2`.
+pub fn FilterFamily.parse(name: str) -> FilterFamily fails { librosa.Error } {
+    match name {
+        "ellip" | "elliptic" => .Elliptic
+        "butter" | "butterworth" => .Butterworth
+        "cheby1" | "chebyshev1" | "chebyshevi" => .ChebyshevI
+        "cheby2" | "chebyshev2" | "chebyshevii" => .ChebyshevII
+        _ => fail bad_parameter("ftype=$name is not a filter family")
+    }
+}
+
 /// A digital filter as zeros, poles and gain.
 pub struct Zpk { pub z: Vec<librosa.Complex>, pub p: Vec<librosa.Complex>, pub k: f64 }
 
 /// A transfer function: numerator `b` and denominator `a`, in falling powers of `z`.
 pub struct Ba { pub b: Vec<f64>, pub a: Vec<f64> }
 
-/// The lowest elliptic order that meets a specification, with its critical frequencies.
+/// The lowest order that meets a specification, with its critical frequencies.
 pub struct FilterOrder { pub n: u64, pub wn: Vec<f64> }
 
 priv fn cplx(re: f64, im: f64) -> librosa.Complex { librosa.Complex { re, im } }
@@ -155,6 +179,36 @@ priv fn ellip_prototype(n: u64, rp: f64, rs: f64) -> Zpk fails { librosa.Error }
     Zpk { z: move z, p: move p, k }
 }
 
+/// The analog lowpass prototype of order `n` with ripple `rp` and attenuation `rs` where the family
+/// has them.
+priv fn prototype(family: FilterFamily, n: u64, rp: f64, rs: f64) -> Zpk fails { librosa.Error } {
+    let turns = [std.f64.PI * ((2 * i + 1).to_f64() - n.to_f64()) / (2 * n).to_f64() for i in 0..n]
+    match family {
+        .Elliptic => ellip_prototype(n, rp, rs)?
+        .Butterworth => Zpk { z: [], p: [cplx(-t.cos(), -t.sin()) for t in turns], k: 1.0 }
+        .ChebyshevI => {
+            if n == 0 { return Zpk { z: [], p: [], k: 10.0f64.pow(-rp / 20.0) } }
+            let eps_sq = pow10m1(0.1 * rp)
+            let mu = asinh(1.0 / eps_sq.sqrt()) / n.to_f64()
+            let p = [cneg(csinh(mu, t)) for t in turns]
+            let k = cproduct([cneg(x) for x in p]).re
+            Zpk { z: [], p: move p, k: if n % 2 == 0 { k / (1.0 + eps_sq).sqrt() } else { k } }
+        }
+        .ChebyshevII => {
+            let mu = asinh(pow10m1(0.1 * rs).sqrt()) / std.num.max(n, 1).to_f64()
+            let p = [cplx(-1.0, 0.0).div(csinh(mu, t)) for t in turns]
+            let z = [cplx(0.0, 1.0 / t.sin()) for t in turns if t != 0.0]
+            let k = cproduct([cneg(x) for x in p]).div(cproduct([cneg(x) for x in z])).re
+            Zpk { z: move z, p: move p, k }
+        }
+    }
+}
+/// `sinh(re + i im)`.
+priv fn csinh(re: f64, im: f64) -> librosa.Complex {
+    let (s, c) = im.sin_cos()
+    cplx(re.sinh() * c, re.cosh() * s)
+}
+
 /// Both roots `s` of the band transform `s^2 - 2 q s + w0^2 = 0`, sums first.
 priv fn band_roots(q: [librosa.Complex], wo: f64) -> Vec<librosa.Complex> {
     let r = [csqrt(x.mul(x).sub(cplx(wo * wo, 0.0))) for x in q]
@@ -172,7 +226,12 @@ pub fn ellip(n: u64, rp: f64, rs: f64, wn: [f64], btype: BandType) -> Zpk fails 
     for w in wn { if !(w > 0.0 && w < 1.0) { fail bad_parameter("critical frequencies must lie between 0 and 1") } }
     if banded && !(wn[0] < wn[1]) { fail bad_parameter("wn[0] must be less than wn[1]") }
     if !(rp > 0.0) || !(rs > 0.0) { fail bad_parameter("ripple and attenuation must be positive") }
-    let Zpk { z, p, k } = ellip_prototype(n, rp, rs)?
+    from_prototype(ellip_prototype(n, rp, rs)?, wn, btype)
+}
+
+/// The digital filter with critical frequencies `wn` made from an analog lowpass prototype.
+priv fn from_prototype(move lowpass: Zpk, wn: [f64], btype: BandType) -> Zpk {
+    let Zpk { z, p, k } = move lowpass
     let degree = p.len() - z.len()
     let warped = [4.0 * (std.f64.PI * w / 2.0).tan() for w in wn]
     match btype {
@@ -235,12 +294,19 @@ priv fn check_bands(wp: [f64], ws: [f64], gpass: f64, gstop: f64) -> BandType fa
 /// passband and at least `gstop` dB in the stopband. Edges are fractions of the Nyquist
 /// frequency. Bandstop specifications, which need a numerical search, are `Unsupported`.
 pub fn ellipord(wp: [f64], ws: [f64], gpass: f64, gstop: f64) -> FilterOrder fails { librosa.Error } {
-    let btype = check_bands(wp, ws, gpass, gstop)?
+    lowest_order(.Elliptic, wp, ws, gpass, gstop, check_bands(wp, ws, gpass, gstop)?)?
+}
+
+/// Higher orders than this come only from band edges that all but touch.
+priv const MAX_ORDER: f64 = 1000.0
+
+priv fn lowest_order(family: FilterFamily, wp: [f64], ws: [f64], gpass: f64, gstop: f64, btype: BandType) -> FilterOrder fails { librosa.Error } {
     if btype is .Bandstop {
-        fail librosa.Error.Unsupported { message: "ellipord does not handle bandstop specifications" }
+        fail librosa.Error.Unsupported { message: "order selection does not handle bandstop specifications" }
     }
     let pass = [(std.f64.PI * w / 2.0).tan() for w in wp]
     let stop = [(std.f64.PI * w / 2.0).tan() for w in ws]
+    // The stopband edge of the equivalent lowpass filter with its passband edge at 1.
     let nat = std.f64.INFINITY
     for s in stop {
         let r = match btype {
@@ -250,19 +316,44 @@ pub fn ellipord(wp: [f64], ws: [f64], gpass: f64, gstop: f64) -> FilterOrder fai
         }
         nat = nat.min(r.abs())
     }
-    let arg1 = pow10m1(0.1 * gpass) / pow10m1(0.1 * gstop)
-    let arg0 = 1.0 / nat * (1.0 / nat)
-    let n = (ellipk(arg0) * ellipk_comp(arg1) / (ellipk_comp(arg0) * ellipk(arg1))).ceil()
-    if !n.is_finite() { fail bad_parameter("no elliptic filter meets this specification") }
-    FilterOrder { n: n.to_u64(), wn: [x.atan() * 2.0 / std.f64.PI for x in pass] }
+    let (eps_pass, eps_stop) = (pow10m1(0.1 * gpass), pow10m1(0.1 * gstop))
+    let steepness = acosh((eps_stop / eps_pass).sqrt())
+    let exact = match family {
+        .Elliptic => {
+            let (arg0, arg1) = (1.0 / nat * (1.0 / nat), eps_pass / eps_stop)
+            ellipk(arg0) * ellipk_comp(arg1) / (ellipk_comp(arg0) * ellipk(arg1))
+        }
+        .Butterworth => (eps_stop / eps_pass).log10() / (2.0 * nat.log10())
+        .ChebyshevI | .ChebyshevII => steepness / acosh(nat)
+    }
+    let n = exact.ceil()
+    if !(n >= 0.0 && n <= MAX_ORDER) { fail bad_parameter("no practical filter meets this specification") }
+    // How far the critical frequency of the lowpass prototype lies from its passband edge.
+    let edge = match family {
+        .Elliptic | .ChebyshevI => 1.0
+        .Butterworth => eps_pass.pow(-1.0 / (2.0 * n))
+        .ChebyshevII => (steepness / n).cosh()
+    }
+    let critical: Vec<f64> = match btype {
+        .Lowpass => [pass[0] * edge]
+        .Highpass => [pass[0] / edge]
+        .Bandpass | .Bandstop => if edge == 1.0 { [pass[0], pass[1]] } else {
+            let half = edge * (pass[1] - pass[0]) / 2.0
+            let mid = (half * half + pass[0] * pass[1]).sqrt()
+            [mid - half, mid + half]
+        }
+    }
+    FilterOrder { n: n.to_u64(), wn: [x.atan() * 2.0 / std.f64.PI for x in critical] }
 }
 
-/// `scipy.signal.iirdesign` for digital elliptic filters: the smallest one that meets the
-/// specification of `ellipord`. Convert the result with `to_sos` or `to_ba`.
-pub fn iirdesign(wp: [f64], ws: [f64], gpass: f64, gstop: f64) -> Zpk fails { librosa.Error } {
+/// `scipy.signal.iirdesign` for digital filters: the smallest filter of a family that loses at most
+/// `gpass` dB in the passband and at least `gstop` dB in the stopband. Edges are fractions of the
+/// Nyquist frequency. Bandstop specifications are `Unsupported`. Convert the result with `to_sos`
+/// or `to_ba`.
+pub fn iirdesign(wp: [f64], ws: [f64], gpass: f64, gstop: f64, family: FilterFamily = .Elliptic) -> Zpk fails { librosa.Error } {
     let btype = check_bands(wp, ws, gpass, gstop)?
-    let ord = ellipord(wp, ws, gpass, gstop)?
-    ellip(ord.n, gpass, gstop, ord.wn, btype)?
+    let FilterOrder { n, wn } = lowest_order(family, wp, ws, gpass, gstop, btype)?
+    from_prototype(prototype(family, n, gpass, gstop)?, wn, btype)
 }
 
 /// The monic polynomial with these roots, which come in conjugate pairs.
