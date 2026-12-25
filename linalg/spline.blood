@@ -28,13 +28,14 @@ pub fn make_interp_spline(x: [f64], y: librosa.Array, k: u64 = 3, ends: SplineEn
     for i in 1..n { if x[i] <= x[i - 1] { fail bad("x must be strictly increasing") } }
     let natural = ends is .Natural
     if natural && k != 3 { fail bad("natural end conditions need a cubic spline") }
+    // Natural ends stand in for two of the points.
+    if n < (if natural { 2 } else { k + 1 }) { fail bad("a spline of degree $k needs more than $n points") }
     if k < 2 {
         let t = x.to_vec()
         t.push(x[n - 1])
         if k == 1 { t = [if i == 0 { x[0] } else { x[std.num.min(i - 1, n - 1)] } for i in 0..n + 2] }
         return BSpline { t: move t, c: y.clone(), k }
     }
-    if n < 2 || (!natural && n < k + 1) { fail bad("a spline of degree $k needs more than $n points") }
     let t = Vec.filled<f64>(k + 1, x[0])
     if natural { for i in 1..n - 1 { t.push(x[i]) } }
     else if k == 3 { for i in 2..n - 2 { t.push(x[i]) } }
@@ -73,9 +74,9 @@ pub fn BSpline.eval(s: BSpline, x: [f64], extrapolate: bool = true) -> librosa.A
     let k = s.k
     let size = s.t.len() - k - 1
     let width = s.c.data.len() / s.c.shape[0]
-    if k == 3 && width == 1 && extrapolate {
-        return librosa.Array.new([x.len()], eval_cubic(s.t, s.c.data, x))
-    }
+    let shape = s.c.shape.clone()
+    shape[0] = x.len()
+    if k == 3 && width == 1 && extrapolate { return librosa.Array.new(move shape, eval_cubic(s.t, s.c.data, x)) }
     let out: Vec<f64> = Vec.with_capacity(x.len() * width)
     let at = k
     for v in x {
@@ -91,8 +92,6 @@ pub fn BSpline.eval(s: BSpline, x: [f64], extrapolate: bool = true) -> librosa.A
             out.push(sum)
         }
     }
-    let shape = s.c.shape.clone()
-    shape[0] = x.len()
     librosa.Array.new(move shape, move out)
 }
 

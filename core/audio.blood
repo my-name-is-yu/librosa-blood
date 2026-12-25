@@ -163,7 +163,7 @@ pub fn autocorrelate(y: Array, max_size: Option<u64> = .None) -> Array {
             im[k] = 0.0
         }
         plan.inverse(mut work)
-        plan.unload(work, 0, mut out.slice_mut(r * size, (r + 1) * size))
+        plan.unload(work, 0, 0, mut out.slice_mut(r * size, (r + 1) * size))
     }
     Array.new(move shape, move out)
 }

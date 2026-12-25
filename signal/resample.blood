@@ -44,7 +44,7 @@ priv fn ResamplePlans.run(p: ResamplePlans, x: [f64], mut out: [f64]) {
         im[m / 2] *= edge
     }
     p.backward.inverse(mut w)
-    p.backward.unload(w, 0, mut out)
+    p.backward.unload(w, 0, 0, mut out)
 }
 
 pub fn greatest_common_divisor(a: u64, b: u64) -> u64 {

@@ -30,7 +30,7 @@ priv fn point_cost(n: u64) -> f64 {
 /// The best lengths of the columns and rows for `n` points, if splitting pays off. For a smooth `n` it only does
 /// when the first pass cannot use vectors.
 priv fn split_lengths(n: u64) -> Option<(u64, u64)> {
-    if n < SPLIT_FROM || (is_smooth(n) && n % 4 == 0) { return .None }
+    if n < SPLIT_FROM || (is_smooth(n) && (n % 4 == 0 || n % 5 == 0 || n % 7 == 0)) { return .None }
     let (best, cost) = (0u64, if is_smooth(n) { std.f64.INFINITY } else { point_cost(n) })
     let a: u64 = 2
     while a * a <= n {

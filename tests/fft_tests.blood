@@ -34,8 +34,8 @@ priv fn impulse_error(p: librosa.fft.Plan, lanes: u64, backward: bool) -> f64 {
 test "Transforms of single impulses are exact to a few units in the last place" {
     // Powers of two, every radix, and lengths that are split.
     let direct = [
-        1u64, 2, 3, 4, 5, 6, 7, 8, 11, 13, 16, 60, 64, 98, 200, 343, 1024, 2048, 3528, 4096, 5005, 16384, 16875, 22050, 32768
-        100100, 131072
+        1u64, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 16, 22, 26, 35, 54, 60, 64, 98, 162, 200, 343, 1024, 1155, 2048, 3528, 4096, 5005
+        16384, 16875, 19683, 20449, 22050, 32768, 100100, 131072
     ]
     // Lengths that need a convolution, some of them split too.
     let indirect = [17u64, 31, 1009, 16411, 17017, 17527]
@@ -69,30 +69,14 @@ test "Real transforms of any length and any number of lanes agree with the compl
                 }
                 p.inverse(mut w)
                 let y = Vec.filled<f64>(n, 1.0)
-                p.unload(w, 0, mut y)
+                p.unload(w, 0, 0, mut y)
                 for i in 0..n { error = error.maximum((y[i] - padded[i].re).abs()) }
-                assert error < 1e-14 * n.to_f64().sqrt() || "$n x $lanes, $given given: $error" == ""
-            }
-        }
-    }
-}
-
-test "Pieces of a signal come back from a transform and its inverse" {
-    let x = [i.to_f64() for i in 0..600]
-    for n in [1u64, 2, 6, 7, 16] {
-        let p = librosa.fft.Plan.new(n)
-        let w = p.work(4)
-        p.load_pieces(mut w, x[3..], 5)
-        p.forward_work(mut w)
-        p.inverse_work(mut w)
-        for (from, step) in [(0u64, n), (n / 2, n - n / 2), (0, 1)] {
-            for count in [8 * step, 8 * step - 1, 4 * step, 1] {
-                let y = Vec.filled<f64>(count, 0.0)
-                p.unload_pieces(w, from, step, mut y)
-                for i in 0..count {
-                    let want = x[3 + i / step * 5 + from + i % step]
-                    assert (y[i] / n.to_f64() - want).abs() < 1e-11 || "$n, $from + $step: $i" == ""
+                for from in [n / 3, n / 2 / 2 * 2, n] {
+                    let part = Vec.filled<f64>((n - from) * 2 / 3, 1.0)
+                    p.unload(w, 0, from, mut part)
+                    assert part.view_of() == y.view_of()[from..from + part.len()]
                 }
+                assert error < 1e-14 * n.to_f64().sqrt() || "$n x $lanes, $given given: $error" == ""
             }
         }
     }

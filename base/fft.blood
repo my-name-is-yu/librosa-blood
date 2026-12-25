@@ -31,7 +31,8 @@ priv struct Stage { radix: u64, m: u64, tw: u64 }
 pub struct Plan {
     pub n: u64
     priv stages: Vec<Stage>
-    /// `exp(-2 pi i p k / (radix m))` for each stage, group `p < m` and `0 < k < radix`.
+    /// `exp(-2 pi i p k / (radix m))` for each stage, group `p < m` and `0 < k < radix`. `k` changes fastest, but
+    /// slowest for a first stage of radix 4.
     priv tw_re: Vec<f64>
     priv tw_im: Vec<f64>
     /// The plan of the Bluestein convolution, if there is one.
@@ -186,10 +187,11 @@ priv fn stage_radices(n: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     // Long transforms gain from fewer passes, although their points are too many places apart for the cache.
     let sixteens = if n > 65536 && fours > 0 { (fours - 1) / 2 } else { 0 }
-    // A single transform can only use vectors after the first pass, which should be a short one.
+    // Radix 4 comes first, since the first pass is the hardest to vectorize for a single transform.
     for _ in 0..fours - 2 * sixteens { out.push(4) }
     for _ in 0..sixteens { out.push(16) }
-    for radix in [2u64, 3, 5, 7, 11, 13] {
+    // Without a radix 4, a long first pass makes room for vectors in the next one.
+    for radix in if fours > 0 { [2u64, 3, 5, 7, 11, 13] } else { [7u64, 5, 3, 2, 11, 13] } {
         while left % radix == 0 {
             left /= radix
             out.push(radix)
@@ -211,6 +213,18 @@ priv fn smooth_plan(n: u64) -> Plan {
     for radix in radices {
         let m = left / radix
         p.stages.push(Stage { radix, m, tw: p.tw_re.len() })
+        if radix == 4 && left == n {
+            // The first pass of a single transform reads four in a row.
+            for k in 1..4u64 {
+                for g in 0..m {
+                    let w = power(roots, g * k)
+                    p.tw_re.push(w.re)
+                    p.tw_im.push(w.im)
+                }
+            }
+            left = m
+            continue
+        }
         for g in 0..m {
             for k in 1..radix {
                 let w = power(roots, g * k * (n / left))
@@ -227,22 +241,6 @@ priv fn smooth_plan(n: u64) -> Plan {
 pub fn Plan.work(p: Plan, lanes: u64 = 1) -> Work { Work.sized(work_points(p), lanes) }
 /// How many points each lane of the buffers must have.
 priv fn work_points(p: Plan) -> u64 { if p.inner.is_empty() { p.n } else { p.inner[0].n } }
-
-/// Puts eight pieces of `x`, `n` samples long and starting `hop` samples apart, in the real parts of four lanes and
-/// then in their imaginary parts. As long as they are only filtered, they do not mix.
-pub fn Plan.load_pieces(p: Plan, mut w: Work, x: [f64], hop: u64) {
-    assert w.lanes == 4
-    interleave(x, 0, hop, mut w.re.slice_mut(0, 4 * p.n))
-    interleave(x, 4 * hop, hop, mut w.im.slice_mut(0, 4 * p.n))
-}
-/// Copies points `from..from + step` of the pieces that `load_pieces` left to `y`, one piece after another.
-/// The last ones may be cut off.
-pub fn Plan.unload_pieces(p: Plan, w: Work, from: u64, step: u64, mut y: [f64]) {
-    assert w.lanes == 4 && from + step <= p.n
-    let half = std.num.min(y.len(), 4 * step)
-    separate(w.re.view_of()[4 * from..4 * (from + step)], mut y[..half])
-    separate(w.im.view_of()[4 * from..4 * (from + step)], mut y[half..])
-}
 
 /// Transforms every lane of `w` in place, without scaling.
 pub fn Plan.forward_work(p: Plan, mut w: Work) {
@@ -285,10 +283,11 @@ priv fn Plan.run(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>, mut re2: Vec<f64>,
         for g in p.stages {
             let (wr, wi) = (p.tw_re.view_of()[g.tw..], p.tw_im.view_of()[g.tw..])
             match g.radix {
+                2 | 3 | 5 | 7 if s == 1 => pass_first(g.radix, g.m, wr, wi, re, im, mut re2, mut im2)
                 4 => if s == 1 {
                     pass4_first(g.m, wr, wi, re, im, mut re2, mut im2)
                 } else {
-                    pass4(g.m, s, wr, wi, re, im, mut re2, mut im2)
+                    pass4(g.m, s, s == lanes, wr, wi, re, im, mut re2, mut im2)
                 }
                 16 => pass16(g.m, s, wr, wi, re, im, mut re2, mut im2)
                 2 => pass2(g.m, s, wr, wi, re, im, mut re2, mut im2)
@@ -506,13 +505,13 @@ pub fn RealPlan.signal_at(p: RealPlan, w: Work, lane: u64, i: u64) -> f64 {
     if i % 2 == 0 { w.re[at] } else { w.im[at] }
 }
 
-/// Copies the first samples of one lane to `y`.
-pub fn RealPlan.unload(p: RealPlan, w: Work, lane: u64, mut y: [f64]) {
+/// Copies samples `from..from + y.len()` of one lane to `y`.
+pub fn RealPlan.unload(p: RealPlan, w: Work, lane: u64, from: u64, mut y: [f64]) {
     let count = y.len()
-    assert count <= p.n && lane < w.lanes
-    let half = if p.n % 2 == 0 && w.lanes == 1 { count / 2 } else { 0 }
-    zip(w.re.view_of()[..half], w.im.view_of()[..half], mut y[..2 * half])
-    for i in 2 * half..count { y[i] = p.signal_at(w, lane, i) }
+    assert from + count <= p.n && lane < w.lanes
+    let half = if p.n % 2 == 0 && from % 2 == 0 && w.lanes == 1 { count / 2 } else { 0 }
+    zip(w.re.view_of()[from / 2..from / 2 + half], w.im.view_of()[from / 2..from / 2 + half], mut y[..2 * half])
+    for i in 2 * half..count { y[i] = p.signal_at(w, lane, from + i) }
 }
 
 /// Adds samples `from..from + y.len()` of one lane, times `window`, to `y`.
