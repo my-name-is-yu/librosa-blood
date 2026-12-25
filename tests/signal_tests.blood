@@ -332,8 +332,8 @@ test "waveforms match scipy" {
 test "cosine transforms match scipy" {
     provide { std.sys.Host } {
         let m = real("m")?
-        for dct_type in [1u64, 2, 3] {
-            for n in [(librosa.signal.DctNorm.Backward, "None"), (.Ortho, "ortho")] {
+        for dct_type in [1u64, 2, 3, 4] {
+            for n in [(librosa.signal.DctNorm.Backward, "None"), (.Ortho, "ortho"), (.Forward, "forward")] {
                 assert compare(librosa.signal.dct(m, .{ dct_type, norm: n.0 })?, "dct_${dct_type}_${n.1}")? == ""
                 assert compare(librosa.signal.idct(m, .{ dct_type, norm: n.0 })?, "idct_${dct_type}_${n.1}")? == ""
             }
@@ -447,7 +447,7 @@ test "bad arguments fail" {
     assert (try librosa.signal.savgol_filter(x, 3, 3)).is_err()
     assert (try librosa.signal.chirp([0.0], 0.0, 1.0, 5.0, .{ method: .Logarithmic })).is_err()
     assert (try librosa.signal.dct(x, .{ dct_type: 5 })).is_err()
-    assert (try librosa.signal.dct(x, .{ dct_type: 4 })) is .Err(.Unsupported(_))
+    assert (try librosa.signal.dct(x, .{ dct_type: 0 })).is_err()
     assert (try librosa.signal.dct(x, .{ axis: 1 })).is_err()
     assert (try librosa.signal.dct(x, .{ dct_type: 1, n: .Some(1) })).is_err()
     assert (try librosa.signal.median_filter(x, 0)).is_err()

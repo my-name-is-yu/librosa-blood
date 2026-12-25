@@ -144,8 +144,8 @@ save("sawtooth", [sg.sawtooth(u), sg.sawtooth(u, 0.5), sg.sawtooth(u, 0.0)])
 save("square", [sg.square(u), sg.square(u, 0.3)])
 
 # DCT
-for kind in (1, 2, 3):
-    for norm in (None, "ortho"):
+for kind in (1, 2, 3, 4):
+    for norm in (None, "ortho", "forward"):
         for inv, f in (("dct", scipy.fft.dct), ("idct", scipy.fft.idct)):
             save(f"{inv}_{kind}_{norm}", f(m, type=kind, norm=norm))
 save("dct_rows", scipy.fft.dct(m, type=2, norm="ortho", axis=-2))

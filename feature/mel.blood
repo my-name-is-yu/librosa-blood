@@ -1,0 +1,107 @@
+/// Spectral features, chroma, feature manipulation and feature inversion.
+///
+/// Python lets a feature be computed from a signal (`y=`) or from a representation computed before (`S=`, `C=`,
+/// `V=` or `chroma=`). Here the first argument is always a `librosa.SpectrogramSource`: `.Audio(y)` stands
+/// for `y=y`, and `.Spectrogram(x)` for the other argument. Each function says what `x` must be. The sampling
+/// rate and all other arguments are fields of the options, under Python's names. Where Python passes `**kwargs`
+/// on to another feature, the options have a field holding the options of that feature.
+namespace librosa.feature
+
+priv fn spectral_bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// The given spectrogram, or that of the given signal, with its frame length.
+priv fn spectral_input(
+    source: librosa.SpectrogramSource, n_fft: u64, hop_length: u64, win_length: Option<u64>,
+    window: librosa.signal.Window, center: bool, pad_mode: librosa.util.PadMode, power: f64
+) -> librosa.Spectrogram fails { librosa.Error } {
+    let r = librosa.spectrogram(source, .{
+        n_fft: .Some(n_fft), hop_length: .Some(hop_length), power, win_length, window: window.clone(), center, pad_mode
+    })?
+    if r.s.rows() == 0 { fail spectral_bad("the spectrogram has no frequency bins") }
+    r
+}
+
+/// `basis @ s` for each matrix of `s`. Infinities and NaN spread over their whole frame, as in NumPy.
+priv fn spectral_project(basis: librosa.Array, s: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    let out = librosa.util.Csr.from_dense(basis)?.matmul(s)?
+    if s.data.all({ x => x.is_finite() }) { return out }
+    let (rows, bins, cols) = (basis.rows(), s.rows(), s.cols())
+    for i in 0..s.len() {
+        if s.data[i].is_finite() { continue }
+        let (b, k, t) = (i / (bins * cols), i / cols % bins, i % cols)
+        // The sparse product skips the zeros of `basis`, and 0 * inf is NaN.
+        for r in 0..rows { if basis.at(r, k) == 0.0 { out.data[(b * rows + r) * cols + t] = std.f64.NAN } }
+    }
+    out
+}
+
+pub struct MelspectrogramOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+    pub hop_length: u64 = 512
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+    /// The exponent of the magnitudes of a signal's spectrogram: 1 for energy, 2 for power.
+    pub power: f64 = 2.0
+    /// This and the fields below are those of `librosa.filters.MelOptions`.
+    pub n_mels: u64 = 128
+    pub fmin: f64 = 0.0
+    /// Half the sampling rate by default.
+    pub fmax: Option<f64> = .None
+    pub htk: bool = false
+    pub norm: librosa.filters.Norm = .Slaney
+}
+
+/// The mel-scaled spectrogram, `(.., n_mels, n_frames)`, of a signal or of a given power spectrogram.
+pub fn melspectrogram(
+    source: librosa.SpectrogramSource, options: MelspectrogramOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let r = spectral_input(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode, o.power)?
+    let basis = librosa.filters.mel(o.sr, r.n_fft, .{
+        n_mels: o.n_mels, fmin: o.fmin, fmax: o.fmax, htk: o.htk, norm: o.norm
+    })?
+    spectral_project(basis, r.s)?
+}
+
+pub struct MfccOptions {
+    pub n_mfcc: u64 = 20
+    /// 1, 2, 3 or 4.
+    pub dct_type: u64 = 2
+    pub norm: librosa.signal.DctNorm = .Ortho
+    /// Scales coefficient `n`, counted from 1, by `1 + lifter / 2 * sin(pi * n / lifter)`; 0 does nothing.
+    pub lifter: f64 = 0.0
+    /// The level that counts as 0 dB, and the range kept below the peak, as in `librosa.power_to_db`.
+    pub ref: librosa.Reference = .Value(1.0)
+    pub top_db: Option<f64> = .Some(80.0)
+    /// How a signal becomes a mel spectrogram. Python's `sr` and `mel_norm` are `mel.sr` and `mel.norm`.
+    pub mel: MelspectrogramOptions = .{}
+}
+
+/// Mel-frequency cepstral coefficients, `(.., n_mfcc, n_frames)`, of a signal or of a given log-power mel
+/// spectrogram.
+pub fn mfcc(source: librosa.SpectrogramSource, options: MfccOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    if !(o.lifter >= 0.0) { fail spectral_bad("MFCC lifter=${o.lifter} must be a non-negative number") }
+    let s = match source {
+        .Spectrogram(s) => s.to_owned()
+        .Audio(_) => librosa.power_to_db(melspectrogram(source, o.mel)?, .{ ref: o.ref, top_db: o.top_db })?
+    }
+    if s.ndim() < 2 { fail spectral_bad("a mel spectrogram must have at least two axes") }
+    let all = librosa.signal.dct(s, .{ dct_type: o.dct_type, norm: o.norm, axis: -2 })?
+    let n = std.num.min(o.n_mfcc, all.rows())
+    let m = librosa.util.fix_length(all, n, .{ axis: -2 })?
+    if o.lifter > 0.0 {
+        if o.n_mfcc > n { fail spectral_bad("cannot lifter n_mfcc=${o.n_mfcc} coefficients of $n mel bands") }
+        let cols = m.cols()
+        for i in 0..m.len() { m.data[i] *= mel_lifter(i / cols % n, o.lifter) }
+    }
+    m
+}
+
+/// The weight of cepstral coefficient `k`, counted from 0.
+priv fn mel_lifter(k: u64, lifter: f64) -> f64 {
+    1.0 + lifter / 2.0 * (std.f64.PI * (k + 1).to_f64() / lifter).sin()
+}
