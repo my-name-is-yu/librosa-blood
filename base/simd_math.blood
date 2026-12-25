@@ -210,6 +210,22 @@ pub fn Base.pow_x4(b: Base, x: simd<f64, 4>) -> simd<f64, 4> {
     by_lane(x, { v => b.base.pow(v) })
 }
 
+/// The magnitude of `re + i im`: `librosa.Complex.abs`, bit for bit.
+@inline(always)
+pub fn hypot_x4(re: simd<f64, 4>, im: simd<f64, 4>) -> simd<f64, 4> {
+    let s = re * re + im * im
+    if within(s, 1.1e-280, 0.9e280) { return s.sqrt() }
+    hypot_lanes(re, im)
+}
+
+/// Any numbers, such as the zeros of silence.
+@cold
+priv fn hypot_lanes(re: simd<f64, 4>, im: simd<f64, 4>) -> simd<f64, 4> {
+    let (x, y) = (re.to_array(), im.to_array())
+    for k in 0..4u64 { x[k] = librosa.Complex { re: x[k], im: y[k] }.abs() }
+    std.simd.f64x4.from_array(x)
+}
+
 /// The magnitude of each lane.
 @inline(always)
 pub fn abs_x4(x: simd<f64, 4>) -> simd<f64, 4> { by_lane(x, { v => v.abs() }) }

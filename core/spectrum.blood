@@ -40,7 +40,8 @@ priv struct SpectrumEngine {
     plan: librosa.fft.RealPlan
     work: librosa.fft.Work
     /// `SPECTRUM_TILE` columns of a spectrum. Going through it touches each row of a large matrix less often.
-    tile: Vec<Complex>
+    tile_re: Vec<f64>
+    tile_im: Vec<f64>
 }
 
 priv const SPECTRUM_TILE: u64 = 32
@@ -71,8 +72,9 @@ priv fn spectrum_engine(
     let hop = spectrum_hop(hop_length, length)?
     let plan = librosa.fft.RealPlan.new(n_fft)
     let work = plan.work(4)
-    let tile = Vec.filled<Complex>(plan.bins() * SPECTRUM_TILE, COMPLEX_ZERO)
-    SpectrumEngine { n_fft, hop, center, window: move samples, plan: move plan, work: move work, tile: move tile }
+    let tile = Vec.filled<f64>(plan.bins() * SPECTRUM_TILE, 0.0)
+    let tile_im = tile.clone()
+    SpectrumEngine { n_fft, hop, center, window: move samples, plan: move plan, work: move work, tile_re: move tile, tile_im: move tile_im }
 }
 
 /// How many frames a signal of `n` samples has.
@@ -84,27 +86,45 @@ priv fn spectrum_frame_count(e: SpectrumEngine, n: u64) -> u64 fails { Error } {
     1 + (padded - e.n_fft) / e.hop
 }
 
+/// What is stored of a spectrum: all of it, its magnitudes or their squares.
+@derive(Copy, Eq)
+priv enum SpectrumPart { Whole, Abs, Abs2 }
+
 /// Transforms `count` frames of `x`, whose first one starts at its first sample, into columns
-/// `col..` of the `cols` columns of `out`.
-priv fn spectrum_analyze(mut e: SpectrumEngine, x: [f64], count: u64, mut out: [Complex], col: u64, cols: u64) {
+/// `col..` of the `cols` columns of `out`, or of `mags` if only a part of the spectrum is wanted.
+priv fn spectrum_analyze(
+    mut e: SpectrumEngine, x: [f64], count: u64, part: SpectrumPart, mut out: [Complex], mut mags: [f64], col: u64, cols: u64
+) {
     let bins = e.plan.bins()
     let t: u64 = 0
     while t < count {
         let lanes = std.num.min(count - t, 4)
         e.plan.load(mut e.work, x[t * e.hop..], e.hop, lanes, e.window)
         e.plan.forward(mut e.work)
-        let (re, im) = (e.work.re.view_of()[..4 * bins], e.work.im.view_of()[..4 * bins])
         let c = t % SPECTRUM_TILE
         for k in 0..bins {
-            let row = k * SPECTRUM_TILE + c
-            for b in 0..4 { e.tile[row + b] = Complex { re: re[4 * k + b], im: im[4 * k + b] } }
+            let (re, im) = (std.simd.f64x4.load_slice(e.work.re, 4 * k), std.simd.f64x4.load_slice(e.work.im, 4 * k))
+            let at = k * SPECTRUM_TILE + c
+            match part {
+                .Whole => {
+                    std.simd.f64x4.store_slice(re, mut e.tile_re, at)
+                    std.simd.f64x4.store_slice(im, mut e.tile_im, at)
+                }
+                .Abs => std.simd.f64x4.store_slice(librosa.simd.hypot_x4(re, im), mut e.tile_re, at)
+                .Abs2 => std.simd.f64x4.store_slice(re * re + im * im, mut e.tile_re, at)
+            }
         }
         t += lanes
         if t == count || t % SPECTRUM_TILE == 0 {
             let width = c + lanes
             for k in 0..bins {
                 let (from, to) = (k * SPECTRUM_TILE, k * cols + col + t - width)
-                for i in 0..width { out[to + i] = e.tile[from + i] }
+                let (re, im) = (e.tile_re.view_of()[from..from + width], e.tile_im.view_of()[from..from + width])
+                if part == .Whole {
+                    for i in 0..width { out[to + i] = Complex { re: re[i], im: im[i] } }
+                } else {
+                    for i in 0..width { mags[to + i] = re[i] }
+                }
             }
         }
     }
@@ -113,11 +133,12 @@ priv fn spectrum_analyze(mut e: SpectrumEngine, x: [f64], count: u64, mut out: [
 /// The spectra of all frames of one channel, `cols` columns wide. The frames at each end are taken from a
 /// padded copy of just the samples they need.
 priv fn spectrum_forward(
-    mut e: SpectrumEngine, y: [f64], pad_mode: librosa.util.PadMode, mut out: [Complex], cols: u64
+    mut e: SpectrumEngine, y: [f64], pad_mode: librosa.util.PadMode, part: SpectrumPart, mut out: [Complex],
+    mut mags: [f64], cols: u64
 ) fails { Error } {
     let count = spectrum_frame_count(e, y.len())?
     if !e.center {
-        spectrum_analyze(mut e, y, count, mut out, 0, cols)
+        spectrum_analyze(mut e, y, count, part, mut out, mut mags, 0, cols)
         return
     }
     let (n, half, hop) = (e.n_fft, e.n_fft / 2, e.hop)
@@ -126,18 +147,18 @@ priv fn spectrum_forward(
     let tail = if y.len() + half < n { 0 } else { (y.len() + half - n) / hop + 1 }
     if tail <= head {
         let padded = librosa.util.pad(Array.from_slice(y), half, half, .{ mode: pad_mode })?
-        spectrum_analyze(mut e, padded.data, count, mut out, 0, cols)
+        spectrum_analyze(mut e, padded.data, count, part, mut out, mut mags, 0, cols)
         return
     }
     if head > 0 {
         let end = (head - 1) * hop + n + 1 - half
         let first = librosa.util.pad(Array.from_slice(y[..std.num.min(end, y.len())]), half, 0, .{ mode: pad_mode })?
-        spectrum_analyze(mut e, first.data, head, mut out, 0, cols)
+        spectrum_analyze(mut e, first.data, head, part, mut out, mut mags, 0, cols)
     }
-    spectrum_analyze(mut e, y[head * hop - half..], tail - head, mut out, head, cols)
+    spectrum_analyze(mut e, y[head * hop - half..], tail - head, part, mut out, mut mags, head, cols)
     if tail < count {
         let last = librosa.util.pad(Array.from_slice(y[tail * hop - half..]), 0, half, .{ mode: pad_mode })?
-        spectrum_analyze(mut e, last.data, count - tail, mut out, tail, cols)
+        spectrum_analyze(mut e, last.data, count - tail, part, mut out, mut mags, tail, cols)
     }
 }
 
@@ -166,9 +187,25 @@ priv fn spectrum_forward_all(
     mut e: SpectrumEngine, y: Array, pad_mode: librosa.util.PadMode, mut out: CArray
 ) fails { Error } {
     let (size, cols) = (e.plan.bins() * out.cols(), out.cols())
+    let none: Vec<f64> = []
     for b in 0..out.batches() {
-        spectrum_forward(mut e, y.row(b), pad_mode, mut out.data.slice_mut(b * size, (b + 1) * size), cols)?
+        let part = out.data.slice_mut(b * size, (b + 1) * size)
+        spectrum_forward(mut e, y.row(b), pad_mode, .Whole, mut part, mut none, cols)?
     }
+}
+
+/// The magnitudes of `stft` raised to `power`, without the phases ever being stored.
+priv fn spectrum_magnitudes(y: Array, power: f64, options: StftOptions) -> Array fails { Error } {
+    let (e, shape) = spectrum_stft_plan(y, options)?
+    let out = Array.zeros(move shape)
+    let (size, cols) = (out.rows() * out.cols(), out.cols())
+    let none: Vec<Complex> = []
+    for b in 0..out.batches() {
+        let part = out.data.slice_mut(b * size, (b + 1) * size)
+        spectrum_forward(mut e, y.row(b), options.pad_mode, if power == 2.0 { .Abs2 } else { .Abs }, mut none, mut part, cols)?
+    }
+    if power != 2.0 { librosa.simd.pow(mut out.data, power) }
+    out
 }
 
 /// `stft` into the first frames of an existing array, which may have more frames than needed. Returns how
@@ -330,7 +367,7 @@ pub fn spectrogram(source: SpectrogramSource, options: SpectrogramOptions = Spec
         }
         .Audio(y) => {
             let .Some(n_fft) = options.n_fft else { fail spectrum_bad("Unable to compute spectrogram with n_fft=None") }
-            let d = stft(y, StftOptions {
+            let s = spectrum_magnitudes(y, options.power, StftOptions {
                 n_fft
                 hop_length: options.hop_length
                 win_length: options.win_length
@@ -338,12 +375,6 @@ pub fn spectrogram(source: SpectrogramSource, options: SpectrogramOptions = Spec
                 center: options.center
                 pad_mode: options.pad_mode
             })?
-            let p = options.power
-            let s = if p == 1.0 { d.abs() } else if p == 2.0 { d.abs2() } else {
-                let s = d.abs()
-                librosa.simd.pow(mut s.data, p)
-                s
-            }
             Spectrogram { s: move s, n_fft }
         }
     }
