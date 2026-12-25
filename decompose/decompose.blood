@@ -1,0 +1,239 @@
+/// Decompositions of spectrograms: matrix factorization, harmonic-percussive separation and filtering by nearest
+/// neighbours.
+namespace librosa.decompose
+
+priv fn bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// `x ~= activations @ components`, in scikit-learn's orientation: the rows of `x` are samples.
+pub struct Factors {
+    /// `(n_samples, n_components)`
+    pub activations: librosa.Array
+    /// `(n_components, n_features)`
+    pub components: librosa.Array
+}
+
+/// The model that `decompose` fits.
+pub enum Transformer {
+    /// Non-negative matrix factorization. Its `init` is ignored when `components` are given.
+    Nmf { options: librosa.linalg.NmfOptions }
+    /// Another model: takes the `(n_samples, n_features)` matrix and the starting factors, which are present only when
+    /// `decompose` fits given `components`. See `decompose_with` for models with parameters or failures.
+    Custom { model: fn(librosa.Array, Option<Factors>) -> Factors }
+}
+
+pub struct DecomposeOptions {
+    /// The size of the last axis of `components` by default, or else the number of features. `Transformer.Custom`
+    /// chooses for itself.
+    pub n_components: Option<u64> = .None
+    pub transformer: Transformer = .Nmf(librosa.linalg.NmfOptions {})
+    /// Order components by the position of their peak. Not for more than two dimensions.
+    pub sort: bool = false
+    /// Without it `components` stay fixed and only the activations are found.
+    pub fit: bool = true
+    /// Initial or fixed components of shape `(.., n_features, n_components)`. A matrix is shared by all channels.
+    pub components: Option<librosa.Array> = .None
+    /// Initial activations of shape `(n_components, n_samples)`; only used when fitting given `components`.
+    pub activations: Option<librosa.Array> = .None
+}
+
+/// The input of `decompose` in scikit-learn's orientation.
+priv struct Problem {
+    x: librosa.Array
+    /// The axes of the input except the last.
+    lead: Vec<u64>
+    n_components: u64
+    /// The given components as `(n_components, n_features)`.
+    basis: Option<librosa.Array>
+}
+
+/// Factors `s`, of shape `(.., n_features, n_samples)`, into components `(.., n_features, n_components)` and activations
+/// `(n_components, n_samples)`. All axes but the last count as features.
+pub fn decompose(
+    s: librosa.Array, options: DecomposeOptions = .{}
+) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
+    match options.transformer {
+        .Custom(model) => {
+            let p = problem(s, options)?
+            let from = if options.fit { start(p, options)? } else { Option<Factors>.None }
+            arrange(p, model(p.x, from), options.sort)?
+        }
+        .Nmf(nmf) => {
+            let p = problem(s, options)?
+            if !options.fit {
+                let .Some(basis) = p.basis else { fail bad("fit must be true if transformer and components are None") }
+                let activations = librosa.linalg.nmf_transform(p.x, basis, nmf)?
+                return arrange(p, Factors { activations: move activations, components: basis.clone() }, options.sort)?
+            }
+            let init = match move start(p, options)? {
+                .Some(f) => {
+                    let Factors { activations, components } = move f
+                    librosa.linalg.NmfInit.Custom { w: move activations, h: move components }
+                }
+                .None => nmf.init.clone()
+            }
+            let librosa.linalg.Nmf { w, h, .. } = librosa.linalg.nmf(
+                p.x, p.n_components, librosa.linalg.NmfOptions { init: move init, ..nmf }
+            )?
+            arrange(p, Factors { activations: move w, components: move h }, options.sort)?
+        }
+    }
+}
+
+/// `decompose` with any model as a closure, called like `Transformer.Custom`; `options.transformer` is ignored. With
+/// `options.fit` off, `model` should apply components it already has, and gets no starting factors.
+pub fn decompose_with(
+    s: librosa.Array, options: DecomposeOptions,
+    model: (librosa.Array, Option<Factors>) -> Factors from { model } fails E
+) -> (librosa.Array, librosa.Array) fails { librosa.Error, E } {
+    let p = problem(s, options)?
+    let from = if options.fit { start(p, options)? } else { Option<Factors>.None }
+    arrange(p, model(p.x, from)?, options.sort)?
+}
+
+priv fn problem(s: librosa.Array, o: DecomposeOptions) -> Problem fails { librosa.Error } {
+    let d = s.ndim()
+    if d == 0 { fail bad("the input must have at least one axis") }
+    if d > 2 && o.sort { fail bad("Parameter sort=true is unsupported for input with more than two dimensions") }
+    let lead = s.shape.view_of()[..d - 1].to_vec()
+    let n_features = librosa.shape_size(lead)
+    let x = s.clone().reshape([n_features, s.cols()]).transpose()
+    let .Some(c) = o.components else {
+        return Problem { x: move x, lead: move lead, n_components: o.n_components ?? n_features, basis: .None }
+    }
+    let k = c.cols()
+    if (o.n_components ?? k) != k {
+        fail bad("n_components=${o.n_components ?? k} does not match the last axis of components, $k")
+    }
+    let flat: Vec<f64> = []
+    if d > 2 && c.ndim() == 2 && c.shape[0] == lead[d - 2] {
+        for _ in 0..n_features / std.num.max(c.shape[0], 1) { flat.append_copy(c.data) }
+    } else {
+        if c.ndim() != d || c.shape.view_of()[..d - 1] != lead.view_of()[..] {
+            fail bad("the feature dimensions of components must match those of the input")
+        }
+        flat = c.data.clone()
+    }
+    let basis = librosa.Array.new([n_features, k], move flat).transpose()
+    Problem { x: move x, lead: move lead, n_components: k, basis: .Some(move basis) }
+}
+
+/// Where fitting given components starts. Without activations, all of them get the same value.
+priv fn start(p: Problem, o: DecomposeOptions) -> Option<Factors> fails { librosa.Error } {
+    let .Some(basis) = p.basis else { return .None }
+    let (n, k) = (p.x.shape[0], p.n_components)
+    if o.activations is .Some(a) {
+        if a.shape != [k, n] { fail bad("activations must have shape (n_components, n_samples) = ($k, $n)") }
+        return .Some(Factors { activations: a.transpose(), components: basis.clone() })
+    }
+    let sum = 0.0
+    for v in p.x.data { sum += v }
+    let level = (sum / p.x.len().to_f64() / k.to_f64()).sqrt()
+    .Some(Factors { activations: librosa.Array.filled([n, k], level), components: basis.clone() })
+}
+
+/// The factors in librosa's orientation.
+priv fn arrange(p: Problem, f: Factors, sort: bool) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
+    let (n, n_features) = (p.x.shape[0], p.x.shape[1])
+    let k = f.components.rows()
+    if f.components.shape != [k, n_features] || f.activations.shape != [n, k] {
+        fail bad("the transformer must return activations ($n, k) and components (k, $n_features)")
+    }
+    let shape = p.lead.clone()
+    shape.push(k)
+    let components = f.components.transpose().reshape(move shape)
+    let activations = f.activations.transpose()
+    if !sort { return (move components, move activations) }
+    let (sorted, order) = librosa.util.axis_sort(components)?
+    (move sorted, librosa.util.take(activations, order, 0)?)
+}
+
+/// `librosa.filters.pitch_basis`, which Python also offers here.
+pub fn pitch_basis(
+    bins: librosa.filters.Bins, options: librosa.filters.PitchBasisOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    librosa.filters.pitch_basis(bins, options)?
+}
+
+/// Python's further keyword arguments for `NMF` are listed here too.
+pub struct PitchNmfOptions {
+    pub sr: f64 = 22050.0
+    /// Inferred from the number of features by default.
+    pub n_fft: Option<u64> = .None
+    /// Centre frequencies of the features, in place of those of an FFT.
+    pub freq_in: Option<Vec<f64>> = .None
+    pub n_pitches: u64 = 84
+    /// In Hz; see `librosa.filters.PitchBasisOptions` for this and the options down to `norm`.
+    pub fmin: Option<f64> = .None
+    pub intervals: librosa.IntervalSet = .Equal
+    pub bins_per_octave: u64 = 12
+    pub tuning: f64 = 0.0
+    pub window: librosa.filters.Shape = .Triangle
+    pub harmonics: Option<Vec<f64>> = .None
+    pub harmonic_weights: Option<Vec<f64>> = .None
+    pub offset: f64 = 1e-4
+    pub n_residual: u64 = 5
+    pub residual: Option<librosa.Array> = .None
+    pub norm: Option<f64> = .Some(2.0)
+    /// Without it the templates stay fixed and only the activations are found.
+    pub fit: bool = true
+    pub solver: librosa.linalg.NmfSolver = .MultiplicativeUpdate
+    pub beta_loss: librosa.linalg.BetaLoss = .Frobenius
+    pub max_iter: u64 = 200
+    pub tol: f64 = 1e-4
+    pub alpha_w: f64 = 0.0
+    /// `.None` means the same as `alpha_w`.
+    pub alpha_h: Option<f64> = .None
+    pub l1_ratio: f64 = 0.0
+    pub shuffle: bool = false
+    /// Only used by `shuffle`.
+    pub seed: u64 = 0
+    pub sort: bool = false
+    pub activations: Option<librosa.Array> = .None
+}
+
+/// `decompose` starting from the harmonic templates of `librosa.filters.pitch_basis`. The first `n_pitches` components
+/// are pitches and the others noise.
+pub fn pitch_nmf(
+    s: librosa.Array, options: PitchNmfOptions = .{}
+) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
+    if s.ndim() < 2 { fail bad("the input must have at least two axes") }
+    let bins = match options.freq_in {
+        .Some(freqs) => librosa.filters.Bins.At { freqs: freqs.clone() }
+        .None => {
+            let rows = s.rows()
+            if options.n_fft.is_none() && rows < 2 { fail bad("cannot infer n_fft from $rows features") }
+            librosa.filters.Bins.Fft { sr: options.sr, n_fft: options.n_fft ?? 2 * (rows - 1) }
+        }
+    }
+    let basis = librosa.filters.pitch_basis(bins, .{
+        n_pitches: options.n_pitches
+        fmin: options.fmin
+        intervals: options.intervals.clone()
+        bins_per_octave: options.bins_per_octave
+        tuning: options.tuning
+        window: options.window
+        harmonics: options.harmonics.clone()
+        harmonic_weights: options.harmonic_weights.clone()
+        offset: options.offset
+        n_residual: options.n_residual
+        residual: options.residual.clone()
+        norm: options.norm
+    })?
+    decompose(s, .{
+        transformer: .Nmf(librosa.linalg.NmfOptions {
+            solver: options.solver
+            beta_loss: options.beta_loss
+            max_iter: options.max_iter
+            tol: options.tol
+            alpha_w: options.alpha_w
+            alpha_h: options.alpha_h
+            l1_ratio: options.l1_ratio
+            shuffle: options.shuffle
+            seed: options.seed
+        })
+        sort: options.sort
+        fit: options.fit
+        components: .Some(move basis)
+        activations: options.activations.clone()
+    })?
+}

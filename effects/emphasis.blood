@@ -1,0 +1,89 @@
+namespace librosa.effects
+
+pub struct EmphasisOptions {
+    pub coef: f64 = 0.97
+    /// The initial filter state: one number, or an array that broadcasts to `(.., 1)`, such as the final state of the
+    /// block before. By default the signal is continued to the left on a straight line, which needs two samples.
+    pub zi: Option<librosa.Array> = .None
+}
+
+/// The differences `y[n] - coef * y[n - 1]`, which bring out high frequencies.
+pub fn preemphasis(y: librosa.Array, options: EmphasisOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let librosa.signal.Filtered { y: out, .. } = preemphasis_with_state(y, options)?
+    out
+}
+
+/// `preemphasis` with the final filter state, of shape `(.., 1)`: Python's `return_zf=True`.
+pub fn preemphasis_with_state(
+    y: librosa.Array, options: EmphasisOptions = .{}
+) -> librosa.signal.Filtered fails { librosa.Error } {
+    if y.ndim() == 0 { fail bad("the signal must have at least one axis") }
+    let n = y.cols()
+    let zi = if options.zi is .Some(z) { line_states(z, y)? } else {
+        if n < 2 { fail bad("Cannot extrapolate initial filter state zi from signal of length $n") }
+        per_line(y, { row => 2.0 * row[0] - row[1] })
+    }
+    librosa.signal.lfilter_from([1.0, -options.coef], [1.0], y, zi)?
+}
+
+/// Undoes `preemphasis`: `x[n] = y[n] + coef * x[n - 1]`. A state `zi` is added to the first sample here too, so undoing a
+/// pre-emphasis that was given one takes `-zi`, whatever Python's documentation says.
+pub fn deemphasis(y: librosa.Array, options: EmphasisOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let librosa.signal.Filtered { y: out, .. } = deemphasis_with_state(y, options)?
+    out
+}
+
+/// `deemphasis` with the final filter state, of shape `(.., 1)`. Without `zi` it is, as in Python, that of a filter
+/// starting from zero, which does not match the signal.
+pub fn deemphasis_with_state(
+    y: librosa.Array, options: EmphasisOptions = .{}
+) -> librosa.signal.Filtered fails { librosa.Error } {
+    if y.ndim() == 0 { fail bad("the signal must have at least one axis") }
+    let (n, coef) = (y.cols(), options.coef)
+    if options.zi is .Some(z) {
+        return librosa.signal.lfilter_from([1.0], [1.0, -coef], y, line_states(z, y)?)?
+    }
+    if n == 1 { fail bad("Cannot extrapolate initial filter state zi from signal of length 1") }
+    let out = librosa.signal.lfilter_from([1.0], [1.0, -coef], y, per_line(y, { _ => 0.0 }))?
+    if n == 0 { return out }
+    let first = per_line(y, { row => ((2.0 - coef) * row[0] - row[1]) / (3.0 - coef) })
+    let decay = [coef.pow(i.to_f64()) for i in 0..n]
+    for i in 0..y.len() { out.y.data[i] -= first.data[i / n] * decay[i % n] }
+    out
+}
+
+/// One value for each line along the last axis, of shape `(.., 1)`.
+priv fn per_line(y: librosa.Array, f: [f64] -> f64) -> librosa.Array {
+    let shape = y.shape.clone()
+    shape[shape.len() - 1] = 1
+    let lines = librosa.shape_size(shape)
+    librosa.Array.new(move shape, [f(y.row(r)) for r in 0..lines])
+}
+
+/// `zi` repeated to the shape `(.., 1)` for the lines of `y`.
+priv fn line_states(zi: librosa.Array, y: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    let shape = y.shape.clone()
+    let d = shape.len()
+    shape[d - 1] = 1
+    let extra = if zi.ndim() > d { d + 1 } else { d - zi.ndim() }
+    if extra > d { fail bad("zi has more axes than the signal") }
+    for k in extra..d {
+        if zi.shape[k - extra] != 1 && zi.shape[k - extra] != shape[k] {
+            fail bad("zi does not broadcast to one value for each channel")
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity(librosa.shape_size(shape))
+    for line in 0..librosa.shape_size(shape) {
+        let rest = line
+        let stride: u64 = 1
+        let at: u64 = 0
+        for back in 1..=d - extra {
+            let size = zi.shape[zi.ndim() - back]
+            if size > 1 { at += rest % shape[d - back] * stride }
+            stride *= size
+            rest /= shape[d - back]
+        }
+        out.push(zi.data[at])
+    }
+    librosa.Array.new(move shape, move out)
+}

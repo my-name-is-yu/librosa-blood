@@ -1,0 +1,45 @@
+namespace librosa.tests
+
+pub fn bench_hpss(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(bench_signal()) else { return 0 }
+    let s = d.abs()
+    while b.step() { if (try librosa.decompose.hpss(s)) is .Ok(r) { n = n.wrapping_add(r.0.len()) } }
+    n
+}
+pub fn bench_nn_filter(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    let s = librosa.Array.new([84, 1200], Vec.from_fn(100800) { i => ((i * 7919) % 1009).to_f64() })
+    let options = librosa.decompose.NnFilterOptions { aggregate: .Median }
+    while b.step() { if (try librosa.decompose.nn_filter(s, options)) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+/// Twenty iterations with 89 components.
+pub fn bench_pitch_nmf(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(bench_signal()) else { return 0 }
+    let s = d.abs()
+    let options = librosa.decompose.PitchNmfOptions { max_iter: 20, tol: 0.0 }
+    while b.step() { if (try librosa.decompose.pitch_nmf(s, options)) is .Ok(r) { n = n.wrapping_add(r.0.len()) } }
+    n
+}
+pub fn bench_pitch_nmf_kl(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(bench_signal()) else { return 0 }
+    let s = d.abs()
+    let options = librosa.decompose.PitchNmfOptions { max_iter: 20, tol: 0.0, beta_loss: .KullbackLeibler }
+    while b.step() { if (try librosa.decompose.pitch_nmf(s, options)) is .Ok(r) { n = n.wrapping_add(r.0.len()) } }
+    n
+}
+pub fn bench_vibrato(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.effects.vibrato(y, .{ sr: 22050.0 })) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_split(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.effects.split(y)) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}

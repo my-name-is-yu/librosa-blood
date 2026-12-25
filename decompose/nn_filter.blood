@@ -1,0 +1,170 @@
+namespace librosa.decompose
+
+/// How `nn_filter` combines the neighbours of a point.
+@derive(Copy, Eq, Show)
+pub enum NeighborAggregate {
+    Mean
+    /// The mean weighted by the entries of the recurrence matrix: Python's `np.average`.
+    Average
+    Median
+    Max
+    Min
+    Sum
+    Std
+}
+
+/// Which points are neighbours. Column `i` of a matrix, `(n, n)` for `n` points, links point `i` to the rows with
+/// entries.
+pub enum Recurrence {
+    /// Computed from the data by `librosa.segment.recurrence_matrix`, along the axis to filter.
+    Compute { options: librosa.segment.RecurrenceOptions }
+    /// Zeros are no links.
+    Dense { matrix: librosa.Array }
+    /// Every stored entry is a link.
+    Sparse { matrix: librosa.util.Csr }
+}
+
+pub struct NnFilterOptions {
+    pub rec: Recurrence = .Compute(librosa.segment.RecurrenceOptions {})
+    pub aggregate: NeighborAggregate = .Mean
+    /// The axis along which the points lie.
+    pub axis: i64 = -1
+}
+
+/// `s` with each point along `options.axis` replaced by an aggregate of its nearest neighbours. Points without
+/// neighbours stay as they are.
+pub fn nn_filter(s: librosa.Array, options: NnFilterOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    if s.ndim() == 0 { fail bad("the input must have at least one axis") }
+    let links = neighbor_lists(s.shape, options, .Some(s))?
+    match options.aggregate {
+        .Mean | .Sum | .Average => librosa.Array.new(s.shape.clone(), linear_filter(s.data, s.shape, links, options)?)
+        .Median => filter_lanes(s, links, options.axis, { v, _ => librosa.util.median(v) })?
+        .Max => filter_lanes(s, links, options.axis, { v, _ => v[librosa.util.argmax(v)?] })?
+        .Min => filter_lanes(s, links, options.axis, { v, _ => v[librosa.util.argmin(v)?] })?
+        .Std => filter_lanes(s, links, options.axis, { v, _ => deviation(v) })?
+    }
+}
+
+/// `nn_filter` with any aggregate of the neighbours' values and their entries in the recurrence matrix;
+/// `options.aggregate` is ignored.
+pub fn nn_filter_with(
+    s: librosa.Array, options: NnFilterOptions, aggregate: ([f64], [f64]) -> f64 from { aggregate } fails E
+) -> librosa.Array fails { librosa.Error, E } {
+    if s.ndim() == 0 { fail bad("the input must have at least one axis") }
+    filter_lanes(s, neighbor_lists(s.shape, options, .Some(s))?, options.axis, aggregate)?
+}
+
+/// `nn_filter` of complex data. As in Python, the recurrence matrix has to be given. Only `Mean`, `Average` and `Sum`
+/// apply.
+pub fn nn_filter_complex(s: librosa.CArray, options: NnFilterOptions) -> librosa.CArray fails { librosa.Error } {
+    if s.ndim() == 0 { fail bad("the input must have at least one axis") }
+    if !(options.aggregate is .Mean | .Average | .Sum) {
+        fail librosa.Error.Unsupported { message: "aggregate=${options.aggregate} of complex values" }
+    }
+    let links = neighbor_lists(s.shape, options, .None)?
+    // Real and imaginary parts are one more axis at the end.
+    let flat: Vec<f64> = Vec.with_capacity(2 * s.len())
+    for z in s.data {
+        flat.push(z.re)
+        flat.push(z.im)
+    }
+    let shape = s.shape.clone()
+    shape.push(2)
+    let axis = if options.axis < 0 { options.axis - 1 } else { options.axis }
+    let how = NnFilterOptions { aggregate: options.aggregate, axis }
+    let out = linear_filter(flat, shape, links, how)?
+    librosa.CArray.new(s.shape.clone(), [librosa.Complex.new(out[2 * i], out[2 * i + 1]) for i in 0..s.len()])
+}
+
+/// The recurrence matrix with one row for each point, holding its neighbours.
+priv fn neighbor_lists(
+    shape: [u64], options: NnFilterOptions, data: Option<view librosa.Array>
+) -> librosa.util.Csr fails { librosa.Error } {
+    let n = librosa.util.lanes(shape, options.axis)?.n
+    let rec = match options.rec {
+        .Dense(matrix) => librosa.util.Csr.from_dense(matrix)?
+        .Sparse(matrix) => matrix.clone()
+        .Compute(o) => {
+            let .Some(s) = data else { fail bad("complex data needs a given recurrence matrix") }
+            librosa.segment.recurrence_matrix_sparse(s, .{
+                k: o.k
+                width: o.width
+                metric: o.metric
+                mutual: o.mutual
+                mode: o.mode
+                bandwidth: o.bandwidth.clone()
+                include_self: o.include_self
+                axis: options.axis
+                full: o.full
+            })?
+        }
+    }
+    if rec.rows != n || rec.cols != n {
+        fail bad("Invalid self-similarity matrix shape (${rec.rows}, ${rec.cols}) for an axis of size $n")
+    }
+    rec.transpose()
+}
+
+/// Weighted sums of whole blocks of `inner` elements at a time.
+priv fn linear_filter(
+    data: [f64], shape: [u64], links: librosa.util.Csr, options: NnFilterOptions
+) -> Vec<f64> fails { librosa.Error } {
+    let l = librosa.util.lanes(shape, options.axis)?
+    let scale: Vec<f64> = Vec.with_capacity(l.n)
+    for t in 0..l.n {
+        let (from, to) = (links.indptr[t], links.indptr[t + 1])
+        let total = if options.aggregate == .Sum { 1.0 } else { (to - from).to_f64() }
+        if options.aggregate == .Average {
+            total = 0.0
+            for w in links.data.view_of()[from..to] { total += w }
+            if total == 0.0 && to > from { fail bad("the weights of point $t sum to zero") }
+        }
+        scale.push(total)
+    }
+    let out = data.to_vec()
+    for o in 0..l.outer {
+        for t in 0..l.n {
+            let (from, to) = (links.indptr[t], links.indptr[t + 1])
+            if from == to { continue }
+            let row = out.slice_mut((o * l.n + t) * l.inner, (o * l.n + t + 1) * l.inner)
+            for v in mut row { v = 0.0 }
+            for e in from..to {
+                let w = if options.aggregate == .Average { links.data[e] } else { 1.0 }
+                let at = (o * l.n + links.indices[e]) * l.inner
+                for i in 0..l.inner { row[i] += w * data[at + i] }
+            }
+            for v in mut row { v /= scale[t] }
+        }
+    }
+    out
+}
+
+/// Calls `f` with the neighbours and weights of every element that has any.
+priv fn filter_lanes(
+    s: librosa.Array, links: librosa.util.Csr, axis: i64, f: ([f64], [f64]) -> f64 from { f } fails E
+) -> librosa.Array fails { librosa.Error, E } {
+    let l = librosa.util.lanes(s.shape, axis)?
+    let out = s.clone()
+    let near: Vec<f64> = []
+    for o in 0..l.outer {
+        for t in 0..l.n {
+            let (from, to) = (links.indptr[t], links.indptr[t + 1])
+            if from == to { continue }
+            for i in 0..l.inner {
+                near.clear()
+                for j in links.indices.view_of()[from..to] { near.push(s.data[(o * l.n + j) * l.inner + i]) }
+                out.data[(o * l.n + t) * l.inner + i] = f(near, links.data.view_of()[from..to])?
+            }
+        }
+    }
+    out
+}
+
+priv fn deviation(xs: [f64]) -> f64 {
+    let n = xs.len().to_f64()
+    let sum = 0.0
+    let acc = 0.0
+    for x in xs { sum += x }
+    for x in xs { acc += (x - sum / n) * (x - sum / n) }
+    (acc / n).sqrt()
+}

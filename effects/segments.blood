@@ -1,0 +1,119 @@
+namespace librosa.effects
+
+/// The pieces `[start, end)` of `y`, in samples, joined in the order of `intervals`. With `align_zeros` each boundary
+/// first moves to the nearest zero crossing of the mean of all channels, or to the end of the signal.
+pub fn remix(
+    y: librosa.Array, intervals: [(u64, u64)], align_zeros: bool = true
+) -> librosa.Array fails { librosa.Error } {
+    if y.ndim() == 0 { fail bad("the signal must have at least one axis") }
+    if intervals.is_empty() { fail bad("remix needs at least one interval") }
+    let n = y.cols()
+    let parts = intervals.to_vec()
+    if align_zeros {
+        let crossings = librosa.zero_crossings(librosa.to_mono(y)?, .{})?
+        let zeros = [i.to_f64() for i in 0..n if crossings.data[i] != 0.0]
+        zeros.push(n.to_f64())
+        let bounds: Vec<f64> = Vec.with_capacity(2 * parts.len())
+        for p in parts {
+            bounds.push(p.0.to_f64())
+            bounds.push(p.1.to_f64())
+        }
+        let nearest = librosa.util.match_events(bounds, zeros)?
+        for i in 0..parts.len() { parts[i] = (zeros[nearest[2 * i]].to_u64(), zeros[nearest[2 * i + 1]].to_u64()) }
+    }
+    let shape = y.shape.clone()
+    shape[shape.len() - 1] = 0
+    let lines = librosa.shape_size(y.shape.view_of()[..y.ndim() - 1])
+    let size: u64 = 0
+    for p in mut parts {
+        p = (p.0, std.num.max(p.0, std.num.min(p.1, n)))
+        size += p.1 - p.0
+    }
+    shape[shape.len() - 1] = size
+    let out: Vec<f64> = Vec.with_capacity(lines * size)
+    for r in 0..lines {
+        let row = y.row(r)
+        for p in parts { for i in p.0..p.1 { out.push(row[i]) } }
+    }
+    librosa.Array.new(move shape, move out)
+}
+
+@derive(Copy)
+pub struct TrimOptions {
+    /// Frames at least this many decibels below `ref` are silent. May be negative when `ref` is not the maximum.
+    pub top_db: f64 = 60.0
+    /// The amplitude that counts as 0 dB.
+    pub ref: librosa.Reference = .Max
+    pub frame_length: u64 = 2048
+    pub hop_length: u64 = 512
+    /// Combines the levels of all channels, one leading axis after the other.
+    pub aggregate: librosa.util.Aggregate = .Max
+}
+
+/// `y` without the silence at both ends, and the interval that was kept, which is `(0, 0)` when all of it is silent.
+pub fn trim(
+    y: librosa.Array, options: TrimOptions = .{}
+) -> (librosa.Array, (u64, u64)) fails { librosa.Error } {
+    let sounds = non_silent(y, options)?
+    let (n, hop) = (y.cols(), options.hop_length)
+    let (start, end): (u64, u64) = (0, 0)
+    for t in 0..sounds.len() {
+        if !sounds[t] { continue }
+        if end == 0 { start = t * hop }
+        end = std.num.min(n, (t + 1) * hop)
+    }
+    let shape = y.shape.clone()
+    shape[shape.len() - 1] = end - start
+    let out: Vec<f64> = Vec.with_capacity(librosa.shape_size(shape))
+    for r in 0..librosa.shape_size(shape.view_of()[..shape.len() - 1]) { for v in y.row(r)[start..end] { out.push(v) } }
+    (librosa.Array.new(move shape, move out), (start, end))
+}
+
+/// The intervals of `y`, in samples, that are not silent.
+pub fn split(y: librosa.Array, options: TrimOptions = .{}) -> Vec<(u64, u64)> fails { librosa.Error } {
+    let sounds = non_silent(y, options)?
+    let (n, hop) = (y.cols(), options.hop_length)
+    let out: Vec<(u64, u64)> = []
+    let start: Option<u64> = .None
+    for t in 0..=sounds.len() {
+        let on = t < sounds.len() && sounds[t]
+        if on && start.is_none() { start = .Some(t) }
+        if !on && start is .Some(s) {
+            out.push((std.num.min(s * hop, n), std.num.min(t * hop, n)))
+            start = .None
+        }
+    }
+    out
+}
+
+/// Which frames of the zero-padded signal, centred on multiples of the hop length, are not silent. Python measures
+/// them in single precision.
+priv fn non_silent(y: librosa.Array, o: TrimOptions) -> Vec<bool> fails { librosa.Error } {
+    librosa.util.valid_audio(y)?
+    let (n, size, hop) = (y.cols(), o.frame_length, o.hop_length)
+    let limit: u64 = 1 << 40
+    if size == 0 || size > limit { fail bad("frame_length=$size must be a positive integer") }
+    if hop == 0 || hop > limit { fail bad("hop_length=$hop must be a positive integer") }
+    let half = size / 2
+    if n + 2 * half < size { fail bad("the signal is too short for frame_length=$size") }
+    let frames = 1 + (n + 2 * half - size) / hop
+    let shape = y.shape.clone()
+    shape[shape.len() - 1] = frames
+    let rms: Vec<f64> = Vec.with_capacity(librosa.shape_size(shape))
+    for r in 0..librosa.shape_size(shape.view_of()[..shape.len() - 1]) {
+        let row = y.row(r)
+        for t in 0..frames {
+            let at = t * hop
+            let from = std.num.min(if at < half { 0 } else { at - half }, n)
+            let to = std.num.max(from, std.num.min(if at + size < half { 0 } else { at + size - half }, n))
+            rms.push((librosa.linalg.dot(row[from..to], row[from..to]) / size.to_f64()).sqrt())
+        }
+    }
+    let db = librosa.amplitude_to_db(librosa.Array.new(move shape, move rms), .{ ref: o.ref, top_db: .None })?
+    while db.ndim() > 1 {
+        let whole = librosa.util.Slice { start: 0, end: db.shape[0] }
+        let level = librosa.util.sync_slices(db, [whole], .{ aggregate: o.aggregate, axis: 0 })?
+        db = level.reshape(db.shape.view_of()[1..].to_vec())
+    }
+    [v > -o.top_db for v in db.data]
+}
