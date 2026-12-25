@@ -193,3 +193,21 @@ for kind in kinds[:6]:
     put(f"interp_dup_{kind.replace('-', '_')}", out)
 put("interp_arrays", _interp1d(ix, iy, oob, axis=1, bounds_error=False, fill_value=[iy[:, :1], iy[:1, :1, :1]]))
 put("interp_single", _interp1d([2.0], [[5.0], [6.0]], [1.0, 2.0, 3.0], fill_value="extrapolate"))
+
+# A larger bounded problem for L-BFGS-B
+root = rng.normal(size=(24, 24))
+box_q, box_c = root @ root.T + 0.01 * np.eye(24), 3 * rng.normal(size=24)
+box_lo = np.where(rng.random(24) < 0.6, -rng.random(24), -np.inf)
+box_hi = np.where(rng.random(24) < 0.5, rng.random(24), np.inf)
+for name, v in (("q", box_q), ("c", box_c), ("lo", box_lo), ("hi", box_hi)):
+    put(f"box_{name}", v)
+
+
+def quartic(x):
+    return 0.5 * x @ box_q @ x + box_c @ x + 0.1 * np.sum(x**4), box_q @ x + box_c + 0.4 * x**3
+
+
+for m in (1, 5, 30):
+    x, f, d = scipy.optimize.fmin_l_bfgs_b(quartic, np.zeros(24), bounds=list(zip(box_lo, box_hi)), m=m)
+    put(f"box_x_{m}", x)
+    put(f"box_info_{m}", np.array([f, d["nit"], d["funcalls"]]))

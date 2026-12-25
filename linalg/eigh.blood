@@ -26,25 +26,41 @@ pub fn eigh(a: librosa.Array, range: EighRange = .All) -> Eigh fails { librosa.E
     if scale == 0.0 { scale = 1.0 }
     let w = [x / scale for x in a.data]
     let (d, e, tau) = tridiagonalize(mut w, n)
+    let largest = range is .Largest(_)
     // Rows of `z` are eigenvectors until the final transpose.
-    let z = librosa.Array.zeros([k, n])
-    let values: Vec<f64> = []
-    if 2 * k > n {
-        let full = eye(n)
-        for i in 0..n { back_transform(w, tau, n, mut full.data.items.slice_mut(i * n, (i + 1) * n)) }
-        tridiagonal_ql(mut d, mut e, mut full.data, n)?
-        let order = ascending_order(d)
-        let first = if range is .Largest(_) { n - k } else { 0 }
-        for r in 0..k {
-            let src = order[first + r]
-            values.push(d[src] * scale)
-            for j in 0..n { z.data[r * n + j] = full.data[src * n + j] }
-        }
-    } else {
-        for v in tridiagonal_some(d, mut e, k, range is .Largest(_), mut z.data)? { values.push(v * scale) }
-        for r in 0..k { back_transform(w, tau, n, mut z.data.items.slice_mut(r * n, (r + 1) * n)) }
+    let (values, z) = if 2 * k > n { eigh_dense(w, tau, d, e, k, largest)? } else {
+        // A cluster of eigenvalues can defeat inverse iteration; QL handles every matrix.
+        eigh_few(w, tau, d, e, k, largest) catch { _ => eigh_dense(w, tau, d, e, k, largest)? }
     }
-    Eigh { values: move values, vectors: z.transpose() }
+    Eigh { values: [v * scale for v in values], vectors: z.transpose() }
+}
+
+/// The `k` smallest or largest eigenpairs, with vectors in rows, by QL iteration on the whole matrix.
+priv fn eigh_dense(w: [f64], tau: [f64], diag: [f64], off: [f64], k: u64, largest: bool) -> (Vec<f64>, librosa.Array) fails { librosa.Error } {
+    let n = diag.len()
+    let d = diag.to_vec()
+    let e = off.to_vec()
+    let full = eye(n)
+    for i in 0..n { back_transform(w, tau, n, mut full.data.items.slice_mut(i * n, (i + 1) * n)) }
+    tridiagonal_ql(mut d, mut e, mut full.data, n)?
+    let order = ascending_order(d)
+    let first = if largest { n - k } else { 0 }
+    let z = librosa.Array.zeros([k, n])
+    for r in 0..k {
+        let src = order[first + r]
+        for j in 0..n { z.data[r * n + j] = full.data[src * n + j] }
+    }
+    ([d[order[first + r]] for r in 0..k], move z)
+}
+
+/// `eigh_dense` for small `k`, by inverse iteration. Fails when that does not converge.
+priv fn eigh_few(w: [f64], tau: [f64], d: [f64], off: [f64], k: u64, largest: bool) -> (Vec<f64>, librosa.Array) fails { librosa.Error } {
+    let n = d.len()
+    let e = off.to_vec()
+    let z = librosa.Array.zeros([k, n])
+    let values = tridiagonal_some(d, mut e, k, largest, mut z.data)?
+    for r in 0..k { back_transform(w, tau, n, mut z.data.items.slice_mut(r * n, (r + 1) * n)) }
+    (move values, move z)
 }
 
 priv fn ascending_order(d: [f64]) -> Vec<u64> {
@@ -169,9 +185,12 @@ priv fn tridiagonal_some(d: [f64], mut e: [f64], k: u64, largest: bool, mut z: [
     let n = d.len()
     let found: Vec<Found> = Vec.with_capacity(n)
     let no_vectors: Vec<f64> = []
+    // Dropping couplings at the rounding level of the whole matrix perturbs it no more than the
+    // reduction did, and keeps a large null space from forming one block of noise.
+    let least = std.f64.EPSILON * block_norm(d, e)
     let from: u64 = 0
     for i in 0..n {
-        if i + 1 < n && !negligible(d[i], e[i], d[i + 1]) { continue }
+        if i + 1 < n && e[i].abs() > least { continue }
         e[i] = 0.0
         let to = i + 1
         let vals = d[from..to].to_vec()

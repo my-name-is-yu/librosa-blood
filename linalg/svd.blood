@@ -116,6 +116,7 @@ priv fn svd_tall(cols: librosa.Array) -> Svd fails { librosa.Error } {
     let ut = librosa.Array.zeros([n, m])
     let vt = librosa.Array.zeros([n, n])
     let s: Vec<f64> = []
+    let axis: u64 = 0
     for r in 0..n {
         let src = rank[r]
         s.push(e[src] * (if scale > 0.0 { scale } else { 1.0 }))
@@ -125,7 +126,7 @@ priv fn svd_tall(cols: librosa.Array) -> Svd fails { librosa.Error } {
             for j in 0..n { vt.data[r * n + order[j]] = x[src * n + j] / e[src] }
         } else {
             for j in 0..n { vt.data[r * n + order[j]] = x[src * n + j] }
-            complete_row(mut vt.data, r, n)
+            complete_row(mut vt.data, r, n, mut axis)
         }
     }
     Svd { u: ut.transpose(), s: move s, vt: move vt }
@@ -164,10 +165,11 @@ priv fn jacobi_rows(mut x: Vec<f64>, mut rot: Vec<f64>, n: u64) -> Vec<f64> fail
 }
 
 /// Replaces row `r` with a unit vector orthogonal to the rows above it, keeping its direction
-/// when that is well defined.
-priv fn complete_row(mut v: Vec<f64>, r: u64, n: u64) {
+/// when that is well defined. Otherwise it starts from coordinate axis `axis` or a later one. An axis
+/// that fails lies in the span of the rows above, so no later row has to try it again.
+priv fn complete_row(mut v: Vec<f64>, r: u64, n: u64, mut axis: u64) {
     let row = v.view_of()[r * n..(r + 1) * n].to_vec()
-    loop (try_axis: u64 = 0) {
+    loop {
         let before = norm(row)
         if before > 0.0 {
             for x in mut row { x /= before }
@@ -180,13 +182,13 @@ priv fn complete_row(mut v: Vec<f64>, r: u64, n: u64) {
             let left = norm(row)
             if left > 0.5 / (n + 1).to_f64().sqrt() {
                 for j in 0..n { v[r * n + j] = row[j] / left }
-                break
+                return
             }
         }
         // Some coordinate axis keeps at least 1/sqrt(n) of its length outside the span.
-        assert try_axis < n
-        for j in 0..n { row[j] = if j == try_axis { 1.0 } else { 0.0 } }
-        continue(try_axis + 1)
+        assert axis < n
+        for j in 0..n { row[j] = if j == axis { 1.0 } else { 0.0 } }
+        axis += 1
     }
 }
 

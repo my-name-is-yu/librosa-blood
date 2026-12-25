@@ -81,6 +81,17 @@ test "svd reconstructs with orthonormal factors and numpy's singular values" {
     }
 }
 
+test "svd completes the basis of a large null space" {
+    let one = librosa.Array.zeros([200, 150])
+    for i in 0..200 { one.data[i * 150 + 40] = 2.0 }
+    for a in [librosa.Array.zeros([200, 150]), move one] {
+        let d = librosa.linalg.svd(a)?
+        assert orthonormal(d.u)? == ""
+        assert orthonormal(d.vt.transpose())? == ""
+        assert librosa.testkit.diff(librosa.linalg.matmul(scale_columns(d.u, d.s), d.vt)?, a, 0.0, 1e-12) == ""
+    }
+}
+
 test "qr factors tall and wide matrices" {
     provide { std.sys.Host } {
         for name in SVD_CASES {
@@ -155,6 +166,23 @@ test "eigh gives eigenpairs for dense and block Laplacian matrices" {
     }
 }
 
+test "eigh finds few eigenpairs inside large clusters" {
+    // Rank one: a null space of dimension 149.
+    let ones = librosa.Array.filled([150, 150], 1.0)
+    let want = Vec.filled<f64>(150, 0.0)
+    want[149] = 150.0
+    assert check_eigen(ones, librosa.linalg.eigh(ones, .Smallest(70))?, want.view_of()[0..70])? == ""
+    assert check_eigen(ones, librosa.linalg.eigh(ones, .Largest(70))?, want.view_of()[80..])? == ""
+    // The graph of a 7-dimensional cube: eigenvalue `2 b` as often as there are nodes with `b` bits set.
+    let cube = librosa.Array.zeros([128, 128])
+    for i in 0..128u64 { for j in 0..128u64 {
+        cube.data[i * 128 + j] = if i == j { 7.0 } else if (i ^ j).popcount() == 1 { -1.0 } else { 0.0 }
+    } }
+    let levels = [2.0 * i.popcount().to_f64() for i in 0..128u64]
+    std.slice.sort_f64(mut levels)
+    assert check_eigen(cube, librosa.linalg.eigh(cube, .Smallest(50))?, levels.view_of()[0..50])? == ""
+}
+
 test "eigh handles degenerate, tiny and invalid input" {
     let flat = librosa.linalg.eigh(librosa.linalg.eye(6), .Smallest(3))?
     assert flat.values == [1.0, 1.0, 1.0]
@@ -209,6 +237,28 @@ test "fmin_l_bfgs_b follows scipy's iterates" {
     }
 }
 
+test "fmin_l_bfgs_b follows scipy in 24 bounded dimensions" {
+    provide { std.sys.Host } {
+        let q = load("box_q")?
+        let c = load("box_c")?.data
+        let (lo, hi) = (load("box_lo")?.data, load("box_hi")?.data)
+        for m in [1u64, 5, 30] {
+            let r = librosa.linalg.fmin_l_bfgs_b({ x, mut g =>
+                let f = 0.0
+                for i in 0..c.len() {
+                    let t = librosa.linalg.dot(q.row(i), x)
+                    g[i] = t + c[i] + 0.4 * x[i] * x[i] * x[i]
+                    f += (0.5 * t + c[i] + 0.1 * x[i] * x[i] * x[i]) * x[i]
+                }
+                f
+            }, Vec.filled<f64>(24, 0.0), lo, hi, .{ m })?
+            assert r.status is .Converged
+            assert same(vec(r.x.clone()), load("box_x_$m")?) == ""
+            assert same(vec([r.f, r.nit.to_f64(), r.nfev.to_f64()]), load("box_info_$m")?) == ""
+        }
+    }
+}
+
 test "nnls matches scipy" {
     provide { std.sys.Host } {
         for name in ["tall", "wide", "one"] {
@@ -232,7 +282,7 @@ test "util.nnls matches librosa for vectors, stacks and options" {
         let b = load("unnls_b")?
         assert same(librosa.util.nnls(a, b)?, load("unnls_x")?) == ""
         let one = b.batch(0)
-        let few = librosa.util.nnls(a, one, .Some(.{ m: 4, maxiter: 3 }))?
+        let few = librosa.util.nnls(a, one, .{ m: .Some(4), maxiter: 3 })?
         assert same(few, load("unnls_x3")?) == ""
         let col = vec([one.at(i, 0) for i in 0..one.rows()])
         assert same(librosa.util.nnls(a, col)?, load("unnls_x1")?) == ""
@@ -253,11 +303,20 @@ test "util.nnls splits long targets into librosa's blocks" {
     }
 }
 
+test "util.nnls stays finite in time on NaN and handles empty factors" {
+    let a = librosa.Array.new([2, 2], [1.0, 2.0, 0.5, 1.0])
+    let holed = librosa.Array.new([2, 2], [std.f64.NAN, 1.0, 2.0, 1.0])
+    assert librosa.util.nnls(a, holed)?.shape == [2, 2]
+    assert (try librosa.util.nnls(holed, a)).is_err()
+    assert librosa.util.nnls(librosa.Array.zeros([2, 0]), a)?.shape == [0, 2]
+    assert librosa.util.nnls(librosa.Array.zeros([2, 3]), a)? == librosa.Array.zeros([3, 2])
+}
+
 priv fn check_nmf(name: str, options: librosa.linalg.NmfOptions) -> str needs { std.sys.Fs } fails { librosa.Error } {
     let r = librosa.linalg.nmf(load("nmf_x")?, 4, options)?
-    let w = librosa.testkit.diff(r.w, load("nmf_${name}_w")?, 1e-6, 1e-7)
+    let w = librosa.testkit.diff(r.w, load("nmf_${name}_w")?)
     if w != "" { return w }
-    let h = librosa.testkit.diff(r.h, load("nmf_${name}_h")?, 1e-6, 1e-7)
+    let h = librosa.testkit.diff(r.h, load("nmf_${name}_h")?)
     if h != "" { return h }
     librosa.testkit.diff(vec([r.n_iter.to_f64(), r.reconstruction_err]), load("nmf_${name}_info")?)
 }
@@ -273,7 +332,7 @@ test "nmf matches scikit-learn's coordinate descent" {
         assert check_nmf("auto", .{ seed: 5 })? == ""
         assert check_nmf("nndsvd", .{ init: .Nndsvd })? == ""
         let act = librosa.linalg.nmf_transform(load("nmf_x")?, load("nmf_auto_h")?, .{})?
-        assert librosa.testkit.diff(act, load("nmf_transform")?, 1e-6, 1e-7) == ""
+        assert librosa.testkit.diff(act, load("nmf_transform")?) == ""
     }
 }
 
