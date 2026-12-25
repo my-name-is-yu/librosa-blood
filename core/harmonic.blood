@@ -78,11 +78,101 @@ pub fn salience(
     let total = 0.0
     for w in weights { total += w }
     if total == 0.0 { fail harmonic_bad("the weights must not sum to zero") }
+    if salience_by_rows(s, freqs, harmonics, weights, total, options)? is .Some(out) { return out }
     salience_with(s, freqs, harmonics, options) { xs =>
         let sum = 0.0
         for h in 0..xs.len() { sum += xs[h] * weights[h] }
         sum / total
     }?
+}
+
+/// What one harmonic of one frequency adds: `weight` times row `row`, or times a point between it and the next one,
+/// `slope` of the way.
+@derive(Copy)
+priv struct SalienceTerm { row: u64, slope: f64, weight: f64 }
+
+/// Fewer elements after each other than this are left to the general way.
+priv const SALIENCE_INNER: u64 = 8
+
+/// `salience` with linear interpolation of shared, ascending frequencies: it adds up rows, and needs no room for the
+/// energies at all harmonics. `.None` in all other cases.
+priv fn salience_by_rows(
+    s: Array, freqs: Array, harmonics: [f64], weights: [f64], total: f64, options: SalienceOptions
+) -> Option<Array> fails { Error } {
+    let l = librosa.util.lanes(s.shape, options.axis)?
+    interpolate_check_coords(freqs, l.n, librosa.util.axis_index(options.axis, s.ndim())?, "Frequencies")?
+    if !(options.kind is .Linear) || freqs.ndim() != 1 || l.n < 2 || l.inner < SALIENCE_INNER { return .None }
+    let f = freqs.data.view_of()
+    for i in 0..f.len() { if !f[i].is_finite() || (i > 0 && !(f[i] > f[i - 1])) { return .None } }
+    // The terms of frequency `i` are those from `ends[i]` to `ends[i + 1]`.
+    let (terms, ends): (Vec<SalienceTerm>, Vec<u64>) = ([], [0])
+    let next = Vec.filled<u64>(harmonics.len(), 0)
+    for i in 0..l.n {
+        for h in 0..harmonics.len() {
+            let target = harmonics[h] * f[i]
+            if target.is_nan() || !weights[h].is_finite() { return .None }
+            // Nothing is known outside the range, which counts as 0.
+            if target < f[0] || target > f[l.n - 1] { continue }
+            // The last row at or below the target. For positive harmonics, it only moves up.
+            let row = if f[next[h]] <= target { next[h] } else { 0 }
+            while row + 1 < l.n && f[row + 1] <= target { row += 1 }
+            next[h] = row
+            let slope = if f[row] == target { 0.0 } else { (target - f[row]) / (f[row + 1] - f[row]) }
+            terms.push(SalienceTerm { row, slope, weight: weights[h] })
+        }
+        ends.push(terms.len())
+    }
+    let out: Vec<f64> = Vec.with_capacity(s.len())
+    let sums = Vec.filled<f64>(librosa.simd.BLOCK, 0.0)
+    for o in 0..l.outer {
+        let xs = s.data.view_of()[o * l.n * l.inner..(o + 1) * l.n * l.inner]
+        for i in 0..l.n {
+            let at: u64 = 0
+            while at < l.inner {
+                let size = std.num.min(librosa.simd.BLOCK, l.inner - at)
+                let sum = sums.slice_mut(0, size)
+                if options.filter_peaks && (i == 0 || i + 1 == l.n) {
+                    for v in mut sum { v = options.fill_value }
+                } else {
+                    for v in mut sum { v = 0.0 }
+                    for t in terms.view_of()[ends[i]..ends[i + 1]] {
+                        let low = xs[t.row * l.inner + at..][..size]
+                        if t.slope == 0.0 { salience_add(low, t.weight, mut sum) } else {
+                            salience_add_between(low, xs[(t.row + 1) * l.inner + at..][..size], t.slope, t.weight, mut sum)
+                        }
+                    }
+                    for v in mut sum { v /= total }
+                    if options.filter_peaks {
+                        let mid = i * l.inner + at
+                        salience_peaks(xs[mid - l.inner..][..size], xs[mid..][..size], xs[mid + l.inner..][..size], options.fill_value, mut sum)
+                    }
+                }
+                out.items.copy_from_slice(out.len(), sum, 0, size)
+                at += size
+            }
+        }
+    }
+    .Some(Array.new(s.shape.clone(), move out))
+}
+
+priv fn salience_add(row: [f64], weight: f64, mut sum: [f64]) {
+    let from = row[..sum.len()]
+    for j in 0..sum.len() { sum[j] += from[j] * weight }
+}
+
+priv fn salience_add_between(low: [f64], high: [f64], slope: f64, weight: f64, mut sum: [f64]) {
+    let (a, b) = (low[..sum.len()], high[..sum.len()])
+    for j in 0..sum.len() { sum[j] += (a[j] + slope * (b[j] - a[j])) * weight }
+}
+
+/// Replaces what does not belong to an element of `mid` greater than its neighbours in both other rows.
+priv fn salience_peaks(below: [f64], mid: [f64], above: [f64], fill: f64, mut out: [f64]) {
+    let n = out.len()
+    let (a, b, c) = (below[..n], mid[..n], above[..n])
+    for j in 0..n {
+        let v = out[j]
+        out[j] = if b[j] > a[j] && b[j] > c[j] { v } else { fill }
+    }
 }
 
 /// `salience` with `aggregate` in place of the average; it is given the energies at all harmonics.

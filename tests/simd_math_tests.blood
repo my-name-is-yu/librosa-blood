@@ -1,7 +1,7 @@
 namespace librosa.tests
 
 @derive(Copy, Eq, Show)
-priv enum SimdOp { Exp, Expm1, Ln, Log2, Log10, Log1p, Sin, Cos, Base(f64), Power(f64) }
+priv enum SimdOp { Exp, Expm1, Ln, Log2, Log10, Decibel, Log1p, Sin, Cos, Base(f64), Power(f64) }
 
 priv fn simd_reference(op: SimdOp, x: f64) -> f64 {
     match op {
@@ -10,6 +10,7 @@ priv fn simd_reference(op: SimdOp, x: f64) -> f64 {
         .Ln => x.ln()
         .Log2 => x.log2()
         .Log10 => x.log10()
+        .Decibel => 10.0 * x.log10()
         .Log1p => x.log1p()
         .Sin => x.sin()
         .Cos => x.cos()
@@ -25,6 +26,7 @@ priv fn simd_run(op: SimdOp, mut xs: [f64]) {
         .Ln => librosa.simd.ln(mut xs)
         .Log2 => librosa.simd.log2(mut xs)
         .Log10 => librosa.simd.log10(mut xs)
+        .Decibel => librosa.simd.each(mut xs) { x => librosa.simd.decibel_x4(x) }
         .Log1p => librosa.simd.log1p(mut xs)
         .Sin => librosa.simd.sin(mut xs)
         .Cos => librosa.simd.cos(mut xs)
@@ -60,7 +62,7 @@ priv fn simd_worst(op: SimdOp, xs: [f64]) -> (u64, f64) {
 /// The most ulp that any function may be away from the one in `std`, which has an error of its own. Against 80-bit
 /// arithmetic on 1.2 million arguments each, the largest errors were 0.79 ulp for `exp`, 0.75 for `pow_base` and `pow`,
 /// 0.82 for `ln`, 0.80 for `log2`, 0.74 for `log10`, 0.88 for `log1p`, 0.78 for `sin`, `cos` and `angle`, and 0.83 for
-/// `expm1`.
+/// `expm1`. Against 113-bit arithmetic, they were 1.0 ulp for `decibel_x4` and 0.83 for `from_decibel_x4`.
 priv const SIMD_LIMIT: u64 = 2
 
 const SIMD_SPECIAL: [f64; 44] = [
@@ -71,9 +73,10 @@ const SIMD_SPECIAL: [f64; 44] = [
     3.141592653589793, 0.7853981633974483, 67108863.9, 67108864.0, 1e15, 14.0,
 ]
 
-const SIMD_OPS: [SimdOp; 21] = [
+const SIMD_OPS: [SimdOp; 22] = [
     .Exp, .Expm1, .Ln, .Log2, .Log10, .Log1p, .Sin, .Cos, .Base(10.0), .Base(256.0), .Base(2.0), .Base(0.3), .Base(1.0),
     .Base(-2.0), .Base(0.0), .Power(0.5), .Power(0.98), .Power(-1.5), .Power(3.0), .Power(0.0), .Power(1e300),
+    .Decibel,
 ]
 
 test "vector maths matches the scalar functions on special values and random blocks" {
@@ -125,6 +128,12 @@ test "the exact cases of vector powers and logarithms are exact" {
     for i in 0..tens.len() { assert tens[i] == i.to_f64() }
     librosa.simd.log2(mut twos)
     assert twos == whole
+    for k in 0..31u64 {
+        let level = std.simd.f64x4.splat(10.0 * k.to_f64())
+        let power = librosa.simd.from_decibel_x4(level)
+        assert simd_ulps(power.lane(0), 10.0f64.pow(k.to_f64())) <= 1
+        if k < 23 { assert power.lane(0) == 10.0f64.pow(k.to_f64()) && librosa.simd.decibel_x4(power).lane(0) == level.lane(0) }
+    }
 }
 
 test "vector magnitudes, phases and polar forms match the scalar functions" {
@@ -145,7 +154,17 @@ test "vector magnitudes, phases and polar forms match the scalar functions" {
         librosa.simd.angle(z, mut angle)
         let out = Vec.filled<librosa.Complex>(z.len(), librosa.COMPLEX_ZERO)
         librosa.simd.polar(abs, angle, mut out)
+        let d = librosa.CArray.new([z.len()], z.clone())
+        let (whole, squares, (mag, unit)) = (d.abs(), d.abs2(), librosa.magphase(d))
+        assert whole.shape == [z.len()] && mag.shape == [z.len()] && unit.shape == [z.len()]
         for i in 0..z.len() {
+            assert simd_ulps(whole.data[i], z[i].abs()) == 0 && simd_ulps(mag.data[i], z[i].abs()) == 0
+            assert simd_ulps(squares.data[i], z[i].abs2()) == 0
+            let turn = if z[i].abs() == 0.0 { librosa.Complex.new(1.0, 0.0) } else {
+                librosa.Complex.new(z[i].re / z[i].abs(), z[i].im / z[i].abs())
+            }
+            let (x, y) = (unit.data[i].re, unit.data[i].im)
+            assert simd_ulps(x, turn.re) <= 1 && simd_ulps(y, turn.im) <= 1 || "the unit of ${z[i]} is ${unit.data[i]}, not $turn" == ""
             assert simd_ulps(abs[i], z[i].abs()) == 0
             assert simd_ulps(angle[i], z[i].angle()) <= 2 || "the phase of ${z[i]} is ${angle[i]}, not ${z[i].angle()}" == ""
             let want = librosa.Complex.from_polar(abs[i], angle[i])
@@ -164,10 +183,12 @@ test "vector extremes match a plain search and pass NaN on" {
             high = high.maximum(x)
         }
         assert librosa.simd.min(xs) == low && librosa.simd.max(xs) == high
+        assert librosa.simd.max_abs(xs) == (if n == 0 { 0.0 } else { std.f64.maximum(-low, high) })
         for k in 0..n {
             let kept = xs[k]
             for v in [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN] {
                 xs[k] = v
+                assert if v.is_nan() { librosa.simd.max_abs(xs).is_nan() } else { librosa.simd.max_abs(xs) == std.f64.INFINITY }
                 assert if v.is_nan() { librosa.simd.min(xs).is_nan() && librosa.simd.max(xs).is_nan() }
                     else if v > 0.0 { librosa.simd.max(xs) == v } else { librosa.simd.min(xs) == v }
             }
@@ -200,6 +221,43 @@ test "decibels of odd lengths and special values match the formula" {
     let open = librosa.power_to_db(s, .{ top_db: .None })?
     assert open.data[0] == 0.0 && open.data[1] == -100.0 && open.data[2].is_nan() && open.data[3] == 10.0 && open.data[4] == -100.0
     assert librosa.power_to_db(librosa.Array.from_vec([std.f64.INFINITY, 1.0]))?.data == [std.f64.INFINITY, std.f64.INFINITY]
+}
+
+priv fn simd_level(v: f64, amin: f64) -> f64 { 10.0 * std.f64.maximum(v * v, amin * amin).log10() }
+
+test "amplitudes in decibels match the levels of their squares" {
+    let rng = std.rand.seeded(9)
+    let special: Vec<f64> = [0.0, -0.0, 5e-324, 1e-200, -1e-160, 1e-5, -1.0, 1.0, 1e149, 1e153, -1e160, 1e200, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN]
+    let cases: Vec<Vec<f64>> = [[x] for x in special]
+    cases.push(special.clone())
+    cases.push(special.view_of()[..9].to_vec())
+    for n in [1u64, 3, 4, 7, 600] { cases.push([(rng.unit() - 0.5) * (rng.unit() * 30.0 - 25.0).exp() for _ in 0..n]) }
+    for xs in cases {
+        let s = librosa.Array.from_vec(xs.clone())
+        for amin in [1e-5f64, -1e-3, 1e-155, 2.0] {
+            for top_db in [Option<f64>.None, .Some(0.0), .Some(30.0), .Some(1e4)] {
+                for ref in [librosa.Reference.Value(0.3), .Value(-1e155), .Max, .Mean] {
+                    let base = match ref {
+                        .Value(v) => v
+                        .Max => s.map({ v => v.abs() }).max()
+                        _ => {
+                            let sum: f64 = 0.0
+                            for v in xs { sum += v.abs() }
+                            sum / xs.len().to_f64()
+                        }
+                    }
+                    let want = s.map { v => simd_level(v, amin) - simd_level(base, amin) }
+                    if top_db is .Some(range) {
+                        let floor = want.max() - range
+                        want = want.map { v => v.maximum(floor) }
+                    }
+                    let got = librosa.amplitude_to_db(s, .{ ref, amin, top_db })?
+                    assert librosa.testkit.diff(got, want, 1e-13, 1e-12) == ""
+                }
+            }
+        }
+    }
+    for amin in [0.0f64, 1e-200, std.f64.NAN] { assert is_parameter_error(try librosa.amplitude_to_db(librosa.Array.zeros([3]), .{ amin })) }
 }
 
 test "filters without feedback match the sum they stand for" {

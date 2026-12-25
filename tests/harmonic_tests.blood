@@ -135,6 +135,47 @@ test "salience matches librosa" {
     assert librosa.testkit.diff(got, want) == ""
 }
 
+test "salience by rows matches the average of the harmonics" {
+    let rng = std.rand.seeded(2)
+    let harm: Vec<f64> = [0.5, 1.0, -1.0, 2.0, 2.37, 40.0]
+    let weights: Vec<f64> = [1.0, 0.5, 0.25, -0.1, 0.0, 2.0]
+    let shapes: Vec<Vec<u64>> = [[2, 9], [12, 8], [30, 13], [2, 20, 700], [2, 3, 7, 11]]
+    for shape in shapes {
+        let (n, d) = (librosa.shape_size(shape), shape.len())
+        let s = librosa.Array.new(shape.clone(), [rng.unit() for _ in 0..n])
+        for axis in [-2i64, 0] {
+            let rows = if axis == 0 { shape[0] } else { shape[d - 2] }
+            let grid = [k.to_f64() * 10.0 - 30.0 for k in 0..rows]
+            let uneven = [k.to_f64().pow(1.5) + 1.0 for k in 0..rows]
+            let level: Vec<f64> = [1.0 for _ in 0..rows]
+            let axes: Vec<Vec<f64>> = [grid.clone(), uneven.clone(), level.clone()]
+            for f in axes {
+                let freqs = librosa.Array.from_vec(f.clone())
+                for filter_peaks in [true, false] {
+                    let o = librosa.SalienceOptions { weights: .Some(weights.clone()), filter_peaks, fill_value: -7.0, axis }
+                    let got = librosa.salience(s, freqs, harm, o)?
+                    let want = librosa.salience_with(s, freqs, harm, o) { xs =>
+                        let (sum, total) = (0.0f64, 0.0f64)
+                        for h in 0..xs.len() {
+                            sum += xs[h] * weights[h]
+                            total += weights[h]
+                        }
+                        sum / total
+                    }?
+                    assert librosa.testkit.diff(got, want, 1e-13, 1e-14) == ""
+                }
+            }
+        }
+        // NaN and infinities end up in the same places.
+        s.data[n / 2] = std.f64.NAN
+        s.data[n / 3] = std.f64.INFINITY
+        let freqs = librosa.Array.from_vec([k.to_f64() for k in 0..shape[d - 2]])
+        let one = librosa.salience(s, freqs, [1.0, 1.5], .{ filter_peaks: false })?
+        let two = librosa.salience_with(s, freqs, [1.0, 1.5], .{ filter_peaks: false }) { xs => (xs[0] + xs[1]) / 2.0 }?
+        assert librosa.testkit.diff(one, two, 1e-13, 1e-14) == ""
+    }
+}
+
 test "f0_harmonics matches librosa" {
     provide { std.sys.Host } {
         let (x, f, fv, f0) = (harmonic_fix("x")?, harmonic_fix("f")?, harmonic_fix("fv")?, harmonic_fix("f0")?)

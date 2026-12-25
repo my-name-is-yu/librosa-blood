@@ -262,6 +262,52 @@ priv fn beat_trim(score: [f64], mut beats: [f64], trim: bool) {
     }
 }
 
+/// Sets row `k` of every matrix in `f` to 0.
+priv fn beat_silence(mut f: librosa.CArray, k: u64) {
+    let (rows, cols) = (f.rows(), f.cols())
+    for b in 0..f.batches() {
+        for i in (b * rows + k) * cols..(b * rows + k + 1) * cols { f.data[i] = librosa.COMPLEX_ZERO }
+    }
+}
+
+/// Frames that `plp` handles together, so that it can go along the rows in the cache.
+priv const PLP_FRAMES: u64 = 64
+
+/// Keeps the strongest element of each of the columns `from..to` of a tempogram, given what is added to the logarithm
+/// of the strength in each row, and scales it to magnitude 1.
+priv fn beat_strongest(mut f: [librosa.Complex], cols: u64, from: u64, to: u64, weight: [f64]) {
+    let (rows, n) = (weight.len(), to - from)
+    let mags = Vec.filled<f64>(rows * n, 0.0)
+    let peak = Vec.filled<f64>(n, std.f64.NEG_INFINITY)
+    let million = std.simd.f64x4.splat(1e6)
+    for k in 0..rows {
+        let mag = mags.slice_mut(k * n, (k + 1) * n)
+        librosa.simd.abs(f[k * cols + from..k * cols + to], mut mag)
+        let more = std.simd.f64x4.splat(weight[k])
+        librosa.simd.each(mut mag) { x => librosa.simd.log1p_x4(million * x) + more }
+        for c in 0..n { if mag[c] > peak[c] || mag[c].is_nan() { peak[c] = mag[c] } }
+    }
+    // The largest value by real part, then by imaginary part: 0 when the strongest one has a negative real part, which
+    // then ends up far larger than the others. This is what Python does.
+    let top = Vec.filled<librosa.Complex>(n, librosa.Complex.new(std.f64.NEG_INFINITY, 0.0))
+    for k in 0..rows { beat_keep(mags.view_of()[k * n..(k + 1) * n], peak, mut top, mut f[k * cols + from..k * cols + to]) }
+    let scale = [1.0 / (librosa.util.tiny().sqrt() + z.abs()) for z in top]
+    for k in 0..rows { beat_scale(scale, mut f[k * cols + from..k * cols + to]) }
+}
+
+/// Sets the elements of `row` whose magnitude is below the peak of their column to 0, and updates the largest elements.
+priv fn beat_keep(mag: [f64], peak: [f64], mut top: [librosa.Complex], mut row: [librosa.Complex]) {
+    for c in 0..row.len() {
+        if mag[c] < peak[c] { row[c] = librosa.COMPLEX_ZERO }
+        let (z, best) = (row[c], top[c])
+        if z.re > best.re || (z.re == best.re && z.im > best.im) { top[c] = z }
+    }
+}
+
+priv fn beat_scale(scale: [f64], mut row: [librosa.Complex]) {
+    for c in 0..row.len() { row[c] = row[c].scale(scale[c]) }
+}
+
 pub struct PlpOptions {
     pub sr: f64 = 22050.0
     pub hop_length: u64 = 512
@@ -287,29 +333,14 @@ pub fn plp(source: librosa.onset.EnvelopeSource, options: PlpOptions = .{}) -> l
     let tempi = librosa.fourier_tempo_frequencies(.{ sr, win_length, hop_length })
     let weight = if options.prior is .Some(p) { p.logpdf(tempi)? } else { Vec.filled<f64>(tempi.len(), 0.0) }
     let (low, high) = (options.tempo_min ?? std.f64.NEG_INFINITY, options.tempo_max ?? std.f64.INFINITY)
+    for v in 0..weight.len() { if tempi[v] < low || tempi[v] > high { beat_silence(mut f, v) } }
     let (rows, cols) = (f.rows(), f.cols())
-    let mag = Vec.filled<f64>(rows, 0.0)
     for b in 0..f.batches() {
-        for t in 0..cols {
-            let base = b * rows * cols + t
-            let peak = std.f64.NEG_INFINITY
-            for k in 0..rows {
-                let at = base + k * cols
-                if tempi[k] < low || tempi[k] > high { f.data[at] = librosa.COMPLEX_ZERO }
-                mag[k] = (1e6 * f.data[at].abs()).log1p() + weight[k]
-                if mag[k] > peak || mag[k].is_nan() { peak = mag[k] }
-            }
-            // The largest value by real part, then by imaginary part: 0 when the strongest one has a negative
-            // real part, which then ends up far larger than the others. This is what Python does.
-            let top = librosa.Complex.new(std.f64.NEG_INFINITY, 0.0)
-            for k in 0..rows {
-                let at = base + k * cols
-                if mag[k] < peak { f.data[at] = librosa.COMPLEX_ZERO }
-                let z = f.data[at]
-                if z.re > top.re || (z.re == top.re && z.im > top.im) { top = z }
-            }
-            let scale = 1.0 / (librosa.util.tiny().sqrt() + top.abs())
-            for k in 0..rows { f.data[base + k * cols] = f.data[base + k * cols].scale(scale) }
+        let matrix = f.data.slice_mut(b * rows * cols, (b + 1) * rows * cols)
+        let at: u64 = 0
+        while at < cols {
+            beat_strongest(mut matrix, cols, at, std.num.min(at + PLP_FRAMES, cols), weight)
+            at += PLP_FRAMES
         }
     }
     let pulse = librosa.istft(f, .{ hop_length: .Some(1), n_fft: .Some(win_length), length: .Some(env.cols()) })?

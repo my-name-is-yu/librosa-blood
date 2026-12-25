@@ -5,7 +5,7 @@
 ///
 /// Each works on any length and takes every `f64`: zeros of both signs, subnormals, infinities and NaN give what the
 /// scalar function in `std` gives. Ordinary numbers may differ from `std` in the last bits. The largest errors seen
-/// against 80-bit arithmetic are in the test file and lie below 0.9 ulp.
+/// against more precise arithmetic are in the test file and lie below 1 ulp.
 namespace librosa.simd
 
 /// Elements that the functions here handle at a time. A block and a copy of it fit into the first-level cache.
@@ -85,6 +85,79 @@ pub fn append_pairs(mut out: Vec<f64>, xs: [f64], ys: [f64], f: (simd<f64, 4>, s
         }
     }
     out.truncate(at + n)
+}
+
+/// `f` of the real and imaginary parts of `z`, like `collect`. The last group is filled up with zeros.
+@inline(always)
+pub fn collect_complex(z: [librosa.Complex], f: (simd<f64, 4>, simd<f64, 4>) -> simd<f64, 4> from { f }) -> Vec<f64> {
+    let n = z.len()
+    let out: Vec<f64> = Vec.with_capacity(n + 4)
+    let rest = [librosa.COMPLEX_ZERO; 4]
+    for i in n / 4 * 4..n { rest[i % 4] = z[i] }
+    for part in 0..2u64 {
+        let from = if part == 0 { z[..n / 4 * 4] } else { rest[..] }
+        let i: u64 = 0
+        while i + 4 <= from.len() {
+            let (re, im) = load_complex(from, i)
+            out.items.copy_from_slice(out.len(), f(re, im).to_array(), 0, 4)
+            i += 4
+        }
+    }
+    out.truncate(n)
+    out
+}
+
+/// The real and the imaginary parts of the four numbers from `at` on.
+@inline(always)
+priv fn load_complex(z: [librosa.Complex], at: u64) -> (simd<f64, 4>, simd<f64, 4>) {
+    let four = z[at..at + 4]
+    let (a, b, c, d) = (four[0], four[1], four[2], four[3]);
+    (std.simd.f64x4.from_array([a.re, b.re, c.re, d.re]), std.simd.f64x4.from_array([a.im, b.im, c.im, d.im]))
+}
+
+/// The magnitudes of `z`, and each number divided by its magnitude, or 1 for zeros.
+pub fn magnitudes_and_units(z: [librosa.Complex]) -> (Vec<f64>, Vec<librosa.Complex>) {
+    let n = z.len()
+    let (mags, units): (Vec<f64>, Vec<librosa.Complex>) = (Vec.with_capacity(n + 4), Vec.with_capacity(n + 4))
+    let rest = [librosa.COMPLEX_ZERO; 4]
+    for i in n / 4 * 4..n { rest[i % 4] = z[i] }
+    for part in 0..2u64 {
+        let from = if part == 0 { z[..n / 4 * 4] } else { rest[..] }
+        let i: u64 = 0
+        while i + 4 <= from.len() {
+            let (re, im) = load_complex(from, i)
+            let s = re * re + im * im
+            if within(s, 1.1e-280, 0.9e280) {
+                let m = s.sqrt()
+                let inverse = splat(1.0) / m
+                let (x, y) = (divided(re, m, inverse).to_array(), divided(im, m, inverse).to_array())
+                mags.items.copy_from_slice(mags.len(), m.to_array(), 0, 4)
+                let four = [librosa.Complex { re: x[0], im: y[0] }, librosa.Complex { re: x[1], im: y[1] }, librosa.Complex { re: x[2], im: y[2] }, librosa.Complex { re: x[3], im: y[3] }]
+                units.items.copy_from_slice(units.len(), four, 0, 4)
+            } else { units_by_lane(from[i..i + 4], mut mags, mut units) }
+            i += 4
+        }
+    }
+    mags.truncate(n)
+    units.truncate(n);
+    (move mags, move units)
+}
+
+/// `x / m`, given `1 / m`. One step of refinement makes it as good as a division, and keeps the sign of -0.
+@inline(always)
+priv fn divided(x: simd<f64, 4>, m: simd<f64, 4>, inverse: simd<f64, 4>) -> simd<f64, 4> {
+    let q = x * inverse
+    fma(-fma(q, m, -x), inverse, q)
+}
+
+/// Any numbers, such as the zeros of silence.
+@cold
+priv fn units_by_lane(z: [librosa.Complex], mut mags: Vec<f64>, mut units: Vec<librosa.Complex>) {
+    for w in z {
+        let m = w.abs()
+        mags.push(m)
+        units.push(if m == 0.0 { librosa.Complex { re: 1.0, im: 0.0 } } else { librosa.Complex { re: w.re / m, im: w.im / m } })
+    }
 }
 
 /// Replaces `xs` by `f` of it, four elements at a time. The last group is filled up with ones.
@@ -187,6 +260,50 @@ pub fn log10_x4(x: simd<f64, 4>) -> simd<f64, 4> {
     w + (((y - w) + big) + small)
 }
 
+/// `10 log10 x`: the level in decibels of a power. It is exact for powers of 10.
+@inline(always)
+pub fn decibel_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if ordinary(x) { decibel_lanes(x) } else { by_lane(x, { v => 10.0 * v.log10() }) }
+}
+
+/// `10^(x / 10)`: the power whose level in decibels is `x`.
+@inline(always)
+pub fn from_decibel_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if within(abs_x4(x), 0.0, 3070.0) { from_decibel_lanes(x) } else { by_lane(x, { v => 10.0f64.pow(0.1 * v) }) }
+}
+
+/// How `append_decibels` turns numbers into levels.
+@derive(Copy)
+pub struct Decibels {
+    /// The numbers are amplitudes, whose magnitudes count twice in decibels, rather than powers.
+    pub amplitude: bool
+    /// Smaller numbers count as this one, which must be normal and positive.
+    pub least: f64
+    /// Subtracted from each level.
+    pub base: f64
+    /// What each difference is raised to if it is less.
+    pub floor: f64
+    /// Added in the end.
+    pub weight: f64
+}
+
+/// Appends the levels of `xs`, among which there must be neither NaN nor an infinity, to `out`.
+pub fn append_decibels(mut out: Vec<f64>, xs: [f64], how: Decibels) {
+    // Known at compile time, `amplitude` costs nothing in the loop.
+    if how.amplitude { decibels_of(mut out, xs, how, true) } else { decibels_of(mut out, xs, how, false) }
+}
+
+@inline(always)
+priv fn decibels_of(mut out: Vec<f64>, xs: [f64], how: Decibels, amplitude: bool) {
+    let (least, floor, weight) = (splat(how.least), splat(how.floor), splat(how.weight))
+    let (unit, base) = (splat(if amplitude { 2.0 } else { 1.0 }), splat(-how.base))
+    append(mut out, xs) { x =>
+        let p = if amplitude { abs_x4(x) } else { x }
+        let level = fma(decibel_lanes(pick(p > least, p, least)), unit, base)
+        pick(level > floor, level, floor) + weight
+    }
+}
+
 @inline(always)
 pub fn log1p_x4(x: simd<f64, 4>) -> simd<f64, 4> {
     if within(x, -0.9, 1e15) { log1p_lanes(x) } else { by_lane(x, { v => v.log1p() }) }
@@ -273,6 +390,26 @@ pub fn max(xs: [f64]) -> f64 {
     let m = std.f64.maximum(top.reduce_max(), more.reduce_max()) + odd.reduce_add()
     while i < xs.len() {
         m = m.maximum(xs[i])
+        i += 1
+    }
+    m
+}
+
+/// The largest magnitude: NaN if there is a NaN, and 0 if there is nothing.
+pub fn max_abs(xs: [f64]) -> f64 {
+    let (top, more, odd) = (splat(0.0), splat(0.0), splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let a = abs_x4(std.simd.f64x4.load_slice(xs, i))
+        let b = abs_x4(std.simd.f64x4.load_slice(xs, i + 4))
+        top = pick(a > top, a, top)
+        more = pick(b > more, b, more)
+        odd = odd + pick(a == a, splat(0.0), a) + pick(b == b, splat(0.0), b)
+        i += 8
+    }
+    let m = std.f64.maximum(top.reduce_max(), more.reduce_max()) + odd.reduce_add()
+    while i < xs.len() {
+        m = m.maximum(xs[i].abs())
         i += 1
     }
     m
@@ -396,6 +533,14 @@ priv const LOG2_E: f64 = 1.4426950408889634
 priv const LOG2_E_REST: f64 = 2.0355273740931033e-17
 priv const LOG10_E: f64 = 0.4342944819032518
 priv const LOG10_E_REST: f64 = 1.098319650216765e-17
+/// `10 / ln 10`, and `10 log10 2` in two pieces.
+priv const DB_E: f64 = 4.342944819032518
+priv const DB_E_REST: f64 = -1.122126399033548e-16
+priv const DB_2_HI: f64 = std.f64.from_bits(0x4008_1518_24c7_5000)
+priv const DB_2_LO: f64 = 9.6575497184014587e-13
+/// `ln 10 / 10`.
+priv const TENTH_LN10: f64 = 0.23025850929940456
+priv const TENTH_LN10_REST: f64 = 1.1599128504932201e-17
 priv const HALF_PI: f64 = 1.5707963267948966
 priv const HALF_PI_REST: f64 = 6.123233995736766e-17
 
@@ -482,6 +627,21 @@ priv fn exp_pair(x: simd<f64, 4>, x_lo: simd<f64, 4>) -> simd<f64, 4> {
     y * by_lane(z, { v => power_of_2(v, 1023) })
 }
 
+/// `10^(x / 10)` for `|x| <= 3070`.
+@inline(always)
+priv fn from_decibel_lanes(x: simd<f64, 4>) -> simd<f64, 4> {
+    // `x = k 10 log10 2 + d`. The first product with `k` is exact, and so is the first difference.
+    let z = fma(x, splat(0.33219280948873625), splat(ROUND))
+    let k = z - splat(ROUND)
+    let d = fma(k, splat(-DB_2_LO), fma(k, splat(-DB_2_HI), x))
+    // `r + r_lo = d ln 10 / 10`.
+    let r = d * splat(TENTH_LN10)
+    let r_lo = fma(d, splat(TENTH_LN10_REST), fma(d, splat(TENTH_LN10), -r))
+    let s = splat(1.0) + r
+    let y = s + fma(r * r, exp_tail(r, 0.5), ((splat(1.0) - s) + r) + r_lo)
+    y * by_lane(z, { v => power_of_2(v, 1023) })
+}
+
 /// `2^(k + bias - 1023)` for the integer `k` in the lowest bits of `z`.
 @inline(always) @overflow(wrap)
 priv fn power_of_2(z: f64, bias: u64) -> f64 { std.f64.from_bits((z.to_bits() + bias) << 52) }
@@ -522,6 +682,25 @@ priv fn ln_tail(f: simd<f64, 4>, half: simd<f64, 4>) -> simd<f64, 4> {
     let mid = line(z, 2.222219843214978396e-01, 2.857142874366239149e-01)
     let high = fma(w, splat(1.479819860511658591e-01), line(z, 1.531383769920937332e-01, 1.818357216161805012e-01))
     s * fma(z, fma(fma(high, w, mid), w, low), half)
+}
+
+/// `10 log10 x` for normal positive numbers. The factor `10 / ln 10` is part of the coefficients of `ln_tail`.
+@inline(always)
+priv fn decibel_lanes(x: simd<f64, 4>) -> simd<f64, 4> {
+    let (k, f) = split(x)
+    let half = f * splat(0.5 * DB_E) * f
+    let s = f / (splat(2.0) + f)
+    let z = s * s
+    let w = z * z
+    let low = line(z, DB_E * 3.999999999940941908e-01, DB_E * 6.666666666666735130e-01)
+    let mid = line(z, DB_E * 2.222219843214978396e-01, DB_E * 2.857142874366239149e-01)
+    let high = fma(w, splat(DB_E * 1.479819860511658591e-01), line(z, DB_E * 1.531383769920937332e-01, DB_E * 1.818357216161805012e-01))
+    let tail = fma(s, fma(z, fma(fma(high, w, mid), w, low), half), -half)
+    // This product is exact, and `y - sum` is, too.
+    let y = k * splat(DB_2_HI)
+    let sum = fma(f, splat(DB_E), y)
+    let lost = fma(f, splat(DB_E), y - sum)
+    sum + (lost + fma(f, splat(DB_E_REST), fma(k, splat(DB_2_LO), tail)))
 }
 
 /// `(k, hi, lo)` with `ln x = k ln 2 + hi + lo` for a normal positive `x`.

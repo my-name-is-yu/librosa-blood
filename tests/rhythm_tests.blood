@@ -482,6 +482,14 @@ test "the predominant local pulse matches librosa" {
         let y = rhythm_clicks()?
         assert rhythm_diff(librosa.beat.plp(.Audio(y), audio)?, "plp_audio", 1e-7, 1e-7)? == ""
     }
+    // Channels do not depend on each other, whichever frames are handled together.
+    let rng = std.rand.seeded(14)
+    let two = librosa.Array.new([2, 200], [rng.unit() for _ in 0..400u64])
+    let both = librosa.beat.plp(.Envelope(two), .{ win_length: 96 })?
+    for c in 0..2u64 {
+        let one = librosa.beat.plp(.Envelope(librosa.Array.from_slice(two.row(c))), .{ win_length: 96 })?
+        assert librosa.testkit.diff(librosa.Array.from_slice(both.row(c)), one, 1e-12, 1e-14) == ""
+    }
     let e = librosa.Array.filled([20], 1.0)
     assert librosa.beat.plp(.Envelope(librosa.Array.zeros([20])), .{ win_length: 16 })? == librosa.Array.zeros([20])
     let bad: Vec<librosa.beat.PlpOptions> = [

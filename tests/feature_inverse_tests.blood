@@ -52,6 +52,23 @@ priv fn feature_power_diff(got: librosa.Array, name: str) -> str needs { std.sys
     librosa.testkit.diff(got.map({ x => x * x }), feature_fix(name)?.map({ x => x * x }), 1e-9, 1e-11)
 }
 
+test "mel spectrograms from few coefficients match the general transform" {
+    let rng = std.rand.seeded(12)
+    let shapes: Vec<Vec<u64>> = [[1, 1], [2, 5], [20, 63], [13, 64], [32, 65], [33, 9], [2, 7, 130], [4, 0]]
+    for shape in shapes {
+        let (n, d) = (librosa.shape_size(shape), shape.len())
+        let x = librosa.Array.new(shape.clone(), [40.0 * rng.unit() - 20.0 for _ in 0..n])
+        for n_mels in [1u64, 2, 5, 16, 41, 128] {
+            for norm in [librosa.signal.DctNorm.Ortho, .Backward, .Forward] {
+                let levels = librosa.signal.idct(x, .{ norm, n: .Some(n_mels), axis: -2 })?
+                let got = librosa.feature.inverse.mfcc_to_mel(x, .{ n_mels, norm, ref: 0.5 })?
+                assert got.shape[d - 2] == n_mels && got.shape[d - 1] == shape[d - 1]
+                assert librosa.testkit.diff(librosa.power_to_db(got, .{ ref: .Value(0.5), amin: 1e-300, top_db: .None })?, levels, 1e-13, 1e-11) == ""
+            }
+        }
+    }
+}
+
 test "features map back to spectrograms like librosa" {
     provide { std.sys.Host } {
         let s = feature_fix("S")?

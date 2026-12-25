@@ -188,17 +188,12 @@ pub fn CArray.transpose(a: CArray) -> CArray {
 }
 /// Element magnitudes.
 pub fn CArray.abs(a: CArray) -> Array {
-    let z = a.data.view_of()
-    let data = librosa.simd.build(z.len()) { at, mut out => librosa.simd.abs(z[at..at + out.len()], mut out) }
+    let data = librosa.simd.collect_complex(a.data) { re, im => librosa.simd.hypot_x4(re, im) }
     Array { shape: a.shape.clone(), data: move data }
 }
 /// Squared element magnitudes.
 pub fn CArray.abs2(a: CArray) -> Array {
-    let z = a.data.view_of()
-    let data = librosa.simd.build(z.len()) { at, mut out =>
-        let from = z[at..at + out.len()]
-        for i in 0..out.len() { out[i] = from[i].abs2() }
-    }
+    let data = librosa.simd.collect_complex(a.data) { re, im => re * re + im * im }
     Array { shape: a.shape.clone(), data: move data }
 }
 /// Element phases in radians.
