@@ -1,0 +1,30 @@
+namespace librosa.tests
+
+/// Ten seconds of a rising tone at 22050 Hz.
+priv fn pitch_bench_signal() -> librosa.Array {
+    librosa.Array.from_vec(Vec.from_fn(220500) { i =>
+        let t = i.to_f64() / 22050.0
+        (2.0 * std.f64.PI * (110.0 + 40.0 * t) * t).sin()
+    })
+}
+
+pub fn bench_yin(mut b: std.perf.Bencher) -> u64 {
+    let y = pitch_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.yin(y, .{ fmin: 65.0, fmax: 2093.0 })) is .Ok(f) { n = n.wrapping_add(f.len()) } }
+    n
+}
+pub fn bench_pyin(mut b: std.perf.Bencher) -> u64 {
+    let y = pitch_bench_signal()
+    let n: u64 = 0
+    while b.step() {
+        if (try librosa.pyin(y, .{ fmin: 65.0, fmax: 2093.0 })) is .Ok(p) { n = n.wrapping_add(p.f0.len()) }
+    }
+    n
+}
+pub fn bench_piptrack(mut b: std.perf.Bencher) -> u64 {
+    let y = pitch_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.piptrack(.Audio(y))) is .Ok(p) { n = n.wrapping_add(p.pitches.len()) } }
+    n
+}

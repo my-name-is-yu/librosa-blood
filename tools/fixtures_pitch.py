@@ -106,11 +106,13 @@ for name, kw in PYIN.items():
 f0, flag, prob = librosa.pyin(np.zeros(1000), **base)
 save("pyin_silence_p", prob)
 
+# The reference tracks in the tests directory of the Python repository, if LIBROSA_TESTS names it.
 import os
 import scipy.stats
-tests = os.environ.get("LIBROSA_TESTS", "/tmp/claude-0/s/884549689201/scratchpad/dl/librosa/tests")
-save("target_yin", np.load(os.path.join(tests, "pitch-yin.npy")).astype(float))
-save("target_pyin", np.load(os.path.join(tests, "pitch-pyin.npy")).astype(float))
+tests = os.environ.get("LIBROSA_TESTS")
+if tests:
+    save("target_yin", np.load(os.path.join(tests, "pitch-yin.npy")).astype(float))
+    save("target_pyin", np.load(os.path.join(tests, "pitch-pyin.npy")).astype(float))
 
 xs = np.array([0, 1e-200, 1e-6, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1 - 1e-9, 1])
 shapes = np.array([(2, 18), (1, 1), (0.5, 0.5), (1e-3, 30), (18, 2), (3.3, 0.02), (400, 700), (5e5, 5e5), (1e-9, 1e-9), (12, 1e4)])
