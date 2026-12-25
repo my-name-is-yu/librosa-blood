@@ -153,7 +153,6 @@ pub fn magnitudes_and_units(z: [librosa.Complex]) -> (Vec<f64>, Vec<librosa.Comp
 }
 
 /// Four complex numbers divided by their magnitudes.
-@derive(Copy)
 priv struct Units {
     /// Whether the squares neither lose precision nor overflow. Otherwise the rest is of no use.
     plain: bool

@@ -143,7 +143,7 @@ test "vector magnitudes, phases and polar forms match the scalar functions" {
     for re in special { for im in special { z.push(librosa.Complex.new(re, im)) } }
     let cases: Vec<Vec<librosa.Complex>> = [[w] for w in z]
     cases.push(move z)
-    for n in [0u64, 1, 2, 3, 4, 5, 6, 7, 511, 513, 4000] {
+    for n in [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 511, 513, 4000] {
         cases.push([librosa.Complex.new(rng.unit() - 0.5, rng.unit() - 0.5) for _ in 0..n])
         // Real, imaginary and diagonal numbers.
         cases.push([librosa.Complex.new((rng.below(3)).to_f64() - 1.0, (rng.below(3)).to_f64() - 1.0) for _ in 0..n])
@@ -199,7 +199,7 @@ test "vector extremes match a plain search and pass NaN on" {
 
 test "decibels of odd lengths and special values match the formula" {
     let rng = std.rand.seeded(4)
-    for n in [1u64, 2, 3, 5, 8, 13, 600] {
+    for n in [1u64, 2, 3, 5, 7, 8, 9, 13, 16, 600] {
         let s = librosa.Array.new([3, n], [(rng.unit() * 40.0 - 30.0).exp() for _ in 0..3 * n])
         let db = librosa.power_to_db(s, .{ ref: .Value(2.0) })?
         let want = s.map { v => 10.0 * v.max(1e-10).log10() - 10.0 * 2.0f64.log10() }

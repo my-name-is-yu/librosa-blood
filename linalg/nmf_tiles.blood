@@ -18,7 +18,6 @@ priv const PART_LINES: u64 = 18
 
 /// `STRIP x STRIP` elements. They start at a cache line, which spares half of all vector loads from crossing two.
 @align(64)
-@derive(Copy)
 priv struct Part { v: [f64; 144] }
 
 priv fn Part.zero() -> Part { Part { v: [0.0f64; 144] } }
@@ -202,11 +201,11 @@ priv fn rows_times(x: Strips, first: u64, end: u64, k: u64, h: [Part], mut out: 
             while left < kk {
                 let width = panel_width(kk - left)
                 let other = h[panel * x.wide + from..panel * x.wide + to]
-                let (c, end) = (left, std.num.min(left + width, k))
-                while c < end {
+                let (c, stop) = (left, std.num.min(left + width, k))
+                while c < stop {
                     let at = ((s - first) * kk + c) * STRIP
                     // Fours and threes together leave out most of the components that only fill up the panel.
-                    let rest = end - c
+                    let rest = stop - c
                     if rest <= 3 || rest == 5 || rest == 6 || rest == 9 {
                         if width == 12 { rows_of_3(other, 12, c - left, strip, mut out[at..at + 36]) } else {
                             rows_of_3(other, 8, c - left, strip, mut out[at..at + 36])
