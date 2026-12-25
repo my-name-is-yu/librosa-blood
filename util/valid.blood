@@ -13,12 +13,14 @@ pub enum IntCast { Floor, Ceil, Round, Trunc }
 /// `x` rounded to an integer. `IntCast.Round` sends halves to the even neighbour, like `numpy.round`.
 pub fn valid_int(x: f64, cast: IntCast = .Floor) -> i64 fails { librosa.Error } {
     if !x.is_finite() { fail util_bad("cannot convert $x to an integer") }
-    (match cast {
+    let whole = match cast {
         .Floor => x.floor()
         .Ceil => x.ceil()
         .Round => x.round_ties_even()
         .Trunc => x.trunc()
-    }).to_i64()
+    }
+    if !(whole.abs() < 9.2e18) { fail util_bad("$x is too large for an integer") }
+    whole.to_i64()
 }
 
 /// Fails unless `intervals` has shape `(n, 2)` and no interval ends before it starts.
@@ -50,6 +52,7 @@ pub fn align_samples(
     if target == orig_sr { return .Some(n_samples) }
     let exact = n_samples.to_f64() * target / orig_sr
     let whole = exact.round_ties_even()
+    if !(whole < 1.8e19) { fail util_bad("$n_samples samples at $orig_sr Hz are too many to count at $target Hz") }
     if whole >= 1.0 && (exact - whole).abs() <= 1e-5 + 1e-7 * whole { return .Some(whole.to_u64()) }
     if options.error {
         fail util_bad("Sample count of $n_samples at $orig_sr Hz results in a fractional sample count ($exact) at $target Hz")

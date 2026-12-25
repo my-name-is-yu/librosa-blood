@@ -134,11 +134,16 @@ pub fn match_intervals(
     if intervals_from.len() == 0 || intervals_to.len() == 0 { fail util_bad("Attempting to match empty interval list") }
     valid_intervals(intervals_from)?
     valid_intervals(intervals_to)?
+    if numeric_has_nan(intervals_from.data) || numeric_has_nan(intervals_to.data) { fail util_bad("Cannot match NaN intervals") }
     let m = intervals_to.rows()
     let starts = [intervals_to.at(i, 0) for i in 0..m]
     let ends = [intervals_to.at(i, 1) for i in 0..m]
     let by_start = match_argsort(starts)
     let by_end = match_argsort(ends)
+    // Disjoint targets are in the same order by start and by end, so only those between the two
+    // positions found below can touch a query.
+    let disjoint = true
+    for k in 1..m { if ends[by_start[k - 1]] > starts[by_start[k]] { disjoint = false } }
     let out: Vec<u64> = Vec.with_capacity(intervals_from.rows())
     for q in 0..intervals_from.rows() {
         let (a, b) = (intervals_from.at(q, 0), intervals_from.at(q, 1))
@@ -148,7 +153,7 @@ pub fn match_intervals(
         let best = -1.0
         let pick: u64 = 0
         let tied = false
-        for i in by_start.view_of()[..after] {
+        for i in by_start.view_of()[(if disjoint { before } else { 0 })..after] {
             if ends[i] < a { continue }
             let score = match_jaccard(a, b, starts[i], ends[i])
             if score > best {
@@ -171,7 +176,7 @@ pub fn match_intervals(
             if strict { fail util_bad("Unable to match intervals with strict=true") }
             let gap_before = if before > 0 { a - ends[by_end[before - 1]] } else { std.f64.INFINITY }
             let gap_after = if after < m { starts[by_start[after]] - b } else { std.f64.INFINITY }
-            pick = if gap_before < gap_after { by_end[before - 1] } else { by_start[after] }
+            pick = if gap_before < gap_after || after == m { by_end[before - 1] } else { by_start[after] }
         }
         out.push(pick)
     }

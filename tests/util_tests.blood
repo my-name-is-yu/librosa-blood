@@ -431,9 +431,9 @@ test "util interp_broadcast matches librosa" {
         let f2 = librosa.testkit.real("util/interp_f2")?
         let at = librosa.testkit.real("util/interp_at")?
         let last = librosa.util.take(x, [1], 0)?
-        let kinds: Vec<(str, librosa.util.BroadcastInterp)> = [
+        let kinds: Vec<(str, librosa.util.InterpKind)> = [
             ("linear", .Linear), ("nearest", .Nearest), ("nearest-up", .NearestUp), ("zero", .Zero),
-            ("previous", .Previous), ("next", .Next)
+            ("previous", .Previous), ("next", .Next), ("quadratic", .Quadratic), ("cubic", .Cubic)
         ]
         for k in kinds {
             let options = librosa.util.InterpBroadcastOptions {
@@ -453,6 +453,79 @@ test "util interp_broadcast matches librosa" {
         assert util_refused(try librosa.util.interp_broadcast(x, f1.data, x, f2.data, .{ axis: -4 }))
         assert util_refused(try librosa.util.interp_broadcast(x, f1.data, x, at.data))
     }
+}
+
+test "util odd shapes and options match librosa" {
+    provide { std.sys.Host } {
+        let x = librosa.testkit.real("util/odd")?
+        let norms: Vec<(librosa.util.Norm, i64, Option<bool>)> = [
+            (.P(0.5), 2, .Some(true)), (.P(1.7), -3, .None), (.Inf, -2, .Some(true)), (.NegInf, 1, .Some(false))
+        ]
+        for i in 0..norms.len() {
+            let (norm, axis, fill) = norms[i]
+            let options = librosa.util.NormalizeOptions { norm: .Some(norm), axis: .Some(axis), threshold: .Some(0.3), fill }
+            assert util_diff(librosa.util.normalize(x, options)?, "odd_norm_$i")? == ""
+        }
+        assert util_diff(librosa.util.frame(x, 3, 4, 2)?, "odd_frame")? == ""
+        assert util_diff(librosa.util.frame(x, 3, 2, -2)?, "odd_frame_neg")? == ""
+        assert util_diff(librosa.util.sync(x, [6, 2, 2], .{ axis: 2, aggregate: .Std })?, "odd_sync")? == ""
+        assert util_diff(librosa.util.sync(x, [], .{ axis: 2 })?, "odd_sync_empty")? == ""
+        assert util_diff(librosa.util.count_unique(x, 2)?, "odd_unique")? == ""
+        assert util_diff(librosa.util.cyclic_gradient(x, 1)?, "odd_cyclic")? == ""
+        let hole = librosa.testkit.real("util/peaks_nan_x")?
+        let methods: Vec<(str, librosa.util.PeakMethod)> = [
+            ("greedy", .Greedy), ("dp_count", .DpCount), ("dp_value", .DpValue)
+        ]
+        for (name, method) in methods {
+            let picks = librosa.util.peak_pick(hole.data, .{
+                pre_max: 2.0, post_max: 3.0, pre_avg: 4.0, post_avg: 5.0, delta: 0.1, wait: 1.0, method
+            })?
+            assert util_diff(util_indices(picks), "peaks_nan_$name")? == ""
+        }
+    }
+}
+
+test "util complex variants match librosa" {
+    provide { std.sys.Host } {
+        let z = librosa.testkit.complex("util/z3")?
+        assert util_diff_z(librosa.util.frame_complex(z, 4, 2)?, "frame_z")? == ""
+        let mag = librosa.CArray.new([5, 1], [z.data[9 * i] for i in 0..5])
+        let x = librosa.testkit.real("util/x3")?
+        assert util_diff_z(librosa.util.phasor_complex(x, mag)?, "phasor_z")? == ""
+        assert util_refused(try librosa.util.phasor_complex(x, z.transpose()))
+        let wide = librosa.util.expand_to_complex(mag, 4, [1, -1])?
+        assert wide.shape == [1, 5, 1, 1] && wide.data == mag.data
+        assert librosa.util.sync_complex(z, [])?.shape == [2, 5, 0]
+    }
+}
+
+test "util match_intervals among disjoint targets" {
+    provide { std.sys.Host } {
+        let probe = librosa.testkit.real("util/match_probe")?
+        let gaps = librosa.testkit.real("util/match_gaps")?
+        assert util_diff(util_indices(librosa.util.match_intervals(probe, gaps, false)?), "match_gaps_out")? == ""
+    }
+    let inf = std.f64.INFINITY
+    let one = librosa.Array.new([1, 2], [0.0, 1.0])
+    assert librosa.util.match_intervals(librosa.Array.new([1, 2], [inf, inf]), one, false)? == [0]
+    let nan = librosa.Array.new([1, 2], [std.f64.NAN, 1.0])
+    assert util_refused(try librosa.util.match_intervals(nan, one, false))
+}
+
+test "util extreme numbers do not trap" {
+    let x = librosa.Array.filled([3, 5], 1.0)
+    librosa.util.fill_off_diagonal(mut x, 1e300)?
+    assert x == librosa.Array.filled([3, 5], 1.0)
+    librosa.util.fill_off_diagonal(mut x, -1e300)?
+    assert x == librosa.Array.zeros([3, 5])
+    assert util_refused(try librosa.util.fill_off_diagonal(mut x, std.f64.INFINITY))
+    assert util_refused(try librosa.util.valid_int(1e300))
+    assert librosa.util.valid_int(-3.5, .Round)? == -4
+    assert util_refused(try librosa.util.align_samples(1000000000000, 1.0, .{ target_sr: .Some(1e12) }))
+    let inf = std.f64.INFINITY
+    assert librosa.util.peak_pick([1.0, 3.0, 2.0], .{
+        pre_max: inf, post_max: 1e30, pre_avg: inf, post_avg: inf, delta: 0.0, wait: inf
+    })? == [1]
 }
 
 test "util find_files" {

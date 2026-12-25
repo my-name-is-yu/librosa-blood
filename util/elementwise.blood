@@ -55,9 +55,12 @@ pub fn softmask(
 /// band's half-width is `radius` times the smaller side.
 pub fn fill_off_diagonal(mut x: librosa.Array, radius: f64, value: f64 = 0.0) fails { librosa.Error } {
     if x.ndim() != 2 { fail util_bad("fill_off_diagonal needs a 2D array, not ${x.ndim()}D") }
+    if !radius.is_finite() { fail util_bad("radius=$radius must be finite") }
     let rows = x.rows().to_i64()
     let cols = x.cols().to_i64()
-    let r = (radius * std.num.min(rows, cols).to_f64()).round_ties_even().to_i64()
+    // A band wider than the array has the same effect as one that just covers it.
+    let limit = (rows + cols).to_f64()
+    let r = (radius * std.num.min(rows, cols).to_f64()).round_ties_even().max(0.0 - limit).min(limit).to_i64()
     let above = if rows < cols { r + cols - rows } else { r }
     let below = if rows < cols { r } else { r + rows - cols }
     for i in 0..rows {
@@ -115,6 +118,17 @@ pub fn phasor(
         for i in 0..out.len() { out[i] = out[i].scale(m.data[from[i]]) }
     }
     librosa.CArray.new(angles.shape.clone(), move out)
+}
+
+/// `phasor` for complex `mag`.
+pub fn phasor_complex(angles: librosa.Array, mag: librosa.CArray) -> librosa.CArray fails { librosa.Error } {
+    let out = phasor(angles)?
+    if broadcast_shape(angles.shape, mag.shape) != .Some(angles.shape.clone()) {
+        fail util_bad("mag does not broadcast to the shape of angles")
+    }
+    let from = broadcast_indices(mag.shape, angles.shape)
+    for i in 0..out.len() { out.data[i] = out.data[i].mul(mag.data[from[i]]) }
+    out
 }
 
 /// The slices of a 2-D array along `axis`, ordered by the index of their largest element, and the

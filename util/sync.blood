@@ -136,11 +136,13 @@ priv fn sync_apply<T: std.Copy>(
     out
 }
 
+/// No boundaries give no segments, even when padding, because Python takes an empty list for one of slices.
 priv fn sync_bounds(idx: [u64], n: u64, pad: bool) -> Vec<Slice> {
+    if idx.is_empty() { return [] }
     index_to_slice(idx, .{ idx_min: .Some(0), idx_max: .Some(n), pad })
 }
 
-/// Aggregates `data` along an axis between the boundaries `idx`.
+/// Aggregates `data` along an axis between the boundaries `idx`. An empty `idx` gives an axis of size 0.
 pub fn sync(data: librosa.Array, idx: [u64], options: SyncOptions = .{}) -> librosa.Array fails { librosa.Error } {
     let n = lanes(data.shape, options.axis)?.n
     sync_slices(data, sync_bounds(idx, n, options.pad), options)?

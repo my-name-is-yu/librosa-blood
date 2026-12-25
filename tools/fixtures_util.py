@@ -204,3 +204,34 @@ for kind in ("linear", "nearest", "nearest-up", "zero", "previous", "next"):
                                                  fill_value=0.5))
 save("interp_default", util.interp_broadcast(x1=x3, x1_pos=f1, x2=x3 ** 2, x2_pos=f2))
 save("interp_add", util.interp_broadcast(x1=x3, x1_pos=f1, x2=x3 ** 2, x2_pos=f2, op=np.add))
+for kind in ("quadratic", "cubic"):
+    save(f"interp_{kind}", util.interp_broadcast(x1=x3, x1_pos=f1, x2=x3[1:], x2_pos=f2, interp_pos=at, kind=kind,
+                                                 fill_value=0.5))
+
+# Odd shapes and less common options
+odd = np.round(rng.normal(size=(3, 1, 7, 2)), 1)
+odd[1, 0, ::2] = 0
+save("odd", odd)
+for i, (norm, axis, fill) in enumerate([(0.5, 2, True), (1.7, -3, None), (np.inf, -2, True), (-np.inf, 1, False)]):
+    save(f"odd_norm_{i}", util.normalize(odd, norm=norm, axis=axis, fill=fill, threshold=0.3))
+save("odd_frame", util.frame(odd, frame_length=3, hop_length=4, axis=2))
+save("odd_frame_neg", util.frame(odd, frame_length=3, hop_length=2, axis=-2))
+save("odd_sync", util.sync(odd, [6, 2, 2], axis=2, aggregate=np.std))
+save("odd_sync_empty", util.sync(odd, [], axis=2))
+save("odd_unique", util.count_unique(odd, axis=2))
+save("odd_cyclic", util.cyclic_gradient(odd, axis=1))
+save("frame_z", util.frame(z3, frame_length=4, hop_length=2))
+save("phasor_z", util.phasor(x3, mag=z3[:1, :, :1]))
+hole = p[0].copy()
+hole[[20, 71]] = np.nan
+save("peaks_nan_x", hole)
+for method in ("greedy", "dp_count", "dp_value"):
+    save(f"peaks_nan_{method}", util.peak_pick(hole, pre_max=2, post_max=3, pre_avg=4, post_avg=5, delta=0.1, wait=1,
+                                               method=method))
+# Disjoint targets with gaps, out of order, for queries inside, across and beyond them
+gaps = np.stack([grid[:40], grid[:40] + rng.choice([0, 1, 2], size=40)], axis=1)[rng.permutation(40)]
+probe = np.sort(np.round(rng.uniform(-5, 95, size=(70, 2)) * 2) / 2, axis=1)
+probe[::2, 1] = probe[::2, 0]
+save("match_gaps", gaps)
+save("match_probe", probe)
+save("match_gaps_out", util.match_intervals(probe, gaps, strict=False))
