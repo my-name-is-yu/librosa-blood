@@ -151,7 +151,7 @@ pub enum Oscillator { Sine, Triangle, Square }
 /// Values in [-1, 1] at the phases `angle`.
 priv fn oscillate(angle: [f64], mode: Oscillator) -> Vec<f64> {
     match mode {
-        .Sine => [a.sin() for a in angle]
+        .Sine => librosa.simd.map(angle) { mut part => librosa.simd.sin(mut part) }
         .Triangle => librosa.signal.sawtooth(angle, 0.5)
         .Square => librosa.signal.square(angle)
     }

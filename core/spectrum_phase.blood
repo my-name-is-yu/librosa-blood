@@ -141,6 +141,40 @@ pub struct GriffinLimOptions {
     pub seed: u64 = 0
 }
 
+/// The magnitudes `s` with the phases that `init` asks for.
+priv fn spectrum_first_guess(s: Array, init: PhaseInit, seed: u64) -> CArray {
+    let out = CArray.zeros(s.shape.clone())
+    let rng = std.rand.seeded(seed)
+    let phase = [if init == .Random { 2.0 * std.f64.PI * rng.unit() } else { 0.0 } for _ in 0..s.len()]
+    librosa.simd.polar(s.data, phase, mut out.data)
+    out
+}
+
+/// The magnitudes `s` with the phases of `rebuilt - pull * previous`.
+priv fn spectrum_next_guess(s: [f64], rebuilt: [Complex], previous: [Complex], pull: f64, mut out: [Complex]) {
+    let size = Vec.filled<f64>(librosa.simd.BLOCK, 0.0)
+    let at: u64 = 0
+    while at < out.len() {
+        let n = std.num.min(librosa.simd.BLOCK, out.len() - at)
+        spectrum_rephase(s[at..at + n], rebuilt[at..at + n], previous[at..at + n], pull, mut size[..n], mut out[at..at + n])
+        at += n
+    }
+}
+
+/// One block of `spectrum_next_guess`; `size` is scratch.
+priv fn spectrum_rephase(s: [f64], rebuilt: [Complex], previous: [Complex], pull: f64, mut size: [f64], mut out: [Complex]) {
+    let n = out.len()
+    let (mag, now, before) = (s[..n], rebuilt[..n], previous[..n])
+    for i in 0..n { out[i] = Complex { re: now[i].re - before[i].re * pull, im: now[i].im - before[i].im * pull } }
+    librosa.simd.abs(out, mut size)
+    let by = size[..n]
+    for i in 0..n {
+        let gain = 1.0 / (by[i] + std.f64.MIN_POSITIVE)
+        let z = out[i]
+        out[i] = Complex { re: z.re * gain * mag[i], im: z.im * gain * mag[i] }
+    }
+}
+
 /// A signal whose `stft` has about the magnitudes `s`, found by the fast Griffin-Lim iteration.
 pub fn griffinlim(s: Array, options: GriffinLimOptions = GriffinLimOptions {}) -> Array fails { Error } {
     if !(options.momentum >= 0.0 && options.momentum.is_finite()) {
@@ -158,12 +192,7 @@ pub fn griffinlim(s: Array, options: GriffinLimOptions = GriffinLimOptions {}) -
         length: options.length
     })?
     let y = Array.zeros(synthesis.shape.clone())
-    let angles = CArray.zeros(s.shape.clone())
-    let rng = std.rand.seeded(options.seed)
-    for i in 0..s.len() {
-        let phase = if options.init == .Random { 2.0 * std.f64.PI * rng.unit() } else { 0.0 }
-        angles.data[i] = Complex.from_polar(s.data[i], phase)
-    }
+    let angles = spectrum_first_guess(s, options.init, options.seed)
     if options.n_iter > 0 && (spectrum_frame_count(synthesis.e, y.cols())? != s.cols() || synthesis.e.plan.bins() != s.rows()) {
         fail spectrum_bad("the spectrogram of the reconstructed signal has another shape than the input")
     }
@@ -174,11 +203,8 @@ pub fn griffinlim(s: Array, options: GriffinLimOptions = GriffinLimOptions {}) -
         spectrum_inverse_all(mut synthesis, angles, mut y)
         librosa.util.valid_audio(y)?
         spectrum_forward_all(mut synthesis.e, y, options.pad_mode, mut rebuilt)?
-        for i in 0..s.len() {
-            // `previous` is zero in the first iteration.
-            let z = rebuilt.data[i].sub(previous.data[i].scale(pull))
-            angles.data[i] = z.scale(1.0 / (z.abs() + std.f64.MIN_POSITIVE)).scale(s.data[i])
-        }
+        // `previous` is zero in the first iteration.
+        spectrum_next_guess(s.data, rebuilt.data, previous.data, pull, mut angles.data)
         std.mem.swap(mut rebuilt, mut previous)
         for v in mut y.data { v = 0.0 }
     }
