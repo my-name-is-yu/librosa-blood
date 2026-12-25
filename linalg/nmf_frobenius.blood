@@ -30,6 +30,7 @@ priv fn frobenius_iterate(
     let rule_h = Rule.new(o, k, m.to_f64() * (o.alpha_h ?? o.alpha_w))
     let (w, hs, hp) = (lanes_of(wt), lanes_of(h), panels_of(h))
     let gram_h = panel_gram(kk, p.wide, hp)
+    let given = rule_w.arrange(kk, gram_h)
     // `w.T @ w` and `w.T @ x`, which the update of `h` needs.
     let gram_w = Vec.filled<f64>(kk * kk, 0.0)
     let cross_h = zero_panels(kk, if update_h { p.wide } else { 0 })
@@ -44,13 +45,14 @@ priv fn frobenius_iterate(
         if descent && o.shuffle { rng.shuffle(mut rule_w.visit) }
         let violation = 0.0
         if update_h {
-            violation = sweep(p, rule_w, it % 2 == 0, kk, hp, gram_h, mut w, mut cross_h, mut gram_w)
+            violation = sweep(p, rule_w, it % 2 == 0, kk, hp, given, mut w, mut cross_h, mut gram_w)
             if descent && o.shuffle { rng.shuffle(mut rule_h.visit) }
-            violation += update_columns(rule_h, kk, p.wide, cross_h, gram_w, mut hs)
+            violation += update_columns(rule_h, kk, p.wide, cross_h, rule_h.arrange(kk, gram_w), mut hs)
             spread(kk, p.wide, hs, mut hp)
             gram_h = panel_gram(kk, p.wide, hp)
+            given = rule_w.arrange(kk, gram_h)
         } else {
-            violation = update_lanes(rule_w, kk, cross_w, gram_h, mut w)
+            violation = update_lanes(rule_w, kk, cross_w, given, mut w)
         }
         if descent {
             if it == 1 { start = violation }
@@ -83,7 +85,7 @@ priv fn frobenius_iterate(
     (done, if update_h { squared_error(p, kk, w, hp).sqrt() } else { 0.0 })
 }
 
-/// Updates `w`, given as lanes, for the fixed panels `h` and their inner products `gram_h`, and computes `cross = w.T @ x` and
+/// Updates `w`, given as lanes, for the fixed panels `h` and their inner products `gram_h` from `Rule.arrange`, and computes `cross = w.T @ x` and
 /// `gram_w = w.T @ w` for the new `w`. Returns the violation, like `update_lanes`. Goes through the rows from the end when
 /// `back` is set: calls in turns start with what the one before has left in the cache.
 ///
@@ -135,7 +137,14 @@ priv fn dot_panels(a: [Part], b: [Part]) -> f64 {
     sum
 }
 
-/// Updates the lanes `f`, where `numerator` holds the products of the data with the other factor as panels, and `gram` the inner products of the other factor. Returns the violation, like `update_lanes`.
+/// The inner products of the other factor in the form that `update_strip` takes for a solver: rows for coordinate descent,
+/// `tiles_of` for multiplicative updates.
+priv fn Rule.arrange(rule: Rule, kk: u64, gram: [f64]) -> Vec<f64> {
+    if rule.solver == .CoordinateDescent { gram.to_vec() } else { tiles_of(kk, gram) }
+}
+
+/// Updates the lanes `f`, where `numerator` holds the products of the data with the other factor as panels, and `gram` its
+/// inner products from `Rule.arrange`. Returns the violation, like `update_lanes`.
 priv fn update_columns(rule: Rule, kk: u64, strips: u64, numerator: [Part], gram: [f64], mut f: [f64]) -> f64 {
     let (lanes, scratch) = (zero_lanes(kk, 1), zero_lanes(kk, 1))
     let violation = 0.0

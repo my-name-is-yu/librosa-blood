@@ -321,19 +321,24 @@ priv fn squared_error(x: Strips, kk: u64, w: [f64], h: [Part]) -> f64 {
     total
 }
 
-/// `out = gram @ f` for one strip of the lanes `f`.
-priv fn gram_times(kk: u64, gram: [f64], f: [f64], mut out: [f64]) {
+/// The symmetric `kk x kk` matrix `gram` for `gram_times`: four rows at a time, column by column.
+priv fn tiles_of(kk: u64, gram: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(kk * kk)
+    for t in 0..kk / 4 { for q in 0..kk { out.items.copy_from_slice(out.len(), gram, q * kk + 4 * t, 4) } }
+    out
+}
+
+/// `out = gram @ f` for one strip of the lanes `f` and `tiles = tiles_of(kk, gram)`.
+priv fn gram_times(kk: u64, tiles: [f64], f: [f64], mut out: [f64]) {
     for v in mut out { v = 0.0 }
-    let c: u64 = 0
-    while c < kk {
-        let rows = gram[c * kk..(c + 4) * kk]
+    for t in 0..kk / 4 {
+        let rows = tiles[4 * t * kk..4 * (t + 1) * kk]
         let sums = [std.simd.f64x4.splat(0.0); 12]
         for p in 0..kk / 4 {
-            let (u, v) = (rows[4 * p..4 * p + 3 * kk + 4], f[p * 48..p * 48 + 48])
-            for i in 0..4u64 { step_12(u, i, kk, v, 12 * i, mut sums) }
+            let (u, v) = (rows[16 * p..16 * p + 16], f[48 * p..48 * p + 48])
+            for i in 0..4u64 { step_12(u, 4 * i, 1, v, 12 * i, mut sums) }
         }
-        finish_12(sums, mut out[c * STRIP..c * STRIP + 48])
-        c += 4
+        finish_12(sums, mut out[48 * t..48 * t + 48])
     }
 }
 
