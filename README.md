@@ -17,7 +17,7 @@ This is an unofficial port and is not affiliated with the librosa project.
 Add the package to a Blood project with the full SHA of a commit from this repository:
 
 ```sh
-blood pkg add github:my-name-is-yu/librosa-blood@COMMIT_SHA --caps Fs
+blood pkg add github:my-name-is-yu/librosa-blood@COMMIT_SHA --name librosa --caps Fs
 blood pkg lock
 ```
 
