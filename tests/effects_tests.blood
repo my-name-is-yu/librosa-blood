@@ -244,7 +244,6 @@ test "nn_filter" {
         assert librosa.testkit.diff_complex(got, librosa.testkit.complex("effects/nn_z_average")?) == ""
 
         assert check_parameter(try librosa.decompose.nn_filter_complex(z, .{}))
-        assert (try librosa.decompose.nn_filter_complex(z, .{ aggregate: .Max })) is .Err(.Unsupported(_))
         assert check_parameter(try librosa.decompose.nn_filter(x, .{ rec: .Dense(librosa.Array.filled([30, 20], 1.0)) }))
         assert check_parameter(try librosa.decompose.nn_filter(x, .{ rec: .Dense(librosa.Array.filled([20, 20], 1.0)) }))
         assert check_parameter(try librosa.decompose.nn_filter(x, .{ rec: .Dense(librosa.Array.filled([30], 1.0)) }))
@@ -378,8 +377,10 @@ test "trim and split" {
         }
         for size in [0u64, std.u64.MAX] {
             assert check_parameter(try librosa.effects.trim(y, .{ frame_length: size }))
-            assert check_parameter(try librosa.effects.split(y, .{ hop_length: size }))
         }
+        assert check_parameter(try librosa.effects.split(y, .{ hop_length: 0 }))
+        // A single frame, that covers the whole signal.
+        assert librosa.effects.split(y, .{ hop_length: std.u64.MAX, top_db: 1e3 })? == [(0, y.cols())]
         let (gone, span) = librosa.effects.trim(librosa.Array.zeros([1]), .{ ref: .Value(1.0) })?
         assert gone.len() == 0 && span == (0, 0)
         assert check_parameter(try librosa.effects.trim(librosa.Array.zeros([0]), .{ frame_length: 3 }))

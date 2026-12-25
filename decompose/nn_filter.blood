@@ -36,12 +36,22 @@ pub struct NnFilterOptions {
 pub fn nn_filter(s: librosa.Array, options: NnFilterOptions = .{}) -> librosa.Array fails { librosa.Error } {
     if s.ndim() == 0 { fail bad("the input must have at least one axis") }
     let links = neighbor_lists(s.shape, options, .Some(s))?
-    match options.aggregate {
-        .Mean | .Sum | .Average => librosa.Array.new(s.shape.clone(), linear_filter(s.data, s.shape, links, options)?)
-        .Median => filter_lanes(s, links, options.axis, { v, _ => librosa.util.median(v) })?
-        .Max => filter_lanes(s, links, options.axis, { v, _ => v[librosa.util.argmax(v)?] })?
-        .Min => filter_lanes(s, links, options.axis, { v, _ => v[librosa.util.argmin(v)?] })?
-        .Std => filter_lanes(s, links, options.axis, { v, _ => deviation(v) })?
+    let out = if statistic(options.aggregate) is .Some(how) {
+        filter_lanes(s.data, s.shape, links, options.axis, { v, _ => librosa.util.aggregate(v, how)? })?
+    } else {
+        linear_filter(s.data, s.shape, links, options)?
+    }
+    librosa.Array.new(s.shape.clone(), move out)
+}
+
+/// The aggregates that are not weighted sums.
+priv fn statistic(a: NeighborAggregate) -> Option<librosa.util.Aggregate> {
+    match a {
+        .Median => .Some(.Median)
+        .Max => .Some(.Max)
+        .Min => .Some(.Min)
+        .Std => .Some(.Std)
+        .Mean | .Average | .Sum => .None
     }
 }
 
@@ -51,17 +61,19 @@ pub fn nn_filter_with(
     s: librosa.Array, options: NnFilterOptions, aggregate: ([f64], [f64]) -> f64 from { aggregate } fails E
 ) -> librosa.Array fails { librosa.Error, E } {
     if s.ndim() == 0 { fail bad("the input must have at least one axis") }
-    filter_lanes(s, neighbor_lists(s.shape, options, .Some(s))?, options.axis, aggregate)?
+    let links = neighbor_lists(s.shape, options, .Some(s))?
+    librosa.Array.new(s.shape.clone(), filter_lanes(s.data, s.shape, links, options.axis, aggregate)?)
 }
 
-/// `nn_filter` of complex data. As in Python, the recurrence matrix has to be given. Only `Mean`, `Average` and `Sum`
-/// apply.
+/// `nn_filter` of complex data. As in Python, the recurrence matrix has to be given. `Median`, `Max` and `Min` order
+/// values by real part, then imaginary part; `Std` is real.
 pub fn nn_filter_complex(s: librosa.CArray, options: NnFilterOptions) -> librosa.CArray fails { librosa.Error } {
     if s.ndim() == 0 { fail bad("the input must have at least one axis") }
-    if !(options.aggregate is .Mean | .Average | .Sum) {
-        fail librosa.Error.Unsupported { message: "aggregate=${options.aggregate} of complex values" }
-    }
     let links = neighbor_lists(s.shape, options, .None)?
+    if statistic(options.aggregate) is .Some(how) {
+        let f = filter_lanes(s.data, s.shape, links, options.axis, { v, _ => librosa.util.aggregate_complex(v, how)? })?
+        return librosa.CArray.new(s.shape.clone(), move f)
+    }
     // Real and imaginary parts are one more axis at the end.
     let flat: Vec<f64> = Vec.with_capacity(2 * s.len())
     for z in s.data {
@@ -140,31 +152,22 @@ priv fn linear_filter(
 }
 
 /// Calls `f` with the neighbours and weights of every element that has any.
-priv fn filter_lanes(
-    s: librosa.Array, links: librosa.util.Csr, axis: i64, f: ([f64], [f64]) -> f64 from { f } fails E
-) -> librosa.Array fails { librosa.Error, E } {
-    let l = librosa.util.lanes(s.shape, axis)?
-    let out = s.clone()
-    let near: Vec<f64> = []
+priv fn filter_lanes<T: std.Copy>(
+    data: [T], shape: [u64], links: librosa.util.Csr, axis: i64, f: ([T], [f64]) -> T from { f } fails E
+) -> Vec<T> fails { librosa.Error, E } {
+    let l = librosa.util.lanes(shape, axis)?
+    let out = data.to_vec()
+    let near: Vec<T> = []
     for o in 0..l.outer {
         for t in 0..l.n {
             let (from, to) = (links.indptr[t], links.indptr[t + 1])
             if from == to { continue }
             for i in 0..l.inner {
                 near.clear()
-                for j in links.indices.view_of()[from..to] { near.push(s.data[(o * l.n + j) * l.inner + i]) }
-                out.data[(o * l.n + t) * l.inner + i] = f(near, links.data.view_of()[from..to])?
+                for j in links.indices.view_of()[from..to] { near.push(data[(o * l.n + j) * l.inner + i].clone()) }
+                out[(o * l.n + t) * l.inner + i] = f(near, links.data.view_of()[from..to])?
             }
         }
     }
     out
-}
-
-priv fn deviation(xs: [f64]) -> f64 {
-    let n = xs.len().to_f64()
-    let sum = 0.0
-    let acc = 0.0
-    for x in xs { sum += x }
-    for x in xs { acc += (x - sum / n) * (x - sum / n) }
-    (acc / n).sqrt()
 }

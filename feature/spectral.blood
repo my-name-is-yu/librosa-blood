@@ -310,11 +310,25 @@ pub fn rms(source: librosa.SpectrogramSource, options: RmsOptions = .{}) -> libr
     let n = options.frame_length
     let out = match source {
         .Audio(y) => {
-            let x = spectral_frames(y, n, options.hop_length, options.center, options.pad_mode)?
-            let xs = x.data.view_of()
-            let sum = spectral_sum(x.shape, { i => xs[i] * xs[i] })
-            for v in mut sum.data { v /= n.to_f64() }
-            move sum
+            librosa.util.valid_audio(y)?
+            if n == 0 || n > SPECTRAL_MAX_FRAME { fail spectral_bad("frame_length=$n is out of range") }
+            if options.hop_length == 0 { fail spectral_bad("hop_length must be positive") }
+            let half = if options.center { n / 2 } else { 0 }
+            let x = librosa.util.pad(y, half, half, .{ mode: options.pad_mode })?
+            if x.cols() < n { fail spectral_bad("the signal is too short for frame_length=$n") }
+            let frames = 1 + (x.cols() - n) / options.hop_length
+            let shape = y.shape.clone()
+            shape[shape.len() - 1] = 1
+            shape.push(frames)
+            let powers: Vec<f64> = Vec.with_capacity(librosa.shape_size(shape))
+            for r in 0..librosa.shape_size(shape) / frames {
+                let row = x.row(r)
+                for t in 0..frames {
+                    let frame = row[t * options.hop_length..t * options.hop_length + n]
+                    powers.push(librosa.linalg.dot(frame, frame) / n.to_f64())
+                }
+            }
+            librosa.Array.new(move shape, move powers)
         }
         .Spectrogram(s) => {
             if s.ndim() < 2 { fail spectral_bad("a spectrogram must have at least two axes") }
