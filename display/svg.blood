@@ -1,0 +1,521 @@
+/// Lays figures out and writes them as SVG.
+namespace librosa.display
+
+priv const SVG_TICK_FONT: f64 = 10.0
+priv const SVG_TITLE_FONT: f64 = 12.0
+priv const SVG_TICK: f64 = 3.5
+priv const SVG_MINOR_TICK: f64 = 2.0
+/// Between a tick and its label.
+priv const SVG_TICK_PAD: f64 = 3.5
+/// Between tick labels and the axis name.
+priv const SVG_LABEL_PAD: f64 = 4.0
+/// Between the plot and the factor or offset above an axis, to clear half a tick label.
+priv const SVG_OFFSET_PAD: f64 = 7.0
+priv const SVG_TITLE_PAD: f64 = 6.0
+/// Around the figure, and between neighbouring axes.
+priv const SVG_PAD: f64 = 6.0
+priv const SVG_BAR_GAP: f64 = 10.0
+priv const SVG_BAR_WIDTH: f64 = 13.0
+/// The height of a line of text, as a part of the font size.
+priv const SVG_LINE: f64 = 1.17
+/// The height of digits and capitals, as a part of the font size.
+priv const SVG_CAP: f64 = 0.73
+
+/// The width of `text` in units of the font size, by the metrics of matplotlib's default font. Characters
+/// outside ASCII count as an average letter, and combining marks as nothing.
+priv fn svg_text_width(text: str) -> f64 {
+    let total: u64 = 0
+    for c in text.replace("$$_", "").replace("$$", "").chars() {
+        let point: u32 = c
+        let code = point.to_u64()
+        if code >= 32 && code < 127 { total += TABLES_WIDTHS[code - 32] } else if code < 0x300 || code > 0x36f { total += 640 }
+    }
+    total.to_f64() / 1000.0
+}
+
+priv fn svg_num(x: f64) -> str {
+    let s = format_fixed(x, 2)
+    s = text_trim_zeros(s)
+    if s == "-0" { "0" } else { s }
+}
+
+priv fn svg_escape(s: str) -> str {
+    let out = ""
+    // Control characters are not allowed in XML.
+    for c in s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").chars() {
+        let point: u32 = c
+        if point < 32 { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
+
+/// The attributes that give something `color` as its `fill` or `stroke`.
+priv fn svg_paint(kind: str, c: Color) -> str {
+    let out = " $kind=\"${c.hex()}\""
+    if c.a < 1.0 { out.push(" $kind-opacity=\"${svg_num(std.f64.clamp(c.a, 0.0, 1.0))}\"") }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Anchor {
+    Start
+    Middle
+    End
+}
+
+/// Text with its baseline at `y`. A part between `$$_` and `$$` becomes a subscript.
+priv fn svg_text(mut out: str, x: f64, y: f64, text: str, anchor: Anchor, size: f64) {
+    if text.is_empty() { return }
+    let place = "x=\"${svg_num(x)}\" y=\"${svg_num(y)}\""
+    svg_text_at(mut out, place, text, anchor, size)
+}
+
+/// Text that reads upwards, centred on (x, y), with its baseline at `x`.
+priv fn svg_text_up(mut out: str, x: f64, y: f64, text: str, size: f64) {
+    if text.is_empty() { return }
+    svg_text_at(mut out, "transform=\"translate(${svg_num(x)} ${svg_num(y)}) rotate(-90)\"", text, .Middle, size)
+}
+
+priv fn svg_text_at(mut out: str, place: str, text: str, anchor: Anchor, size: f64) {
+    let how = match anchor { .Start => "", .Middle => " text-anchor=\"middle\"", .End => " text-anchor=\"end\"" }
+    let big = if size == SVG_TICK_FONT { "" } else { " font-size=\"${svg_num(size)}\"" }
+    let body = svg_escape(text)
+    let at = body.find("$$_") ?? body.len()
+    if at < body.len() {
+        let head = body[0..at].clone()
+        let rest = body[at + 2..].clone()
+        let tail = rest.replace("$$", "")
+        body = "$head<tspan dy=\"2\" font-size=\"7\">$tail</tspan>"
+    }
+    out.push("<text $place$how$big>$body</text>\n")
+}
+
+priv fn svg_line(mut out: str, x1: f64, y1: f64, x2: f64, y2: f64) {
+    out.push("M${svg_num(x1)} ${svg_num(y1)}L${svg_num(x2)} ${svg_num(y2)}")
+}
+
+/// Where axes sit in the figure, and what they show there. Lengths are points from the top left corner.
+priv struct Frame {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    w: f64 = 100.0
+    h: f64 = 100.0
+    x_view: AxisView = AxisView {}
+    y_view: AxisView = AxisView {}
+    x_scale: Scale = .Linear
+    y_scale: Scale = .Linear
+    x_ticks: AxisTicks = AxisTicks { major: [], minor: [], offset: "" }
+    y_ticks: AxisTicks = AxisTicks { major: [], minor: [], offset: "" }
+    bar_ticks: AxisTicks = AxisTicks { major: [], minor: [], offset: "" }
+    polar: Option<Polar> = .None
+}
+
+/// The space that ticks, labels and titles need around the plot.
+@derive(Copy)
+priv struct Margins {
+    left: f64 = 0.0
+    right: f64 = 0.0
+    top: f64 = 0.0
+    bottom: f64 = 0.0
+}
+
+/// How far along the axis `v` lies, from 0 to 1 when it is visible.
+priv fn svg_unit(v: f64, view: AxisView, scale: Scale) -> f64 {
+    let a = scale.transform(view.vmin)
+    let b = scale.transform(view.vmax)
+    if a == b { return 0.0 }
+    // Far outside the plot the exact place no longer matters, but huge numbers upset SVG viewers.
+    std.f64.clamp((scale.transform(v) - a) / (b - a), -50.0, 50.0)
+}
+
+priv fn svg_x(f: Frame, v: f64) -> f64 { f.x + f.w * svg_unit(v, f.x_view, f.x_scale) }
+priv fn svg_y(f: Frame, v: f64) -> f64 { f.y + f.h * (1.0 - svg_unit(v, f.y_view, f.y_scale)) }
+
+/// Writes the figure as an SVG document. Images are embedded, so the text stands on its own. Text is drawn
+/// in DejaVu Sans if the viewer has it; the layout assumes its metrics.
+///
+/// Tick labels that would run into their neighbours are left out.
+pub fn Figure.to_svg(fig: Figure) -> str fails { librosa.Error } {
+    figure_check_size(fig.width, fig.height, fig.dpi)?
+    if fig.axes.len() != fig.rows * fig.cols { fail text_bad("a figure of ${fig.rows} by ${fig.cols} plots has ${fig.axes.len()} axes") }
+    if fig.legend is .Some(legend) {
+        for i in legend.axes { if i >= fig.axes.len() { fail text_bad("the figure has no axes number $i") } }
+    }
+    let (width, height) = (fig.width * 72.0, fig.height * 72.0)
+    let frames = svg_layout(fig, width, height)?
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${svg_num(width)}pt\" height=\"${svg_num(height)}pt\" "
+    out.push("viewBox=\"0 0 ${svg_num(width)} ${svg_num(height)}\" ")
+    out.push("font-family=\"DejaVu Sans, Verdana, sans-serif\" font-size=\"${svg_num(SVG_TICK_FONT)}\">\n")
+    out.push("<rect width=\"100%\" height=\"100%\"${svg_paint("fill", fig.facecolor)}/>\n")
+    for i in 0..fig.axes.len() { svg_axes(mut out, fig.axes[i], frames[i], fig.dpi)? }
+    if fig.legend is .Some(legend) {
+        let entries: Vec<LegendEntry> = []
+        for i in legend.axes { svg_entries(fig.axes[i], mut entries) }
+        svg_figure_legend(mut out, entries, width)
+    }
+    out.push("</svg>\n")
+    out
+}
+
+/// Places all axes. Label sizes depend on the plot size and the other way round, so it is found in rounds.
+priv fn svg_layout(fig: Figure, width: f64, height: f64) -> Vec<Frame> fails { librosa.Error } {
+    let n = fig.axes.len()
+    let head: f64 = 0.0
+    if fig.legend is .Some(legend) {
+        let entries: Vec<LegendEntry> = []
+        for i in legend.axes { svg_entries(fig.axes[i], mut entries) }
+        head = svg_legend_rows(entries, width).len().to_f64() * SVG_ENTRY_HEIGHT
+        if !entries.is_empty() { head += SVG_PAD }
+    }
+    let cols = fig.cols.to_f64()
+    let rows = fig.rows.to_f64()
+    let frames: Vec<Frame> = []
+    for i in 0..n {
+        let ax = fig.axes[i]
+        let others_x = if fig.sharex { [k for k in 0..n] } else { [i for k in 0..1] }
+        let others_y = if fig.sharey { [k for k in 0..n] } else { [i for k in 0..1] }
+        frames.push(Frame {
+            w: width / cols * 0.8, h: height / rows * 0.8, x_scale: ax.x.scale, y_scale: ax.y.scale, polar: ax.polar
+            x_view: limits_shared(fig.axes, others_x, true, 9), y_view: limits_shared(fig.axes, others_y, false, 9)
+        })
+    }
+    for pass in 0..4 {
+        let left = [0.0f64 for c in 0..fig.cols]
+        let right = [0.0f64 for c in 0..fig.cols]
+        let top = [0.0f64 for r in 0..fig.rows]
+        let bottom = [0.0f64 for r in 0..fig.rows]
+        for i in 0..n {
+            svg_ticks(fig.axes[i], mut frames[i])?
+            let m = svg_margins(fig.axes[i], frames[i])
+            let (r, c) = (i / fig.cols, i % fig.cols)
+            left[c] = std.f64.max(left[c], m.left)
+            right[c] = std.f64.max(right[c], m.right)
+            top[r] = std.f64.max(top[r], m.top)
+            bottom[r] = std.f64.max(bottom[r], m.bottom)
+        }
+        let taken_w = SVG_PAD * (cols + 1.0)
+        for c in 0..fig.cols { taken_w += left[c] + right[c] }
+        let taken_h = SVG_PAD * (rows + 1.0) + head
+        for r in 0..fig.rows { taken_h += top[r] + bottom[r] }
+        // A figure too small for its labels keeps a sliver of each plot.
+        let w = std.f64.max((width - taken_w) / cols, 5.0)
+        let h = std.f64.max((height - taken_h) / rows, 5.0)
+        let y = head + SVG_PAD
+        for r in 0..fig.rows {
+            y += top[r]
+            let x = SVG_PAD
+            for c in 0..fig.cols {
+                x += left[c]
+                let i = r * fig.cols + c
+                svg_place(mut frames[i], x, y, w, h, fig.axes[i].square || fig.axes[i].polar.is_some())
+                x += w + right[c] + SVG_PAD
+            }
+            y += h + bottom[r] + SVG_PAD
+        }
+    }
+    for i in 0..n { svg_ticks(fig.axes[i], mut frames[i])? }
+    frames
+}
+
+priv fn svg_place(mut f: Frame, x: f64, y: f64, w: f64, h: f64, square: bool) {
+    let side = std.f64.min(w, h)
+    f.w = if square { side } else { w }
+    f.h = if square { side } else { h }
+    f.x = x + (w - f.w) / 2.0
+    f.y = y + (h - f.h) / 2.0
+}
+
+/// Chooses the ticks for the current size of the frame.
+priv fn svg_ticks(ax: Axes, mut f: Frame) fails { librosa.Error } {
+    f.x_view.tick_space = (f.w / (3.0 * SVG_TICK_FONT)).to_u64()
+    f.y_view.tick_space = (f.h / (2.0 * SVG_TICK_FONT)).to_u64()
+    if ax.polar is .Some(polar) {
+        f.x_ticks = axis_ticks(ax.x.style, .Linear, AxisView { vmin: 0.0, vmax: polar.duration, dmax: polar.duration })?
+        return
+    }
+    f.x_ticks = axis_ticks(ax.x.style, ax.x.scale, f.x_view)?
+    f.y_ticks = axis_ticks(ax.y.style, ax.y.scale, f.y_view)?
+    if ax.colorbar is .Some(bar) {
+        let (vmin, vmax) = color_range(bar.norm)
+        f.bar_ticks = axis_ticks(
+            AxisStyle { locator: bar.locator.clone(), formatter: bar.formatter.clone() }, .Linear
+            AxisView { vmin, vmax, dmax: vmax, tick_space: f.y_view.tick_space })?
+    }
+}
+
+priv fn svg_widest(ticks: AxisTicks) -> f64 {
+    let most: f64 = 0.0
+    for t in ticks.major { most = std.f64.max(most, svg_text_width(t.label)) }
+    for t in ticks.minor { most = std.f64.max(most, svg_text_width(t.label)) }
+    most * SVG_TICK_FONT
+}
+/// From the axis line to the far side of the tick labels.
+priv fn svg_reach(ticks: AxisTicks, size: f64) -> f64 {
+    if ticks.major.is_empty() && ticks.minor.is_empty() { return 0.0 }
+    if size > 0.0 { SVG_TICK + SVG_TICK_PAD + size } else { SVG_TICK }
+}
+
+priv fn svg_margins(ax: Axes, f: Frame) -> Margins {
+    let m = Margins {}
+    if !ax.title.is_empty() { m.top = SVG_TITLE_PAD + SVG_TITLE_FONT * SVG_LINE }
+    if ax.polar.is_some() {
+        let wide = svg_widest(f.x_ticks) + SVG_TICK_PAD
+        let tall = if wide > SVG_TICK_PAD { SVG_TICK_FONT * SVG_LINE + SVG_TICK_PAD } else { 1.0 }
+        return Margins { left: wide, right: wide, top: m.top + tall, bottom: tall }
+    }
+    let line = SVG_TICK_FONT * SVG_LINE
+    if ax.y.show_labels {
+        m.left = svg_reach(f.y_ticks, svg_widest(f.y_ticks))
+        if !ax.y.style.label.is_empty() { m.left += SVG_LABEL_PAD + line }
+        if !f.y_ticks.offset.is_empty() { m.top += line + SVG_OFFSET_PAD }
+        // Half a label can stick out above the top tick.
+        m.top = std.f64.max(m.top, line / 2.0)
+    } else { m.left = SVG_TICK }
+    if ax.x.show_labels {
+        m.bottom = svg_reach(f.x_ticks, if svg_widest(f.x_ticks) > 0.0 { SVG_TICK_FONT * SVG_CAP } else { 0.0 })
+        if !ax.x.style.label.is_empty() || !f.x_ticks.offset.is_empty() { m.bottom += SVG_LABEL_PAD + line }
+        for t in f.x_ticks.major {
+            let half = svg_text_width(t.label) * SVG_TICK_FONT / 2.0
+            let at = f.w * svg_unit(t.at, f.x_view, f.x_scale)
+            m.left = std.f64.max(m.left, half - at)
+            m.right = std.f64.max(m.right, half - (f.w - at))
+        }
+    } else { m.bottom = SVG_TICK }
+    if ax.colorbar is .Some(bar) {
+        m.right = SVG_BAR_GAP + SVG_BAR_WIDTH + svg_reach(f.bar_ticks, svg_widest(f.bar_ticks))
+        if !bar.label.is_empty() { m.right += SVG_LABEL_PAD + line }
+        if !f.bar_ticks.offset.is_empty() { m.top = std.f64.max(m.top, line + SVG_OFFSET_PAD) }
+    }
+    m
+}
+
+priv fn svg_axes(mut out: str, ax: Axes, f: Frame, dpi: f64) fails { librosa.Error } {
+    if ax.polar.is_some() {
+        let (cx, cy) = draw_centre(f)
+        out.push("<circle cx=\"${svg_num(cx)}\" cy=\"${svg_num(cy)}\" r=\"${svg_num(f.w / 2.0)}\"${svg_paint("fill", ax.facecolor)}/>\n")
+        for a in ax.artists { if draw_layer(a, f) < 2 { draw_artist(mut out, a, f, dpi)? } }
+        svg_polar_grid(mut out, f)
+        for a in ax.artists { if draw_layer(a, f) == 2 { draw_artist(mut out, a, f, dpi)? } }
+        svg_polar_labels(mut out, f)
+    } else {
+        let box = "x=\"${svg_num(f.x)}\" y=\"${svg_num(f.y)}\" width=\"${svg_num(f.w)}\" height=\"${svg_num(f.h)}\""
+        // A nested document clips what sticks out of the plot.
+        out.push("<svg $box viewBox=\"${svg_num(f.x)} ${svg_num(f.y)} ${svg_num(f.w)} ${svg_num(f.h)}\" preserveAspectRatio=\"none\">\n")
+        out.push("<rect $box${svg_paint("fill", ax.facecolor)}/>\n")
+        // Images lie below areas, and lines on top.
+        for layer in 0..3 { for a in ax.artists { if draw_layer(a, f) == layer { draw_artist(mut out, a, f, dpi)? } } }
+        out.push("</svg>\n")
+        out.push("<rect $box fill=\"none\" stroke=\"#000000\" stroke-width=\"0.8\"/>\n")
+        svg_x_axis(mut out, ax, f)
+        let edge = if ax.y.show_labels { svg_reach(f.y_ticks, svg_widest(f.y_ticks)) } else { SVG_TICK }
+        svg_side_axis(mut out, f.y_ticks, [svg_y(f, t.at) for t in f.y_ticks.major], [svg_y(f, t.at) for t in f.y_ticks.minor], f.x, true, ax.y.show_labels)
+        if ax.y.show_labels {
+            svg_text_up(mut out, f.x - edge - SVG_LABEL_PAD - 2.5, f.y + f.h / 2.0, ax.y.style.label, SVG_TICK_FONT)
+            svg_text(mut out, f.x, f.y - SVG_OFFSET_PAD, f.y_ticks.offset, .Start, SVG_TICK_FONT)
+        }
+        if ax.colorbar is .Some(bar) { svg_colorbar(mut out, bar, f)? }
+    }
+    let up = if ax.polar.is_some() { svg_margins(ax, f).top - SVG_TITLE_FONT * SVG_LINE } else {
+        if f.y_ticks.offset.is_empty() || !ax.y.show_labels { SVG_TITLE_PAD } else { SVG_TITLE_PAD + SVG_OFFSET_PAD + SVG_TICK_FONT * SVG_LINE }
+    }
+    svg_text(mut out, f.x + f.w / 2.0, f.y - up, ax.title, .Middle, SVG_TITLE_FONT)
+    if ax.legend is .Some(corner) {
+        let entries: Vec<LegendEntry> = []
+        svg_entries(ax, mut entries)
+        svg_legend(mut out, entries, corner, f)
+    }
+}
+
+priv fn svg_x_axis(mut out: str, ax: Axes, f: Frame) {
+    let base = f.y + f.h
+    let marks = ""
+    for t in f.x_ticks.major {
+        let x = svg_x(f, t.at)
+        svg_line(mut marks, x, base, x, base + SVG_TICK)
+    }
+    svg_marks(mut out, marks, 0.8)
+    marks = ""
+    for t in f.x_ticks.minor {
+        let x = svg_x(f, t.at)
+        svg_line(mut marks, x, base, x, base + SVG_MINOR_TICK)
+    }
+    svg_marks(mut out, marks, 0.6)
+    if !ax.x.show_labels { return }
+    let line = base + SVG_TICK + SVG_TICK_PAD + SVG_TICK_FONT * SVG_CAP
+    let taken: Vec<(f64, f64)> = []
+    for ticks in [f.x_ticks.major.clone(), f.x_ticks.minor.clone()] {
+        for t in ticks {
+            let x = svg_x(f, t.at)
+            let half = svg_text_width(t.label) * SVG_TICK_FONT / 2.0
+            if half > 0.0 && svg_claim(mut taken, x - half - 1.5, x + half + 1.5) {
+                svg_text(mut out, x, line, t.label, .Middle, SVG_TICK_FONT)
+            }
+        }
+    }
+    let below = base + svg_reach(f.x_ticks, if svg_widest(f.x_ticks) > 0.0 { SVG_TICK_FONT * SVG_CAP } else { 0.0 })
+    below += SVG_LABEL_PAD + SVG_TICK_FONT * 0.93
+    svg_text(mut out, f.x + f.w / 2.0, below, ax.x.style.label, .Middle, SVG_TICK_FONT)
+    svg_text(mut out, f.x + f.w, below, f.x_ticks.offset, .End, SVG_TICK_FONT)
+}
+
+/// Takes the interval from `lo` to `hi` if none of it is taken yet.
+priv fn svg_claim(mut taken: Vec<(f64, f64)>, lo: f64, hi: f64) -> bool {
+    for t in taken { if lo < t.1 && hi > t.0 { return false } }
+    taken.push((lo, hi))
+    true
+}
+
+priv fn svg_marks(mut out: str, path: str, width: f64) {
+    if !path.is_empty() { out.push("<path d=\"$path\" stroke=\"#000000\" stroke-width=\"${svg_num(width)}\"/>\n") }
+}
+
+/// Ticks and labels on the vertical line at `x`, to its left or right.
+priv fn svg_side_axis(mut out: str, ticks: AxisTicks, major: [f64], minor: [f64], x: f64, left: bool, labels: bool) {
+    let way = if left { -1.0f64 } else { 1.0 }
+    let marks = ""
+    for y in major { svg_line(mut marks, x, y, x + way * SVG_TICK, y) }
+    svg_marks(mut out, marks, 0.8)
+    marks = ""
+    for y in minor { svg_line(mut marks, x, y, x + way * SVG_MINOR_TICK, y) }
+    svg_marks(mut out, marks, 0.6)
+    if !labels { return }
+    let at = x + way * (SVG_TICK + SVG_TICK_PAD)
+    let half = SVG_TICK_FONT * 0.5
+    let taken: Vec<(f64, f64)> = []
+    for i in 0..major.len() + minor.len() {
+        let y = if i < major.len() { major[i] } else { minor[i - major.len()] }
+        let label = if i < major.len() { ticks.major[i].label.clone() } else { ticks.minor[i - major.len()].label.clone() }
+        if !label.is_empty() && svg_claim(mut taken, y - half, y + half) {
+            svg_text(mut out, at, y + SVG_TICK_FONT * SVG_CAP / 2.0, label, if left { .End } else { .Start }, SVG_TICK_FONT)
+        }
+    }
+}
+
+priv fn svg_colorbar(mut out: str, bar: Colorbar, f: Frame) fails { librosa.Error } {
+    let x = f.x + f.w + SVG_BAR_GAP
+    let colors = bar.cmap.colors()
+    let n = std.num.max(colors.len(), 2)
+    let pixels: Vec<u8> = Vec.with_capacity(4 * n)
+    for i in 0..n {
+        let level = 1.0 - (i.to_f64() + 0.5) / n.to_f64()
+        if bar.norm is .Boolean { level = bar.norm.apply(level) }
+        draw_pixel(mut pixels, colors[color_index(level, colors.len())])
+    }
+    draw_image(mut out, 1, n, move pixels, x, f.y, SVG_BAR_WIDTH, f.h)?
+    out.push("<rect x=\"${svg_num(x)}\" y=\"${svg_num(f.y)}\" width=\"${svg_num(SVG_BAR_WIDTH)}\" height=\"${svg_num(f.h)}\" fill=\"none\" stroke=\"#000000\" stroke-width=\"0.8\"/>\n")
+    let at = [f.y + f.h * (1.0 - bar.norm.apply(t.at)) for t in f.bar_ticks.major]
+    let edge = x + SVG_BAR_WIDTH
+    svg_side_axis(mut out, f.bar_ticks, at, [], edge, false, true)
+    let reach = svg_reach(f.bar_ticks, svg_widest(f.bar_ticks))
+    svg_text_up(mut out, edge + reach + SVG_LABEL_PAD + SVG_TICK_FONT * 0.9, f.y + f.h / 2.0, bar.label, SVG_TICK_FONT)
+    svg_text(mut out, edge, f.y - SVG_OFFSET_PAD, f.bar_ticks.offset, .Start, SVG_TICK_FONT)
+}
+
+priv fn svg_polar_grid(mut out: str, f: Frame) {
+    let .Some(polar) = f.polar else { return }
+    let (cx, cy) = draw_centre(f)
+    let d = ""
+    for t in f.x_ticks.major {
+        let p = draw_polar_point(f, polar, std.f64.TAU * t.at / polar.duration, f.w / 2.0)
+        svg_line(mut d, cx, cy, p.0, p.1)
+    }
+    if !d.is_empty() { out.push("<path d=\"$d\" stroke=\"#b0b0b0\" stroke-width=\"0.8\"/>\n") }
+}
+
+priv fn svg_polar_labels(mut out: str, f: Frame) {
+    let .Some(polar) = f.polar else { return }
+    let (cx, cy) = draw_centre(f)
+    out.push("<circle cx=\"${svg_num(cx)}\" cy=\"${svg_num(cy)}\" r=\"${svg_num(f.w / 2.0)}\" fill=\"none\" stroke=\"#000000\" stroke-width=\"0.8\"/>\n")
+    for t in f.x_ticks.major {
+        let (x, y) = draw_polar_point(f, polar, std.f64.TAU * t.at / polar.duration, f.w / 2.0 + SVG_TICK_PAD)
+        let side = (x - cx) / (f.w / 2.0)
+        let anchor: Anchor = if side > 0.1 { .Start } else if side < -0.1 { .End } else { .Middle }
+        // The baseline moves from the bottom of the text at the top to its top at the bottom.
+        let drop = (0.5 + 0.5 * (y - cy) / (f.w / 2.0 + SVG_TICK_PAD)) * SVG_TICK_FONT * SVG_CAP
+        svg_text(mut out, x, y + drop, t.label, anchor, SVG_TICK_FONT)
+    }
+}
+
+/// One line of a legend.
+priv struct LegendEntry {
+    label: str
+    look: Look
+    line: bool
+}
+
+priv const SVG_ENTRY_HEIGHT: f64 = 15.0
+/// The sample beside a legend's text, and the gap between the two.
+priv const SVG_HANDLE: f64 = 20.0
+priv const SVG_HANDLE_GAP: f64 = 8.0
+
+priv fn svg_entries(ax: Axes, mut out: Vec<LegendEntry>) {
+    for a in ax.artists {
+        let look = match a {
+            .Mesh(_) => continue
+            .Wave(w) => w.look.clone()
+            .Bars(b) => b.look.clone()
+            .Line(l) => l.look.clone()
+        }
+        if look.label is .Some(label) { out.push(LegendEntry { label: label.clone(), look: look.clone(), line: a is .Line(_) }) }
+    }
+}
+
+priv fn svg_entry_width(e: LegendEntry) -> f64 {
+    SVG_HANDLE + SVG_HANDLE_GAP + svg_text_width(e.label) * SVG_TICK_FONT
+}
+
+/// Draws an entry whose row is centred on `y`.
+priv fn svg_entry(mut out: str, e: LegendEntry, x: f64, y: f64) {
+    let look = Look { color: e.look.key, ..e.look.clone() }
+    if e.line {
+        let d = ""
+        svg_line(mut d, x, y, x + SVG_HANDLE, y)
+        draw_stroke(mut out, d, look)
+    } else {
+        draw_fill(mut out, "M${svg_num(x)} ${svg_num(y - 3.5)}h${svg_num(SVG_HANDLE)}v7h-${svg_num(SVG_HANDLE)}Z", look)
+    }
+    svg_text(mut out, x + SVG_HANDLE + SVG_HANDLE_GAP, y + SVG_TICK_FONT * SVG_CAP / 2.0, e.label, .Start, SVG_TICK_FONT)
+}
+
+priv fn svg_legend(mut out: str, entries: [LegendEntry], corner: LegendCorner, f: Frame) {
+    if entries.is_empty() { return }
+    let w: f64 = 0.0
+    for e in entries { w = std.f64.max(w, svg_entry_width(e)) }
+    w += 8.0
+    let h = entries.len().to_f64() * SVG_ENTRY_HEIGHT + 4.0
+    let x = if corner is .UpperLeft | .LowerLeft { f.x + 5.0 } else { f.x + f.w - w - 5.0 }
+    let y = if corner is .UpperLeft | .UpperRight { f.y + 5.0 } else { f.y + f.h - h - 5.0 }
+    out.push("<rect x=\"${svg_num(x)}\" y=\"${svg_num(y)}\" width=\"${svg_num(w)}\" height=\"${svg_num(h)}\" rx=\"2\" fill=\"#ffffff\" fill-opacity=\"0.8\" stroke=\"#cccccc\" stroke-width=\"0.8\"/>\n")
+    for i in 0..entries.len() { svg_entry(mut out, entries[i], x + 4.0, y + 2.0 + (i.to_f64() + 0.5) * SVG_ENTRY_HEIGHT) }
+}
+
+/// The entries of each row of a legend across the figure.
+priv fn svg_legend_rows(entries: [LegendEntry], width: f64) -> Vec<Vec<u64>> {
+    let rows: Vec<Vec<u64>> = []
+    let used: f64 = 0.0
+    for i in 0..entries.len() {
+        let w = svg_entry_width(entries[i]) + SVG_ENTRY_GAP
+        if rows.is_empty() || used + w > width - 2.0 * SVG_PAD {
+            rows.push([])
+            used = 0.0
+        }
+        rows[rows.len() - 1].push(i)
+        used += w
+    }
+    rows
+}
+priv const SVG_ENTRY_GAP: f64 = 16.0
+
+priv fn svg_figure_legend(mut out: str, entries: [LegendEntry], width: f64) {
+    let y = SVG_PAD
+    for row in svg_legend_rows(entries, width) {
+        let total = -SVG_ENTRY_GAP
+        for i in row { total += svg_entry_width(entries[i]) + SVG_ENTRY_GAP }
+        let x = (width - total) / 2.0
+        for i in row {
+            svg_entry(mut out, entries[i], x, y + SVG_ENTRY_HEIGHT / 2.0)
+            x += svg_entry_width(entries[i]) + SVG_ENTRY_GAP
+        }
+        y += SVG_ENTRY_HEIGHT
+    }
+}

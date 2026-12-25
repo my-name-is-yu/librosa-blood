@@ -1,0 +1,7 @@
+/// Draws spectrograms and waveforms of a synthetic melody as SVG files.
+Package {
+    name: "gallery"
+    entry: "gallery.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [Dep { name: "librosa", caps: [.Fs] }]
+}

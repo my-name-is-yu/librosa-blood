@@ -1,0 +1,324 @@
+/// Draws what axes hold as SVG elements.
+namespace librosa.display
+
+/// Points closer than this along the time axis are merged, keeping the extremes.
+priv const DRAW_MERGE: f64 = 0.5
+
+/// Images lie below areas, and lines on top.
+priv fn draw_layer(a: Artist, f: Frame) -> u64 {
+    match a {
+        .Mesh(_) => 0
+        .Bars(_) => 1
+        .Line(_) => 2
+        .Wave(w) => if draw_wave_window(w, f).is_some() { 2 } else { 1 }
+    }
+}
+
+priv fn draw_artist(mut out: str, a: Artist, f: Frame, dpi: f64) fails { librosa.Error } {
+    match a {
+        .Mesh(m) => draw_mesh(mut out, m, f, dpi)?
+        .Wave(w) => draw_wave(mut out, w, f)
+        .Bars(b) => draw_bars(mut out, b, f)
+        .Line(l) => {
+            let points = [(l.xs[i], l.ys[i]) for i in 0..l.xs.len()]
+            let d = ""
+            for run in draw_runs(points, f, false) { draw_path(mut d, draw_thin(run), f, false, false) }
+            draw_stroke(mut out, d, l.look)
+        }
+    }
+}
+
+/// The data cell under each of `n` pixels between positions `lo` and `hi` of an axis; `.None` beside the image.
+priv fn draw_cells(edges: [f64], view: AxisView, scale: Scale, n: u64) -> Vec<Option<u64>> {
+    let at = [svg_unit(e, view, scale) for e in edges]
+    let falling = at[at.len() - 1] < at[0]
+    let cells = at.len() - 1
+    let out: Vec<Option<u64>> = Vec.with_capacity(n)
+    let k: u64 = 0
+    for i in 0..n {
+        let u = (i.to_f64() + 0.5) / n.to_f64()
+        // Count the edges at or below `u`, from the low end.
+        while k <= cells && (if falling { at[cells - k] } else { at[k] }) <= u { k += 1 }
+        out.push(if k == 0 || k > cells { .None } else { .Some(if falling { cells - k } else { k - 1 }) })
+    }
+    out
+}
+
+/// The first and one past the last pixel that shows a cell.
+priv fn draw_covered(cells: [Option<u64>]) -> (u64, u64) {
+    let from = cells.len()
+    let to: u64 = 0
+    for i in 0..cells.len() {
+        if cells[i].is_some() {
+            from = std.num.min(from, i)
+            to = i + 1
+        }
+    }
+    (from, to)
+}
+
+/// Draws an image at the figure's resolution. Every pixel takes the colour of the cell at its centre.
+priv fn draw_mesh(mut out: str, m: Mesh, f: Frame, dpi: f64) fails { librosa.Error } {
+    let across = std.f64.max((f.w / 72.0 * dpi).round(), 1.0).to_u64()
+    let down = std.f64.max((f.h / 72.0 * dpi).round(), 1.0).to_u64()
+    let cols = draw_cells(m.x_edges, f.x_view, f.x_scale, across)
+    let rows = draw_cells(m.y_edges, f.y_view, f.y_scale, down)
+    let (x0, x1) = draw_covered(cols)
+    let (y0, y1) = draw_covered(rows)
+    if x0 >= x1 || y0 >= y1 { return }
+    let width = m.values.cols()
+    let colors = m.cmap.colors()
+    let blank = Color { r: 255, g: 255, b: 255, a: 0.0 }
+    let pixels: Vec<u8> = Vec.with_capacity(4 * (x1 - x0) * (y1 - y0))
+    for j in y0..y1 {
+        // Pixel rows run down and the axis runs up.
+        let row = rows[y0 + y1 - 1 - j]
+        for i in x0..x1 {
+            let c = blank
+            if row is .Some(r) {
+                if cols[i] is .Some(k) {
+                    let v = m.values.data[r * width + k]
+                    if v.is_finite() { c = colors[color_index(m.norm.apply(v), colors.len())] }
+                }
+            }
+            draw_pixel(mut pixels, c)
+        }
+    }
+    let (dx, dy) = (f.w / across.to_f64(), f.h / down.to_f64())
+    draw_image(mut out, x1 - x0, y1 - y0, move pixels, f.x + x0.to_f64() * dx, f.y + (down - y1).to_f64() * dy, (x1 - x0).to_f64() * dx, (y1 - y0).to_f64() * dy)?
+}
+
+/// Splits points at gaps, and turns them into lengths along and across the time axis. On polar axes these are
+/// the arc length at the rim and the radius.
+priv fn draw_runs(points: [(f64, f64)], f: Frame, transpose: bool) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = []
+    let run: Vec<(f64, f64)> = []
+    for p in points {
+        if !p.0.is_finite() || !p.1.is_finite() {
+            if !run.is_empty() { out.push(run.clone()) }
+            run = []
+        } else if f.polar.is_some() {
+            let radius = f.w / 2.0
+            run.push((p.0 * radius, radius * std.f64.clamp(p.1 / f.y_view.vmax, 0.0, 1.0)))
+        } else if transpose {
+            run.push((svg_y(f, p.0), svg_x(f, p.1)))
+        } else {
+            run.push((svg_x(f, p.0), svg_y(f, p.1)))
+        }
+    }
+    if !run.is_empty() { out.push(move run) }
+    out
+}
+
+/// Keeps at most four points of every `DRAW_MERGE` points of length: the first, last, lowest and highest.
+priv fn draw_thin(run: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let i: u64 = 0
+    while i < run.len() {
+        let slot = (run[i].0 / DRAW_MERGE).floor()
+        let (low, high) = (i, i)
+        let end = i + 1
+        while end < run.len() && (run[end].0 / DRAW_MERGE).floor() == slot {
+            if run[end].1 < run[low].1 { low = end }
+            if run[end].1 > run[high].1 { high = end }
+            end += 1
+        }
+        let last = i
+        for k in [i, std.num.min(low, high), std.num.max(low, high), end - 1] {
+            if k == i || k > last { out.push(run[k]) }
+            last = std.num.max(last, k)
+        }
+        i = end
+    }
+    out
+}
+
+/// Replaces every `DRAW_MERGE` points of length that hold many points by their outermost level.
+priv fn draw_outline(run: [(f64, f64)], highest: bool) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let i: u64 = 0
+    while i < run.len() {
+        let slot = (run[i].0 / DRAW_MERGE).floor()
+        let end = i
+        let level = run[i].1
+        while end < run.len() && (run[end].0 / DRAW_MERGE).floor() == slot {
+            level = if highest { std.f64.max(level, run[end].1) } else { std.f64.min(level, run[end].1) }
+            end += 1
+        }
+        if end - i <= 4 { for k in i..end { out.push(run[k]) } } else {
+            out.push((run[i].0, level))
+            out.push((run[end - 1].0, level))
+        }
+        i = end
+    }
+    out
+}
+
+/// Appends a run to an SVG path.
+priv fn draw_path(mut d: str, run: [(f64, f64)], f: Frame, transpose: bool, closed: bool) {
+    let last = ""
+    for i in 0..run.len() {
+        let steps: u64 = 1
+        if f.polar.is_some() && i > 0 {
+            // Long steps follow the circle.
+            steps = std.num.clamp(((run[i].0 - run[i - 1].0).abs() / 4.0).ceil().to_u64(), 1, 1000)
+        }
+        for s in 1..steps + 1 {
+            let p = run[i]
+            if s < steps {
+                let q = run[i - 1]
+                let share = s.to_f64() / steps.to_f64()
+                p = (q.0 + (p.0 - q.0) * share, q.1 + (p.1 - q.1) * share)
+            }
+            if f.polar is .Some(polar) {
+                p = draw_polar_point(f, polar, p.0 / (f.w / 2.0), p.1)
+            } else if transpose {
+                p = (p.1, p.0)
+            }
+            let at = "${svg_num(p.0)} ${svg_num(p.1)}"
+            if at == last { continue }
+            d.push(if i == 0 { "M" } else { "L" })
+            d.push(at)
+            last = move at
+        }
+    }
+    if closed { d.push("Z") } else if run.len() == 1 { d.push("Z") }
+}
+
+priv fn draw_centre(f: Frame) -> (f64, f64) { (f.x + f.w / 2.0, f.y + f.h / 2.0) }
+
+priv fn draw_polar_point(f: Frame, polar: Polar, theta: f64, r: f64) -> (f64, f64) {
+    let (cx, cy) = draw_centre(f)
+    let angle = polar.theta_offset + (if polar.clockwise { -theta } else { theta })
+    (cx + r * angle.cos(), cy - r * angle.sin())
+}
+
+/// Draws a path as a line.
+priv fn draw_stroke(mut out: str, d: str, look: Look) {
+    if d.is_empty() { return }
+    if look.highlight is .Some(h) {
+        out.push("<path d=\"$d\" fill=\"none\"${svg_paint("stroke", h.color)} stroke-width=\"${svg_num(h.linewidth)}\" stroke-linejoin=\"round\"/>\n")
+    }
+    out.push("<path d=\"$d\" fill=\"none\"${svg_paint("stroke", look.color)} stroke-width=\"${svg_num(look.linewidth)}\" stroke-linejoin=\"round\"/>\n")
+}
+
+/// Draws a path as an area.
+priv fn draw_fill(mut out: str, d: str, look: Look) {
+    if d.is_empty() { return }
+    if look.highlight is .Some(h) {
+        out.push("<path d=\"$d\"${svg_paint("fill", h.color)}${svg_paint("stroke", h.color)} stroke-width=\"${svg_num(h.linewidth)}\" stroke-linejoin=\"round\"/>\n")
+    }
+    out.push("<path d=\"$d\"${svg_paint("fill", look.color)}/>\n")
+}
+
+/// The samples of a wave to draw one by one in the frame's view.
+priv fn draw_wave_window(w: Wave, f: Frame) -> Option<(u64, u64)> {
+    // A loop always shows the whole signal.
+    if w.map is .Loop { .. } { return wave_window(w.samples.len(), (0.0, std.f64.INFINITY), w.options) }
+    wave_window(w.samples.len(), ticks_sorted(if w.transpose { f.y_view } else { f.x_view }), w.options)
+}
+
+priv fn draw_wave(mut out: str, w: Wave, f: Frame) {
+    let d = ""
+    if draw_wave_window(w, f) is .Some(range) {
+        let ts = [w.options.offset + i.to_f64() / w.options.sr for i in range.0..range.1]
+        let line = draw_steps(wave_map(w.map, ts, w.samples[range.0..range.1]), w.step)
+        for run in draw_runs(line, f, w.transpose) { draw_path(mut d, draw_thin(run), f, w.transpose, false) }
+        draw_stroke(mut out, d, w.look)
+        return
+    }
+    let n = w.envelope.times.len()
+    let from: u64 = 0
+    while from < n {
+        let to = from
+        while to < n && draw_unmasked(w.mask, to) { to += 1 }
+        if to > from {
+            let ts = w.envelope.times[from..to].to_vec()
+            let top = draw_runs(draw_steps(wave_map(w.map, ts, w.envelope.top[from..to]), w.step), f, w.transpose)
+            let bottom = draw_runs(draw_steps(wave_map(w.map, ts, w.envelope.bottom[from..to]), w.step), f, w.transpose)
+            for k in 0..std.num.min(top.len(), bottom.len()) {
+                // Which way is up differs between directions and scales.
+                let up = top[k][0].1 >= bottom[k][0].1
+                let ring = draw_outline(top[k], up)
+                let back = draw_outline(bottom[k], !up)
+                back.reverse()
+                ring.append_copy(back)
+                draw_path(mut d, ring, f, w.transpose, true)
+            }
+        }
+        from = to + 1
+    }
+    draw_fill(mut out, d, w.look)
+}
+
+priv fn draw_unmasked(mask: Option<Vec<bool>>, i: u64) -> bool { match mask { .Some(m) => m[i], .None => true } }
+
+/// The corners of a line that holds the level of each point.
+priv fn draw_steps(points: [(f64, f64)], where: StepWhere) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity(2 * points.len())
+    for i in 0..points.len() {
+        let p = points[i]
+        if i > 0 {
+            let q = points[i - 1]
+            match where {
+                .Post => out.push((p.0, q.1))
+                .Pre => out.push((q.0, p.1))
+                .Mid => {
+                    let half = (p.0 + q.0) / 2.0
+                    out.push((half, q.1))
+                    out.push((half, p.1))
+                }
+            }
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// How many pieces a rounded corner is drawn in.
+priv const DRAW_CORNER: u64 = 5
+
+priv fn draw_bars(mut out: str, b: BarPlot, f: Frame) {
+    let d = ""
+    for bar in b.bars.bars {
+        let r = b.bars.rounding
+        let (left, right) = (bar.t, bar.t + b.bars.width)
+        // Each corner is a quadratic curve from one side to the next.
+        let corners = [(left, bar.base, 0.0f64, r, r, 0.0f64), (right, bar.base, -r, 0.0, 0.0, r)
+            (right, bar.top, 0.0, -r, -r, 0.0), (left, bar.top, r, 0.0, 0.0, -r)]
+        let ts: Vec<f64> = []
+        let vs: Vec<f64> = []
+        for (x, y, ax, ay, bx, by) in corners {
+            let n = if r > 0.0 { DRAW_CORNER } else { 0 }
+            for i in 0..n + 1 {
+                let s = if n == 0 { 0.0 } else { i.to_f64() / n.to_f64() }
+                ts.push(x + (1.0 - s) * (1.0 - s) * ax + s * s * bx)
+                vs.push(y + (1.0 - s) * (1.0 - s) * ay + s * s * by)
+            }
+        }
+        ts.push(ts[0])
+        vs.push(vs[0])
+        let points = wave_map(b.map, ts, vs)
+        let whole = true
+        for p in points { if !p.0.is_finite() || !p.1.is_finite() { whole = false } }
+        if whole { for run in draw_runs(points, f, b.transpose) { draw_path(mut d, run, f, b.transpose, true) } }
+    }
+    draw_fill(mut out, d, b.look)
+}
+
+priv fn draw_pixel(mut pixels: Vec<u8>, c: Color) {
+    pixels.push(c.r)
+    pixels.push(c.g)
+    pixels.push(c.b)
+    pixels.push((std.f64.clamp(c.a, 0.0, 1.0) * 255.0).round().to_u8())
+}
+
+/// Embeds `cols * rows` RGBA pixels, stretched over a rectangle.
+priv fn draw_image(mut out: str, cols: u64, rows: u64, move pixels: Vec<u8>, x: f64, y: f64, w: f64, h: f64) fails { librosa.Error } {
+    let picture = image.Image { w: cols.to_u32(), h: rows.to_u32(), pixels: move pixels }
+    let png = image.png_encode(picture) catch { e => fail text_bad("a picture of $cols by $rows pixels cannot be embedded: $e") }
+    out.push("<image x=\"${svg_num(x)}\" y=\"${svg_num(y)}\" width=\"${svg_num(w)}\" height=\"${svg_num(h)}\" ")
+    out.push("preserveAspectRatio=\"none\" style=\"image-rendering:pixelated\" href=\"data:image/png;base64,")
+    out.push(std.enc.base64_str(png, .Standard))
+    out.push("\"/>\n")
+}

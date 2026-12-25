@@ -1,0 +1,148 @@
+/// Colours, colormaps, and how data values turn into them.
+namespace librosa.display
+
+/// An sRGB colour with opacity.
+@derive(Copy, Eq, Show)
+pub struct Color { pub r: u8, pub g: u8, pub b: u8, pub a: f64 = 1.0 }
+
+pub const WHITE: Color = Color { r: 255, g: 255, b: 255 }
+pub const BLACK: Color = Color { r: 0, g: 0, b: 0 }
+
+/// The colours successive plots take, matplotlib's `C0` to `C9`.
+priv const COLOR_CYCLE: [str; 10] = [
+    "1f77b4", "ff7f0e", "2ca02c", "d62728", "9467bd", "8c564b", "e377c2", "7f7f7f", "bcbd22", "17becf",
+]
+
+/// Plot colour number `i`, starting over after ten.
+pub fn Color.cycle(i: u64) -> Color { color_hex(COLOR_CYCLE[i % 10], 0) }
+
+/// Reads `#rgb`, `#rrggbb` or `C0` to `C9`.
+pub fn Color.parse(text: str) -> Color fails { librosa.Error } {
+    if !text.starts_with("C") && !text.starts_with("#") { fail text_bad("Unknown color: $text") }
+    let digits = text[1..].clone()
+    for i in 0..digits.len() { if color_nibble(digits.byte(i)) > 15 { fail text_bad("Unknown color: $text") } }
+    if text.starts_with("C") && digits.len() == 1 && digits.byte(0) <= '9' { return Color.cycle(color_nibble(digits.byte(0))) }
+    if !text.starts_with("#") { fail text_bad("Unknown color: $text") }
+    if digits.len() == 6 { return color_hex(digits, 0) }
+    if digits.len() != 3 { fail text_bad("Unknown color: $text") }
+    let (r, g, b) = (color_nibble(digits.byte(0)), color_nibble(digits.byte(1)), color_nibble(digits.byte(2)))
+    Color { r: (r * 17).to_u8(), g: (g * 17).to_u8(), b: (b * 17).to_u8() }
+}
+
+/// `#rrggbb`, without the opacity.
+pub fn Color.hex(c: Color) -> str {
+    let n = (c.r.to_u64() << 16) | (c.g.to_u64() << 8) | c.b.to_u64()
+    "#${std.text.fmt_hex_u64(n, 6)}"
+}
+
+/// Perceived brightness from 0 to 1, by Python's `colorsys.rgb_to_yiq`.
+pub fn Color.luminance(c: Color) -> f64 {
+    (0.3 * c.r.to_f64() + 0.59 * c.g.to_f64() + 0.11 * c.b.to_f64()) / 255.0
+}
+
+/// The value of a hex digit; 16 for anything else.
+priv fn color_nibble(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    16
+}
+
+priv fn color_hex(digits: str, at: u64) -> Color {
+    Color { r: color_byte(digits, at), g: color_byte(digits, at + 2), b: color_byte(digits, at + 4) }
+}
+priv fn color_byte(digits: str, at: u64) -> u8 {
+    (color_nibble(digits.byte(at)) * 16 + color_nibble(digits.byte(at + 1))).to_u8()
+}
+
+/// A map from [0, 1] to colours.
+@derive(Eq)
+pub enum Colormap {
+    /// Dark to bright, for levels.
+    Magma
+    /// Blue over grey to red, for values on both sides of a centre.
+    Coolwarm
+    /// White to black, for true and false.
+    GrayR
+    Gray
+    /// The same colour at both ends, for phases.
+    TwilightShifted
+    /// Evenly spaced colours of your own; at least one.
+    Table { colors: Vec<Color> }
+}
+
+/// The colours of a map in order.
+pub fn Colormap.colors(m: Colormap) -> Vec<Color> {
+    match m {
+        .Magma => color_table(TABLES_MAGMA)
+        .Coolwarm => color_table(TABLES_COOLWARM)
+        .TwilightShifted => color_table(TABLES_TWILIGHT_SHIFTED)
+        .Gray => [color_gray(i) for i in 0..256]
+        .GrayR => [color_gray(255 - i) for i in 0..256]
+        .Table(colors) => colors.clone()
+    }
+}
+
+priv fn color_gray(i: u64) -> Color { Color { r: i.to_u8(), g: i.to_u8(), b: i.to_u8() } }
+
+priv fn color_table(rows: [str]) -> Vec<Color> {
+    let out: Vec<Color> = []
+    for row in rows { for i in 0..row.len() / 6 { out.push(color_hex(row, 6 * i)) } }
+    out
+}
+
+/// Which of `n` colours shows the level `x`; levels outside [0, 1] take the end colours.
+priv fn color_index(x: f64, n: u64) -> u64 { std.num.min((x * n.to_f64()).to_u64(), n - 1) }
+
+/// Scales data values to the range [0, 1] of a colormap.
+@derive(Copy, Eq, Show)
+pub enum Norm {
+    Linear { vmin: f64, vmax: f64 }
+    /// Puts `vcenter` in the middle and scales each side on its own.
+    TwoSlope { vmin: f64, vcenter: f64, vmax: f64 }
+    /// 0 for values below one half, else 1.
+    Boolean
+}
+
+pub fn Norm.apply(n: Norm, x: f64) -> f64 {
+    match n {
+        .Linear { vmin, vmax } => if vmax == vmin { 0.0 } else { (x - vmin) / (vmax - vmin) }
+        .TwoSlope { vmin, vcenter, vmax } => {
+            if x == vcenter { return 0.5 }
+            if x < vcenter { 0.5 * (x - vmin) / (vcenter - vmin) } else { 0.5 + 0.5 * (x - vcenter) / (vmax - vcenter) }
+        }
+        .Boolean => if x < 0.5 { 0.0 } else { 1.0 }
+    }
+}
+
+/// The lowest and highest value with a colour of its own.
+priv fn color_range(n: Norm) -> (f64, f64) {
+    match n {
+        .Linear { vmin, vmax } | .TwoSlope { vmin, vmax, .. } => (vmin, vmax)
+        .Boolean => (0.0, 1.0)
+    }
+}
+
+pub struct InferCmapOptions {
+    /// Ignore the lowest and highest 2 % of the values.
+    pub robust: bool = true
+    pub cmap_seq: Colormap = .Magma
+    pub cmap_bool: Colormap = .GrayR
+    pub cmap_div: Colormap = .Coolwarm
+    /// Data on both sides of this value gets the diverging map.
+    pub div_thresh: f64 = 0.0
+}
+
+/// The colormap that suits `data`: `cmap_bool` for boolean data, `cmap_div` for data on both sides of the
+/// threshold, else `cmap_seq`.
+pub fn infer_cmap(data: SpecData, options: InferCmapOptions = .{}) -> Colormap fails { librosa.Error } {
+    let values = match data {
+        .Real(a) => [x for x in a.data if x.is_finite()]
+        .Complex(_) => fail text_bad("complex data has no colormap; take magnitudes or phases first")
+        .Boolean(_) => return options.cmap_bool.clone()
+    }
+    let (p, q) = if options.robust { (2.0f64, 98.0f64) } else { (0.0f64, 100.0f64) }
+    let low = librosa.util.percentile(values, p)?
+    let high = librosa.util.percentile(values, q)?
+    if low >= options.div_thresh || high <= options.div_thresh { options.cmap_seq.clone() } else { options.cmap_div.clone() }
+}

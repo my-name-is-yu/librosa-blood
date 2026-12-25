@@ -1,0 +1,8 @@
+positive	1
+both	0
+negative	0
+outlier	0
+constant	1
+holes	1
+none	0
+dark	1

@@ -1,0 +1,281 @@
+/// Figures: a grid of axes that hold images, waveforms and lines, drawn as SVG.
+namespace librosa.display
+
+/// Lengths inside a figure are points, 72 to the inch, as in matplotlib. Text sizes and line widths are
+/// matplotlib's defaults.
+pub struct Figure {
+    /// Size in inches.
+    pub width: f64
+    pub height: f64
+    /// Pixels per inch of embedded images.
+    pub dpi: f64
+    pub facecolor: Color
+    /// Row by row.
+    pub axes: Vec<Axes>
+    /// Whether all axes show the same range, that of all their data.
+    pub sharex: bool
+    pub sharey: bool
+    pub legend: Option<FigureLegend>
+    priv rows: u64
+    priv cols: u64
+}
+
+@derive(Copy)
+pub struct FigureOptions {
+    pub rows: u64 = 1
+    pub cols: u64 = 1
+    pub width: f64 = 6.4
+    pub height: f64 = 4.8
+    pub dpi: f64 = 100.0
+    pub sharex: bool = false
+    pub sharey: bool = false
+}
+
+/// A figure with `rows * cols` empty axes. Reach the axes at row `r` and column `c` as `fig.axes[r * cols + c]`.
+pub fn Figure.new(options: FigureOptions = .{}) -> Figure fails { librosa.Error } {
+    let o = options
+    if o.rows == 0 || o.cols == 0 { fail text_bad("a figure needs at least one row and one column") }
+    figure_check_size(o.width, o.height, o.dpi)?
+    Figure {
+        width: o.width, height: o.height, dpi: o.dpi, facecolor: WHITE, axes: [Axes.new() for i in 0..o.rows * o.cols]
+        sharex: o.sharex, sharey: o.sharey, legend: .None, rows: o.rows, cols: o.cols
+    }
+}
+
+priv fn figure_check_size(width: f64, height: f64, dpi: f64) fails { librosa.Error } {
+    if !(width > 0.0 && width <= 200.0 && height > 0.0 && height <= 200.0) {
+        fail text_bad("width=$width and height=$height must be positive and at most 200 inches")
+    }
+    if !(dpi >= 1.0 && dpi <= 1200.0) { fail text_bad("dpi=$dpi must lie between 1 and 1200") }
+}
+
+pub fn Figure.rows(f: Figure) -> u64 { f.rows }
+pub fn Figure.cols(f: Figure) -> u64 { f.cols }
+
+/// Keeps tick labels and axis names only on the left and bottom edge of the grid.
+pub fn Figure.label_outer(mut f: Figure) {
+    for i in 0..f.axes.len() {
+        if i / f.cols + 1 < f.rows { f.axes[i].x.show_labels = false }
+        if i % f.cols > 0 { f.axes[i].y.show_labels = false }
+    }
+}
+
+/// One direction of an `Axes`.
+pub struct Axis {
+    pub style: AxisStyle = AxisStyle {}
+    pub scale: Scale = .Linear
+    /// The visible range; fitted to the data when `.None`.
+    pub limits: Option<(f64, f64)> = .None
+    /// Whether to write tick labels and the axis name.
+    pub show_labels: bool = true
+}
+
+/// One plot.
+pub struct Axes {
+    pub title: str
+    pub x: Axis
+    pub y: Axis
+    pub facecolor: Color
+    /// Draw as a square. `specshow` sets it for data plotted against itself.
+    pub square: bool
+    pub legend: Option<LegendCorner>
+    pub colorbar: Option<Colorbar>
+    /// Set by `waveloop`: `x` is an angle in radians and `y` a radius.
+    pub polar: Option<Polar>
+    priv artists: Vec<Artist>
+    /// How many lines and how many areas took a colour of the cycle. As in matplotlib they count apart.
+    priv line_colors: u64
+    priv area_colors: u64
+}
+
+/// Empty axes from 0 to 1.
+pub fn Axes.new() -> Axes {
+    Axes {
+        title: "", x: Axis {}, y: Axis {}, facecolor: WHITE, square: false, legend: .None, colorbar: .None, polar: .None
+        artists: [], line_colors: 0, area_colors: 0
+    }
+}
+
+/// How many things have been drawn on the axes.
+pub fn Axes.artist_count(ax: Axes) -> u64 { ax.artists.len() }
+
+/// How a polar plot is turned.
+@derive(Copy)
+pub struct Polar {
+    /// Where the angle 0 points, counter-clockwise from the right, in radians.
+    pub theta_offset: f64
+    pub clockwise: bool
+    /// The time in seconds of one turn; tick labels are times.
+    pub duration: f64
+}
+
+/// The plot corner a legend sits in.
+@derive(Copy, Eq, Show)
+pub enum LegendCorner {
+    UpperRight
+    UpperLeft
+    LowerLeft
+    LowerRight
+}
+
+/// An outline that sets a plot off from what lies below it.
+@derive(Copy, Eq)
+pub struct Highlight {
+    pub color: Color
+    /// The width of the whole stroke under the line, in points.
+    pub linewidth: f64 = 2.0
+}
+
+/// How a line looks.
+pub struct LineOptions {
+    /// The next colour of the cycle when `.None`.
+    pub color: Option<Color> = .None
+    pub linewidth: f64 = 1.5
+    /// The name in legends.
+    pub label: Option<str> = .None
+    pub highlight: Option<Highlight> = .None
+}
+
+/// Something drawn on axes.
+priv enum Artist {
+    Mesh(Mesh)
+    Wave(Wave)
+    Bars(BarPlot)
+    Line(LinePlot)
+}
+
+/// A grid of coloured cells.
+priv struct Mesh {
+    /// One more than there are columns, in ascending or descending order.
+    x_edges: Vec<f64>
+    y_edges: Vec<f64>
+    values: librosa.Array
+    norm: Norm
+    cmap: Colormap
+}
+
+/// How the time and amplitude of a waveform become axes coordinates.
+priv enum WaveMap {
+    Plain
+    /// Around a fundamental frequency.
+    F0(TransformF0)
+    /// Around a circle: angle `turn * t` and radius `r0 + k * a`.
+    Loop { turn: f64, r0: f64, k: f64 }
+}
+
+priv struct Wave {
+    samples: Vec<f64>
+    envelope: Envelope
+    options: EnvelopeOptions
+    /// Which envelope frames to draw.
+    mask: Option<Vec<bool>>
+    step: StepWhere
+    transpose: bool
+    map: WaveMap
+    look: Look
+}
+
+priv struct BarPlot {
+    bars: WaveBars
+    transpose: bool
+    map: WaveMap
+    look: Look
+}
+
+priv struct LinePlot { xs: Vec<f64>, ys: Vec<f64>, look: Look }
+
+priv struct Look {
+    color: Color
+    /// The colour in legends: that of the background when the plot is inverted.
+    key: Color
+    linewidth: f64
+    label: Option<str>
+    highlight: Option<Highlight>
+}
+
+/// The colour asked for, or the next one of the cycle.
+priv fn figure_color(mut ax: Axes, color: Option<Color>, area: bool) -> Color {
+    if color is .Some(c) { return c }
+    if area {
+        ax.area_colors += 1
+        return Color.cycle(ax.area_colors - 1)
+    }
+    ax.line_colors += 1
+    Color.cycle(ax.line_colors - 1)
+}
+
+/// Draws a line through the points, broken where a coordinate is not finite.
+pub fn Axes.plot(mut ax: Axes, xs: [f64], ys: [f64], options: LineOptions = .{}) fails { librosa.Error } {
+    if xs.len() != ys.len() { fail text_bad("x and y must have same length, but have ${xs.len()} and ${ys.len()}") }
+    let color = figure_color(mut ax, options.color, false)
+    let look = Look { color, key: color, linewidth: options.linewidth, label: options.label.clone(), highlight: options.highlight }
+    ax.artists.push(.Line(LinePlot { xs: xs.to_vec(), ys: ys.to_vec(), look: move look }))
+}
+
+/// A colour scale to the right of the axes.
+pub struct Colorbar {
+    pub label: str = ""
+    pub locator: Locator = .Auto
+    pub formatter: Formatter = .Scalar
+    priv norm: Norm = .Boolean
+    priv cmap: Colormap = .GrayR
+}
+
+/// The first image on the axes.
+priv fn figure_mesh(ax: Axes) -> Option<Mesh> {
+    for a in ax.artists { if a is .Mesh(m) { return .Some(m.clone()) } }
+    .None
+}
+
+/// Shows the colour scale of the image on the axes.
+pub fn Axes.add_colorbar(mut ax: Axes, label: str = "", move locator: Locator = .Auto, move formatter: Formatter = .Scalar) fails { librosa.Error } {
+    let .Some(mesh) = figure_mesh(ax) else { fail text_bad("a colorbar needs an image on the axes") }
+    let bar = Colorbar { label: label.clone(), locator: move locator, formatter: move formatter, norm: mesh.norm, cmap: mesh.cmap.clone() }
+    ax.colorbar = .Some(move bar)
+}
+
+/// A colour scale for decibels, in whole numbers.
+pub fn colorbar_db(mut ax: Axes, label: str = "dB") fails { librosa.Error } { ax.add_colorbar(label, .Auto, .Db)? }
+
+/// A colour scale for phases, with ticks at multiples of π; 9 ticks give multiples of π/4.
+pub fn colorbar_phase(mut ax: Axes, numticks: u64 = 9, label: str = "radians") fails { librosa.Error } {
+    ax.add_colorbar(label, .Even(numticks), .Radians)?
+}
+
+pub struct HighlightOptions {
+    /// Skips the choice between the next two.
+    pub color: Option<Color> = .None
+    pub bright_color: Color = WHITE
+    pub dark_color: Color = BLACK
+    /// Backgrounds at most this bright, from 0 to 1, get the bright colour.
+    pub luminance_threshold: f64 = 0.5
+    pub linewidth: f64 = 2.0
+}
+
+/// An outline that contrasts with what is on the axes: with the colour of the median value of an image, else
+/// with the background. Pass it to `Axes.plot`, `waveshow` or `wavef0`.
+pub fn highlight(ax: Axes, options: HighlightOptions = .{}) -> Highlight {
+    if options.color is .Some(color) { return Highlight { color, linewidth: options.linewidth } }
+    let behind = ax.facecolor
+    if figure_mesh(ax) is .Some(mesh) {
+        let known = [x for x in mesh.values.data if !x.is_nan()]
+        let colors = mesh.cmap.colors()
+        if !known.is_empty() { behind = colors[color_index(mesh.norm.apply(librosa.util.median(known)), colors.len())] }
+    }
+    let color = if behind.luminance() <= options.luminance_threshold { options.bright_color } else { options.dark_color }
+    Highlight { color, linewidth: options.linewidth }
+}
+
+/// A legend above the plots of a figure.
+pub struct FigureLegend {
+    /// The axes whose labelled plots it lists.
+    pub axes: Vec<u64>
+}
+
+/// Puts one legend for the axes numbered `axes`, or all of them, above the figure's plots.
+pub fn legend_for_axes(mut fig: Figure, axes: Option<Vec<u64>> = .None) fails { librosa.Error } {
+    let which = match axes { .Some(list) => list.clone(), .None => [i for i in 0..fig.axes.len()] }
+    if which.is_empty() { fail text_bad("No axes provided for legend aggregation") }
+    for i in which { if i >= fig.axes.len() { fail text_bad("the figure has no axes number $i") } }
+    fig.legend = .Some(FigureLegend { axes: move which })
+}
