@@ -174,6 +174,8 @@ put("scale", librosa.shepard_scale(440, sr=8000, length=1001))
 put("scale_down", librosa.shepard_scale(3000, sr=8000, duration=0.1, n_steps=-7, bins_per_octave=5, tuning=0.2, weighting="C"))
 put("scale_pyth", librosa.shepard_scale(220, sr=8000, length=700, n_steps=9, bins_per_octave=7, intervals="pythagorean"))
 put("scale_ratios", librosa.shepard_scale(220, sr=8000, length=700, n_steps=5, intervals=[1, 1.5, 1.25]))
+for ji in ("ji3", "ji5", "ji7"):
+    put("scale_" + ji, librosa.shepard_scale(220, sr=8000, length=400, n_steps=15, intervals=ji))
 put("risset", librosa.shepard_risset_glissando(440, sr=8000, duration=0.05))
 put("risset_down", librosa.shepard_risset_glissando(440, sr=8000, length=300, n_octaves=-0.5, weighting=None))
 

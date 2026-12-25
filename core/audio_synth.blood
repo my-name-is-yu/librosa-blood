@@ -1,28 +1,9 @@
 namespace librosa
 
-/// Perceptual loudness curves for [[librosa.chirp]] and the Shepard tones.
-@derive(Copy, Eq, Show)
-pub enum ToneWeighting { A, B, C, D, Z }
-
-/// The weight in dB of `frequency`, no lower than -80 except for `.Z`, which is flat.
-priv fn audio_synth_weight(frequency: f64, kind: ToneWeighting) -> f64 {
-    let f = frequency * frequency
-    let top = 2.0 * (12194.217f64).log10()
-    let db = match kind {
-        .Z => return 0.0
-        .A => 2.0 + 20.0 * (top + 2.0 * f.log10() - audio_synth_pole(f, 12194.217) - audio_synth_pole(f, 20.598997) - 0.5 * audio_synth_pole(f, 107.65265) - 0.5 * audio_synth_pole(f, 737.86223))
-        .B => 0.17 + 20.0 * (top + 1.5 * f.log10() - audio_synth_pole(f, 12194.217) - audio_synth_pole(f, 20.598997) - 0.5 * audio_synth_pole(f, 158.48932))
-        .C => 0.062 + 20.0 * (top + f.log10() - audio_synth_pole(f, 12194.217) - audio_synth_pole(f, 20.598997))
-        .D => 20.0 * (0.5 * f.log10() - 2.0 * (0.0083046305f64).log10() + 0.5 * (audio_synth_pair(f, 1018.7, 1039.6) - audio_synth_pair(f, 3136.5, 3424.0) - audio_synth_pole(f, 282.7) - audio_synth_pole(f, 1160.0)))
-    }
-    if db > -80.0 { db } else { -80.0 }
+/// The amplitude that `kind` gives a tone of `frequency` Hz.
+priv fn audio_synth_gain(frequency: f64, kind: Weighting) -> f64 {
+    (10.0f64).pow(frequency_weighting(frequency, FrequencyWeightingOptions { kind }) / 20.0)
 }
-
-/// `log10(f2 + c^2)`.
-priv fn audio_synth_pole(f2: f64, c: f64) -> f64 { (f2 + c * c).log10() }
-
-/// `log10((a^2 - f2)^2 + b^2 f2)`.
-priv fn audio_synth_pair(f2: f64, a: f64, b: f64) -> f64 { ((a * a - f2) * (a * a - f2) + b * b * f2).log10() }
 
 /// The number of samples `length` or else `duration` asks for.
 priv fn audio_synth_len(length: Option<u64>, duration: Option<f64>, sr: f64) -> u64 fails { Error } {
@@ -142,7 +123,7 @@ pub struct ChirpOptions {
     /// Phase offset in radians, by default `-pi / 2`.
     pub phi: Option<f64> = .None
     /// Shape the amplitude by a loudness curve, silencing anything below 30 Hz.
-    pub weighting: Option<ToneWeighting> = .None
+    pub weighting: Option<Weighting> = .None
 }
 
 /// A sine sweep from `fmin` to `fmax` Hz, silent where it passes the Nyquist frequency.
@@ -174,7 +155,7 @@ pub fn chirp(options: ChirpOptions) -> Array fails { Error } {
         let x = (std.f64.TAU * cycles + phi).cos()
         if limited {
             let f = if options.linear { f0 + (f1 - f0) * (t / duration) } else { f0 * (f1 / f0).pow(t / duration) }
-            if options.weighting is .Some(w) { x *= if f < 30.0 { 0.0 } else { (10.0f64).pow(audio_synth_weight(f, w) / 20.0) } }
+            if options.weighting is .Some(w) { x *= if f < 30.0 { 0.0 } else { audio_synth_gain(f, w) } }
             if f >= nyquist { x = 0.0 }
         }
         y.push(x)
@@ -190,7 +171,7 @@ pub struct ShepardToneOptions {
     /// Seconds to make.
     pub duration: Option<f64> = .None
     /// The loudness curve that weights the octaves; `.None` leaves them equal.
-    pub weighting: Option<ToneWeighting> = .Some(.A)
+    pub weighting: Option<Weighting> = .Some(.A)
     /// Fade each octave in and out as [[librosa.tone]] does.
     pub taper: bool = false
 }
@@ -214,20 +195,11 @@ pub fn shepard_tone(frequency: f64, options: ShepardToneOptions) -> Array fails 
     let (first, last) = audio_synth_octaves(frequency, frequency, options.sr)
     for k in first..last + 1 {
         let f = frequency * k.to_f64().exp2()
-        let gain = if options.weighting is .Some(w) { (10.0f64).pow(audio_synth_weight(f, w) / 20.0) } else { 1.0 }
+        let gain = if options.weighting is .Some(w) { audio_synth_gain(f, w) } else { 1.0 }
         let part = tone(f, .{ sr: options.sr, length: .Some(n), taper: options.taper })?
         for i in 0..n { out[i] += gain * part.data[i] }
     }
     Array.from_vec(move out)
-}
-
-/// The notes of [[librosa.shepard_scale]].
-pub enum ShepardIntervals {
-    Equal
-    Pythagorean
-    /// Frequency ratios within one octave. Python's just intonations `ji3`, `ji5` and `ji7`
-    /// are the ratios that `plimit_intervals` gives.
-    Ratios { ratios: Vec<f64> }
 }
 
 pub struct ShepardScaleOptions {
@@ -236,33 +208,14 @@ pub struct ShepardScaleOptions {
     pub length: Option<u64> = .None
     /// Seconds to make in all.
     pub duration: Option<f64> = .None
-    pub intervals: ShepardIntervals = .Equal
+    pub intervals: IntervalSet = .Equal
     /// Notes to play; negative for a descending scale.
     pub n_steps: i64 = 12
     /// Notes per octave; the number of ratios wins when `intervals` lists them.
     pub bins_per_octave: u64 = 12
     /// Offset in fractions of a bin, for `.Equal` only.
     pub tuning: f64 = 0.0
-    pub weighting: Option<ToneWeighting> = .Some(.A)
-}
-
-/// `n` ascending ratios to a base frequency.
-priv fn audio_synth_ratios(n: u64, options: ShepardScaleOptions) -> Vec<f64> fails { Error } {
-    let bins = options.bins_per_octave
-    let octave: Vec<f64> = match options.intervals {
-        .Equal => [((options.tuning + i.to_f64()) / bins.to_f64()).exp2() for i in 0..bins]
-        .Pythagorean => {
-            let r = [(i.to_f64() * (3.0f64).log2()).fract().exp2() for i in 0..bins]
-            r.sort()
-            r
-        }
-        .Ratios(ratios) => ratios.clone()
-    }
-    if octave.is_empty() { fail .Parameter { message: "a scale needs at least one interval per octave" } }
-    let m = octave.len()
-    let out = [(i / m).to_f64().exp2() * octave[i % m] for i in 0..n]
-    out.sort()
-    out
+    pub weighting: Option<Weighting> = .Some(.A)
 }
 
 /// A scale of Shepard tones of equal length starting at `frequency`. With negative `n_steps` it
@@ -272,7 +225,9 @@ pub fn shepard_scale(frequency: f64, options: ShepardScaleOptions) -> Array fail
     let n = audio_synth_len(options.length, options.duration, options.sr)?
     if options.n_steps == 0 { fail .Parameter { message: "n_steps must be non-zero" } }
     let steps = options.n_steps.abs().to_u64()
-    let ratios = audio_synth_ratios(steps, options)?
+    let ratios = interval_frequencies(
+        steps, 1.0, options.intervals, IntervalOptions { bins_per_octave: options.bins_per_octave, tuning: options.tuning },
+    )?
     let base = frequency
     if options.n_steps < 0 {
         base = frequency / ratios[steps - 1]
@@ -304,7 +259,7 @@ pub struct ShepardRissetOptions {
     pub length: Option<u64> = .None
     /// Seconds to make.
     pub duration: Option<f64> = .None
-    pub weighting: Option<ToneWeighting> = .Some(.A)
+    pub weighting: Option<Weighting> = .Some(.A)
 }
 
 /// Octave-spaced sweeps that together seem to rise or fall without end.
