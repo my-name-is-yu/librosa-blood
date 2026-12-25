@@ -32,12 +32,26 @@ pub fn qr(a: librosa.Array) -> (librosa.Array, librosa.Array) fails { librosa.Er
     for j in 0..n {
         for i in 0..std.num.min(j + 1, k) { r.data[i * n + j] = w.data[j * m + i] }
     }
+    (form_qt(w.data, m, taus).transpose(), move r)
+}
+
+/// The transpose of `qr(a.T).0`: orthonormal rows spanning those of `a`, which has no more rows than columns.
+priv fn orthonormal_rows(move a: librosa.Array) -> librosa.Array {
+    let (n, m) = (a.shape[0], a.shape[1])
+    let taus: Vec<f64> = []
+    for i in 0..n { taus.push(qr_step(mut a.data, m, n, i)) }
+    form_qt(a.data, m, taus)
+}
+
+/// The leading rows of the transposed orthogonal factor, one for each reflector that `qr_step` left in `w`.
+priv fn form_qt(w: [f64], m: u64, taus: [f64]) -> librosa.Array {
+    let k = taus.len()
     let qt = librosa.Array.zeros([k, m])
     for i in 0..k {
         qt.data[i * m + i] = 1.0
-        apply_q(w.data, m, taus, mut qt.data.items.slice_mut(i * m, (i + 1) * m))
+        apply_q(w, m, taus, mut qt.data.items.slice_mut(i * m, (i + 1) * m))
     }
-    (qt.transpose(), move r)
+    qt
 }
 
 /// Step `k` of a Householder QR of the matrix whose `n` columns of length `m` are the rows of `w`.

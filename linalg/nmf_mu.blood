@@ -13,10 +13,8 @@ priv fn mu_beta(loss: BetaLoss) -> f64 {
     }
 }
 
-/// Parts of an update that stay the same while the other factor does.
-priv struct MuTerms { numerator: Vec<f64>, gram: Vec<f64> }
-
-/// Alternates multiplicative updates of `w` and, when `update_h` is set, of `ht`. Returns the number of iterations.
+/// Alternates multiplicative updates of `w` and, when `update_h` is set, of `ht`, for any divergence but the Frobenius
+/// norm. Returns the number of iterations.
 priv fn multiplicative_updates(
     x: librosa.Array, mut w: librosa.Array, mut ht: librosa.Array, o: NmfOptions, update_h: bool
 ) -> u64 {
@@ -25,16 +23,13 @@ priv fn multiplicative_updates(
     let xt = if update_h { x.transpose() } else { librosa.Array.zeros([0]) }
     let start = beta_divergence(x, w, ht, beta)
     let previous = start
-    let terms = MuTerms { numerator: [], gram: [] }
     let alpha_h = o.alpha_h ?? o.alpha_w
     for it in 1..=o.max_iter {
-        mu_update(x, mut w, ht, beta, n * o.alpha_w, o.l1_ratio, mut terms)
+        mu_update(x, mut w, ht, beta, n * o.alpha_w, o.l1_ratio)
         if beta < 1.0 { mu_clear(mut w.data) }
         if update_h {
-            let other = MuTerms { numerator: [], gram: [] }
-            mu_update(xt, mut ht, w, beta, m * alpha_h, o.l1_ratio, mut other)
+            mu_update(xt, mut ht, w, beta, m * alpha_h, o.l1_ratio)
             if beta <= 1.0 { mu_clear(mut ht.data) }
-            terms = MuTerms { numerator: [], gram: [] }
         }
         if o.tol > 0.0 && it % 10 == 0 {
             let error = beta_divergence(x, w, ht, beta)
@@ -49,41 +44,31 @@ priv fn mu_clear(mut xs: [f64]) { for v in mut xs { if v < std.f64.EPSILON { v =
 
 /// One multiplicative update of `w` towards `x = w @ ht.T`.
 priv fn mu_update(
-    x: librosa.Array, mut w: librosa.Array, ht: librosa.Array, beta: f64, penalty: f64, l1_ratio: f64, mut terms: MuTerms
+    x: librosa.Array, mut w: librosa.Array, ht: librosa.Array, beta: f64, penalty: f64, l1_ratio: f64
 ) {
     let (rows, k, cols) = (w.shape[0], w.shape[1], ht.shape[0])
     let below = Vec.filled<f64>(rows * k, 0.0)
-    if beta == 2.0 {
-        if terms.gram.is_empty() {
-            terms.gram = Vec.filled<f64>(k * k, 0.0)
-            gemm(k, k, cols, ht.data, 1, k, ht.data, mut terms.gram)
-            terms.numerator = Vec.filled<f64>(rows * k, 0.0)
-            gemm(rows, k, cols, x.data, cols, 1, ht.data, mut terms.numerator)
-        }
-        gemm(rows, k, k, w.data, k, 1, terms.gram, mut below)
+    let fit = mu_product(w, ht)
+    let ratio: Vec<f64> = Vec.with_capacity(fit.len())
+    for i in 0..fit.len() {
+        let p = if beta < 2.0 { MU_FLOOR.maximum(fit[i]) } else { fit[i] }
+        ratio.push(x.data[i] * (if beta == 1.0 { 1.0 / p } else if beta == 0.0 { 1.0 / (p * p) } else { p.pow(beta - 2.0) }))
+    }
+    let numerator = Vec.filled<f64>(rows * k, 0.0)
+    gemm(rows, k, cols, ratio, cols, 1, ht.data, mut numerator)
+    if beta == 1.0 {
+        for j in 0..cols { axpy(1.0, ht.data.view_of()[j * k..(j + 1) * k], mut below.slice_mut(0, k)) }
+        for i in k..below.len() { below[i] = below[i - k] }
     } else {
-        let fit = mu_product(w, ht)
-        let ratio: Vec<f64> = Vec.with_capacity(fit.len())
-        for i in 0..fit.len() {
-            let p = if beta < 2.0 { MU_FLOOR.maximum(fit[i]) } else { fit[i] }
-            ratio.push(x.data[i] * (if beta == 1.0 { 1.0 / p } else if beta == 0.0 { 1.0 / (p * p) } else { p.pow(beta - 2.0) }))
-        }
-        terms.numerator = Vec.filled<f64>(rows * k, 0.0)
-        gemm(rows, k, cols, ratio, cols, 1, ht.data, mut terms.numerator)
-        if beta == 1.0 {
-            for j in 0..cols { axpy(1.0, ht.data.view_of()[j * k..(j + 1) * k], mut below.slice_mut(0, k)) }
-            for i in k..below.len() { below[i] = below[i - k] }
-        } else {
-            for p in mut fit { p = (if beta < 1.0 { MU_FLOOR.maximum(p) } else { p }).pow(beta - 1.0) }
-            gemm(rows, k, cols, fit, cols, 1, ht.data, mut below)
-        }
+        for p in mut fit { p = (if beta < 1.0 { MU_FLOOR.maximum(p) } else { p }).pow(beta - 1.0) }
+        gemm(rows, k, cols, fit, cols, 1, ht.data, mut below)
     }
     let (l1, l2) = (penalty * l1_ratio, penalty * (1.0 - l1_ratio))
     // The exponent that keeps the loss from rising (Fevotte and Idier, 2011).
     let gamma = if beta < 1.0 { 1.0 / (2.0 - beta) } else if beta > 2.0 { 1.0 / (beta - 1.0) } else { 1.0 }
     for i in 0..rows * k {
         let d = below[i] + l1 + l2 * w.data[i]
-        let step = terms.numerator[i] / (if d == 0.0 { MU_FLOOR } else { d })
+        let step = numerator[i] / (if d == 0.0 { MU_FLOOR } else { d })
         w.data[i] *= if gamma == 1.0 { step } else { step.pow(gamma) }
     }
 }
@@ -96,13 +81,9 @@ priv fn mu_product(w: librosa.Array, ht: librosa.Array) -> Vec<f64> {
     out
 }
 
-/// `sqrt(2 * d)` for the beta-divergence `d` of `x` from `w @ ht.T`: for `beta == 2` the Frobenius norm of the residual.
+/// `sqrt(2 * d)` for the beta-divergence `d` of `x` from `w @ ht.T`.
 priv fn beta_divergence(x: librosa.Array, w: librosa.Array, ht: librosa.Array, beta: f64) -> f64 {
     let fit = mu_product(w, ht)
-    if beta == 2.0 {
-        axpy(-1.0, x.data, mut fit)
-        return dot(fit, fit).sqrt()
-    }
     let acc = 0.0
     for i in 0..fit.len() {
         let (v, raw) = (x.data[i], fit[i])

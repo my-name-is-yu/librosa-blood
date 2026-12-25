@@ -106,12 +106,28 @@ pub fn Array.transpose(a: Array) -> Array {
     let (r, c, b) = (a.rows(), a.cols(), a.batches())
     let out = Array.zeros(swapped_shape(a.shape))
     for k in 0..b {
-        let base = k * r * c
-        for i in 0..r {
-            for j in 0..c { out.data[base + j * r + i] = a.data[base + i * c + j] }
-        }
+        let from = a.data.view_of()[k * r * c..(k + 1) * r * c]
+        transpose_into(from, r, c, mut out.data.slice_mut(k * r * c, (k + 1) * r * c))
     }
     out
+}
+/// Writes the transpose of the `r x c` matrix `a`, a tile at a time, so that few rows of the result are in use at once.
+priv fn transpose_into<T: std.Copy>(a: [T], r: u64, c: u64, mut out: [T]) {
+    let tile: u64 = 16
+    let top: u64 = 0
+    while top < r {
+        let end = std.num.min(top + tile, r)
+        let left: u64 = 0
+        while left < c {
+            let right = std.num.min(left + tile, c)
+            for i in top..end {
+                let row = a[i * c + left..i * c + right]
+                for j in 0..row.len() { out[(left + j) * r + i] = row[j] }
+            }
+            left = right
+        }
+        top = end
+    }
 }
 pub fn Array.map(a: Array, f: f64 -> f64 from { f }) -> Array {
     Array { shape: a.shape.clone(), data: [f(x) for x in a.data] }
@@ -165,10 +181,8 @@ pub fn CArray.transpose(a: CArray) -> CArray {
     let (r, c, b) = (a.rows(), a.cols(), a.batches())
     let out = CArray.zeros(swapped_shape(a.shape))
     for k in 0..b {
-        let base = k * r * c
-        for i in 0..r {
-            for j in 0..c { out.data[base + j * r + i] = a.data[base + i * c + j] }
-        }
+        let from = a.data.view_of()[k * r * c..(k + 1) * r * c]
+        transpose_into(from, r, c, mut out.data.slice_mut(k * r * c, (k + 1) * r * c))
     }
     out
 }

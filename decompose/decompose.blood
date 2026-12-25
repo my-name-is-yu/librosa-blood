@@ -96,7 +96,7 @@ priv fn problem(s: librosa.Array, o: DecomposeOptions) -> Problem fails { libros
     if d > 2 && o.sort { fail bad("Parameter sort=true is unsupported for input with more than two dimensions") }
     let lead = s.shape.view_of()[..d - 1].to_vec()
     let n_features = librosa.shape_size(lead)
-    let x = s.clone().reshape([n_features, s.cols()]).transpose()
+    let x = if d == 2 { s.transpose() } else { s.clone().reshape([n_features, s.cols()]).transpose() }
     let .Some(c) = o.components else {
         return Problem { x: move x, lead: move lead, n_components: o.n_components ?? n_features, basis: .None }
     }

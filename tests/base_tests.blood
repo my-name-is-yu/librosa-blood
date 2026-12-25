@@ -62,3 +62,31 @@ test "diff reports mismatches and NaN" {
     assert librosa.testkit.diff(a, b) != ""
     assert librosa.testkit.diff(b, a) != ""
 }
+
+test "Array.min, Array.max and Array.transpose match plain loops" {
+    let odd = [0.0f64, -0.0, 5e-324, -5e-324, 1.5, -2.5, 1e308]
+    for n in 0..21u64 {
+        let a = librosa.Array.from_vec([odd[i * 5 % 7] * (i + 1).to_f64() for i in 0..n])
+        let (low, high) = (std.f64.INFINITY, 0.0 - std.f64.INFINITY)
+        for v in a.data {
+            if v < low { low = v }
+            if v > high { high = v }
+        }
+        assert a.min() == low && a.max() == high
+        for i in 0..n {
+            let b = a.clone()
+            b.data[i] = std.f64.INFINITY
+            assert b.max() == std.f64.INFINITY
+            b.data[i] = 0.0 - std.f64.INFINITY
+            assert b.min() == 0.0 - std.f64.INFINITY
+            b.data[i] = std.f64.NAN
+            assert b.min().is_nan() && b.max().is_nan()
+        }
+    }
+    for (r, c) in [(0u64, 3u64), (1, 40), (16, 16), (17, 33), (40, 15)] {
+        let a = librosa.Array.new([2, r, c], [i.to_f64() for i in 0..2 * r * c])
+        let t = a.transpose()
+        assert t.shape == [2, c, r]
+        for b in 0..2 { for i in 0..r { for j in 0..c { assert t.data[(b * c + j) * r + i] == a.data[(b * r + i) * c + j] } } }
+    }
+}

@@ -1,0 +1,135 @@
+// Kernel: gram_rows uses 4-lane SIMD to take up to twelve inner products of rows at once.
+// Reference: tests/linalg_tests.blood#ref_product
+// Test: tests/linalg_tests.blood#products match plain loops for every remainder of the tile sizes
+namespace librosa.linalg
+
+/// Elements of a row that `gram_rows` goes through at a time, so that seven such pieces fit the first-level cache.
+priv const GRAM_SPAN: u64 = 544
+
+/// The inner products of all pairs of the `k` rows of `a`, `n` long, as a symmetric `k x k` matrix.
+priv fn gram_rows(k: u64, n: u64, a: [f64], mut out: [f64]) {
+    for v in mut out { v = 0.0 }
+    let part = (even_part(n, GRAM_SPAN) + 3) / 4 * 4
+    let from: u64 = 0
+    while from < n {
+        let size = std.num.min(part, n - from)
+        let i: u64 = 0
+        while i < k {
+            let four = i + 4 <= k
+            let end = if four { i + 4 } else { i + 1 }
+            let t: u64 = 0
+            // Only what is needed on and above the diagonal; some tiles reach below it.
+            while t < end {
+                let left = k - t
+                let (p, q) = (t * n + from, i * n + from)
+                if !four || left < 2 {
+                    for r in i..end { out[t * k + r] += dot(a[p..p + size], a[r * n + from..r * n + from + size]) }
+                    t += 1
+                    continue
+                }
+                let (x0, x1) = (a[q..q + size], a[q + n..q + n + size])
+                let (x2, x3) = (a[q + 2 * n..q + 2 * n + size], a[q + 3 * n..q + 3 * n + size])
+                let (a0, a1) = (a[p..p + size], a[p + n..p + n + size])
+                // Four rows make two pairs, not three and a single one.
+                if left == 2 || left == 4 {
+                    dots_tile2(a0, a1, x0, x1, x2, x3, mut out, t * k + i, k)
+                    t += 2
+                } else {
+                    dots_tile3(a0, a1, a[p + 2 * n..p + 2 * n + size], x0, x1, x2, x3, mut out, t * k + i, k)
+                    t += 3
+                }
+            }
+            i = end
+        }
+        from += size
+    }
+    for i in 0..k { for j in 0..i { out[i * k + j] = out[j * k + i] } }
+}
+
+/// `out[r * ld + i] += dot(a_r, x_i)`, counting from `at`.
+priv fn dots_tile3(
+    a0: [f64], a1: [f64], a2: [f64], x0: [f64], x1: [f64], x2: [f64], x3: [f64], mut out: [f64], at: u64, ld: u64
+) {
+    let n = a0.len()
+    assert a1.len() == n && a2.len() == n && x0.len() == n && x1.len() == n && x2.len() == n && x3.len() == n
+    let zero = std.simd.f64x4.splat(0.0)
+    let (r0, r1, r2, r3) = (zero, zero, zero, zero)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let (t0, t1, t2, t3) = (zero, zero, zero, zero)
+    let j: u64 = 0
+    while j + 4 <= n {
+        let u = std.simd.f64x4.load_slice(a0, j)
+        let v = std.simd.f64x4.load_slice(a1, j)
+        let w = std.simd.f64x4.load_slice(a2, j)
+        let x = std.simd.f64x4.load_slice(x0, j)
+        r0 = std.simd.f64x4.fma(u, x, r0)
+        s0 = std.simd.f64x4.fma(v, x, s0)
+        t0 = std.simd.f64x4.fma(w, x, t0)
+        x = std.simd.f64x4.load_slice(x1, j)
+        r1 = std.simd.f64x4.fma(u, x, r1)
+        s1 = std.simd.f64x4.fma(v, x, s1)
+        t1 = std.simd.f64x4.fma(w, x, t1)
+        x = std.simd.f64x4.load_slice(x2, j)
+        r2 = std.simd.f64x4.fma(u, x, r2)
+        s2 = std.simd.f64x4.fma(v, x, s2)
+        t2 = std.simd.f64x4.fma(w, x, t2)
+        x = std.simd.f64x4.load_slice(x3, j)
+        r3 = std.simd.f64x4.fma(u, x, r3)
+        s3 = std.simd.f64x4.fma(v, x, s3)
+        t3 = std.simd.f64x4.fma(w, x, t3)
+        j += 4
+    }
+    dots_store(r0, r1, r2, r3, a0, x0, x1, x2, x3, j, mut out, at)
+    dots_store(s0, s1, s2, s3, a1, x0, x1, x2, x3, j, mut out, at + ld)
+    dots_store(t0, t1, t2, t3, a2, x0, x1, x2, x3, j, mut out, at + 2 * ld)
+}
+
+/// `dots_tile3` for two rows.
+priv fn dots_tile2(
+    a0: [f64], a1: [f64], x0: [f64], x1: [f64], x2: [f64], x3: [f64], mut out: [f64], at: u64, ld: u64
+) {
+    let n = a0.len()
+    assert a1.len() == n && x0.len() == n && x1.len() == n && x2.len() == n && x3.len() == n
+    let zero = std.simd.f64x4.splat(0.0)
+    let (r0, r1, r2, r3) = (zero, zero, zero, zero)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let j: u64 = 0
+    while j + 4 <= n {
+        let u = std.simd.f64x4.load_slice(a0, j)
+        let v = std.simd.f64x4.load_slice(a1, j)
+        let x = std.simd.f64x4.load_slice(x0, j)
+        r0 = std.simd.f64x4.fma(u, x, r0)
+        s0 = std.simd.f64x4.fma(v, x, s0)
+        x = std.simd.f64x4.load_slice(x1, j)
+        r1 = std.simd.f64x4.fma(u, x, r1)
+        s1 = std.simd.f64x4.fma(v, x, s1)
+        x = std.simd.f64x4.load_slice(x2, j)
+        r2 = std.simd.f64x4.fma(u, x, r2)
+        s2 = std.simd.f64x4.fma(v, x, s2)
+        x = std.simd.f64x4.load_slice(x3, j)
+        r3 = std.simd.f64x4.fma(u, x, r3)
+        s3 = std.simd.f64x4.fma(v, x, s3)
+        j += 4
+    }
+    dots_store(r0, r1, r2, r3, a0, x0, x1, x2, x3, j, mut out, at)
+    dots_store(s0, s1, s2, s3, a1, x0, x1, x2, x3, j, mut out, at + ld)
+}
+
+/// Adds four dot products to `out` at `at`: the sums of the lanes of `s0..s3`, and the elements from `j` on.
+@inline
+priv fn dots_store(
+    s0: simd<f64, 4>, s1: simd<f64, 4>, s2: simd<f64, 4>, s3: simd<f64, 4>,
+    a: [f64], x0: [f64], x1: [f64], x2: [f64], x3: [f64], j: u64, mut out: [f64], at: u64
+) {
+    let sums = [
+        std.simd.f64x4.reduce_add(s0), std.simd.f64x4.reduce_add(s1)
+        std.simd.f64x4.reduce_add(s2), std.simd.f64x4.reduce_add(s3)
+    ]
+    for r in j..a.len() {
+        sums[0] += a[r] * x0[r]
+        sums[1] += a[r] * x1[r]
+        sums[2] += a[r] * x2[r]
+        sums[3] += a[r] * x3[r]
+    }
+    for r in 0..4 { out[at + r] += sums[r] }
+}

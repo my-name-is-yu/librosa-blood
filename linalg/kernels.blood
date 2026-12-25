@@ -101,7 +101,7 @@ priv fn rotate(mut a: [f64], p: u64, q: u64, n: u64, c: f64, s: f64) {
 priv fn gemm(m: u64, n: u64, k: u64, a: [f64], row: u64, col: u64, b: [f64], mut c: [f64]) {
     // Packing pays off for larger products, unless many zeros can be skipped.
     if m >= 4 && n >= 8 && k >= 4 && m * n * k >= 8192 && mostly_nonzero(a) && all_finite(b) {
-        gemm_dense(m, n, k, a, row, col, b, mut c)
+        gemm_panels(m, a, row, col, pack_panels(k, n, b, n, 1), mut c)
         return
     }
     let block: u64 = 64
@@ -147,116 +147,190 @@ priv fn mostly_nonzero(a: [f64]) -> bool {
 /// The tile of `c` that `gemm_tile` updates at a time.
 priv const TILE_ROWS: u64 = 4
 priv const TILE_COLS: u64 = 12
+/// Steps of `gemm_tile` that are checked together.
+priv const TILE_STEPS: u64 = 8
 /// Rows of `b` packed at a time, so that a panel of it stays in the first-level cache.
-priv const TILE_DEPTH: u64 = 256
+priv const TILE_DEPTH: u64 = 264
+/// Pieces of `TILE_DEPTH` whose results are collected before they go to `c`.
+priv const TILE_PARTS: u64 = 5
 /// Rows of `a` packed at a time, for the second-level cache.
 priv const TILE_BLOCK: u64 = 96
 
-/// `gemm` through packed copies of both factors. Does not skip zeros.
-priv fn gemm_dense(m: u64, n: u64, k: u64, a: [f64], row: u64, col: u64, b: [f64], mut c: [f64]) {
-    let panels = (n + TILE_COLS - 1) / TILE_COLS
-    let most = std.num.min(k, TILE_DEPTH)
-    let bp = Vec.filled<f64>(panels * TILE_COLS * most, 0.0)
-    let ap = Vec.filled<f64>(TILE_BLOCK * most, 0.0)
-    let from: u64 = 0
-    while from < k {
-        let depth = std.num.min(TILE_DEPTH, k - from)
-        for q in 0..panels {
-            let left = q * TILE_COLS
-            let wide = std.num.min(TILE_COLS, n - left)
-            let to = bp.slice_mut(left * depth, (left + TILE_COLS) * depth)
-            for p in 0..depth {
-                let src = b[(from + p) * n + left..(from + p) * n + left + wide]
-                let at = p * TILE_COLS
-                if wide == TILE_COLS {
-                    for j in 0..3u64 { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(src, 4 * j), mut to, at + 4 * j) }
+/// `b` in panels of `TILE_COLS` columns, the last one padded with zeros. A matrix that is multiplied more than once
+/// needs packing only once.
+priv struct Panels {
+    rows: u64
+    cols: u64
+    /// Panels hold this many rows; those of the first `depth` rows come first, then those of the next.
+    depth: u64
+    data: Vec<f64>
+}
+
+/// Splits `n` evenly into parts of at most `most`, and returns their size.
+priv fn even_part(n: u64, most: u64) -> u64 {
+    let parts = std.num.max((n + most - 1) / most, 1)
+    std.num.max((n + parts - 1) / parts, 1)
+}
+
+/// The `rows x cols` matrix whose element `(i, j)` is at `i * row + j * col` of `b`.
+priv fn pack_panels(rows: u64, cols: u64, b: [f64], row: u64, col: u64) -> Panels {
+    let data = Vec.filled<f64>(rows * ((cols + TILE_COLS - 1) / TILE_COLS * TILE_COLS), 0.0)
+    let depth = even_part(rows, TILE_DEPTH)
+    let (to, top): (u64, u64) = (0, 0)
+    while top < rows {
+        let end = std.num.min(top + depth, rows)
+        let left: u64 = 0
+        while left < cols {
+            let wide = std.num.min(TILE_COLS, cols - left)
+            for i in top..end {
+                let at = i * row + left * col
+                if col == 1 && wide == TILE_COLS {
+                    for j in 0..3u64 { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, at + 4 * j), mut data, to + 4 * j) }
                 } else {
-                    for j in 0..TILE_COLS { to[at + j] = if j < wide { src[j] } else { 0.0 } }
+                    for j in 0..wide { data[to + j] = b[at + j * col] }
                 }
+                to += TILE_COLS
+            }
+            left += TILE_COLS
+        }
+        top = end
+    }
+    Panels { rows, cols, depth, data: move data }
+}
+
+/// Copies `high` rows of `depth` elements into strips of `TILE_ROWS`, the last one padded with zeros. Element `(i, p)` is
+/// at `i * row + p * col` of `a`.
+priv fn pack_strips(high: u64, depth: u64, a: [f64], row: u64, col: u64, mut to: [f64]) {
+    let i: u64 = 0
+    while i < high {
+        let base = i * depth
+        if row == 1 && i + TILE_ROWS <= high {
+            for p in 0..depth { std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a, i + p * col), mut to, base + p * TILE_ROWS) }
+        } else if col == 1 && i + TILE_ROWS <= high {
+            let at = i * row
+            let (r0, r1) = (a[at..at + depth], a[at + row..at + row + depth])
+            let (r2, r3) = (a[at + 2 * row..at + 2 * row + depth], a[at + 3 * row..at + 3 * row + depth])
+            for p in 0..depth {
+                let four = std.simd.f64x4.from_array([r0[p], r1[p], r2[p], r3[p]])
+                std.simd.f64x4.store_slice(four, mut to, base + p * TILE_ROWS)
+            }
+        } else {
+            for r in 0..TILE_ROWS {
+                for p in 0..depth { to[base + p * TILE_ROWS + r] = if i + r < high { a[(i + r) * row + p * col] } else { 0.0 } }
             }
         }
+        i += TILE_ROWS
+    }
+}
+
+/// `c += op(a) * b` for the `m x b.rows` matrix `op(a)` with element `(i, p)` at `i * row + p * col` of `a`.
+priv fn gemm_panels(m: u64, a: [f64], row: u64, col: u64, b: Panels, mut c: [f64]) {
+    let n = b.cols
+    let panels = (n + TILE_COLS - 1) / TILE_COLS
+    let deep = std.num.min(b.depth * TILE_PARTS, b.rows)
+    let strips = Vec.filled<f64>((std.num.min(TILE_BLOCK, m) + TILE_ROWS - 1) / TILE_ROWS * TILE_ROWS * deep, 0.0)
+    // One panel of the result. Its rows in `c` are far apart, so `c` is only touched when the panel is complete.
+    let sums = Vec.filled<f64>((TILE_BLOCK + TILE_ROWS) * TILE_COLS, 0.0)
+    let from: u64 = 0
+    while from < b.rows {
+        let to = std.num.min(from + deep, b.rows)
         let top: u64 = 0
         while top < m {
             let high = std.num.min(TILE_BLOCK, m - top)
-            let strips = (high + TILE_ROWS - 1) / TILE_ROWS
-            for s in 0..strips {
-                let to = ap.slice_mut(s * TILE_ROWS * depth, (s + 1) * TILE_ROWS * depth)
-                let i = top + s * TILE_ROWS
-                if row == 1 && i + TILE_ROWS <= m {
-                    for p in 0..depth {
-                        let four = std.simd.f64x4.load_slice(a, i + (from + p) * col)
-                        std.simd.f64x4.store_slice(four, mut to, p * TILE_ROWS)
-                    }
-                    continue
-                }
-                if col == 1 && i + TILE_ROWS <= m {
-                    let at = i * row + from
-                    let (r0, r1) = (a[at..at + depth], a[at + row..at + row + depth])
-                    let (r2, r3) = (a[at + 2 * row..at + 2 * row + depth], a[at + 3 * row..at + 3 * row + depth])
-                    for p in 0..depth {
-                        let four = std.simd.f64x4.from_array([r0[p], r1[p], r2[p], r3[p]])
-                        std.simd.f64x4.store_slice(four, mut to, p * TILE_ROWS)
-                    }
-                    continue
-                }
-                for r in 0..TILE_ROWS {
-                    for p in 0..depth { to[p * TILE_ROWS + r] = if i + r < m { a[(i + r) * row + (from + p) * col] } else { 0.0 } }
-                }
+            let full = (high + TILE_ROWS - 1) / TILE_ROWS * TILE_ROWS
+            let part = from
+            while part < to {
+                let depth = std.num.min(b.depth, to - part)
+                let piece = strips.slice_mut((part - from) * full, (part - from + depth) * full)
+                pack_strips(high, depth, a[top * row + part * col..], row, col, mut piece)
+                part += depth
             }
             for q in 0..panels {
+                for v in mut sums { v = 0.0 }
+                part = from
+                while part < to {
+                    let depth = std.num.min(b.depth, to - part)
+                    let at = (part * panels + q * depth) * TILE_COLS
+                    let pb = b.data.view_of()[at..at + depth * TILE_COLS]
+                    let pa = strips.view_of()[(part - from) * full..(part - from + depth) * full]
+                    // With few rows the reads would cost more than the waiting.
+                    if full >= 24 { warm(pb) }
+                    let i: u64 = 0
+                    while i < full {
+                        gemm_tile(depth, pa[i * depth..(i + TILE_ROWS) * depth], pb, mut sums, i * TILE_COLS)
+                        i += TILE_ROWS
+                    }
+                    part += depth
+                }
                 let left = q * TILE_COLS
-                let pb = bp.view_of()[left * depth..(left + TILE_COLS) * depth]
-                for s in 0..strips {
-                    let pa = ap.view_of()[s * TILE_ROWS * depth..(s + 1) * TILE_ROWS * depth]
-                    let at = top + s * TILE_ROWS
-                    gemm_tile(depth, pa, pb, mut c, at * n + left, n, std.num.min(TILE_ROWS, m - at), std.num.min(TILE_COLS, n - left))
+                let wide = std.num.min(TILE_COLS, n - left)
+                for i in 0..high {
+                    axpy(1.0, sums.view_of()[i * TILE_COLS..i * TILE_COLS + wide], mut c[(top + i) * n + left..(top + i) * n + left + wide])
                 }
             }
             top += high
         }
-        from += depth
+        from = to
     }
 }
 
-/// Adds the product of packed strips to the `rows x cols` elements of `c` from `at` on, whose rows are `n` apart.
-priv fn gemm_tile(depth: u64, pa: [f64], pb: [f64], mut c: [f64], at: u64, n: u64, rows: u64, cols: u64) {
+/// Reads one element per cache line, in four places at once. Bringing a panel in like this takes much less time than
+/// letting the first tile wait for it line by line.
+priv fn warm(xs: [f64]) {
+    let quarter = xs.len() / 4
+    let (x0, x1) = (xs[..quarter], xs[quarter..2 * quarter])
+    let (x2, x3) = (xs[2 * quarter..3 * quarter], xs[3 * quarter..4 * quarter])
+    let (s0, s1, s2, s3): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let i: u64 = 0
+    while i < quarter {
+        s0 += x0[i]
+        s1 += x1[i]
+        s2 += x2[i]
+        s3 += x3[i]
+        i += 8
+    }
+    let _ = (s0 + s1 + s2 + s3).black_box()
+}
+
+/// Adds the product of two packed pieces to the `TILE_ROWS x TILE_COLS` elements of `c` from `at` on.
+priv fn gemm_tile(depth: u64, pa: [f64], pb: [f64], mut c: [f64], at: u64) {
     let zero = std.simd.f64x4.splat(0.0)
     let (a0, a1, a2, b0, b1, b2) = (zero, zero, zero, zero, zero, zero)
     let (c0, c1, c2, d0, d1, d2) = (zero, zero, zero, zero, zero, zero)
-    for p in 0..depth {
-        // Slices of known length need one bounds check each.
-        let (u, v) = (pa[p * 4..p * 4 + 4], pb[p * 12..p * 12 + 12])
-        let x = std.simd.f64x4.load_slice(v, 0)
-        let y = std.simd.f64x4.load_slice(v, 4)
-        let z = std.simd.f64x4.load_slice(v, 8)
-        let w = std.simd.f64x4.splat(u[0])
-        a0 = std.simd.f64x4.fma(w, x, a0)
-        a1 = std.simd.f64x4.fma(w, y, a1)
-        a2 = std.simd.f64x4.fma(w, z, a2)
-        w = std.simd.f64x4.splat(u[1])
-        b0 = std.simd.f64x4.fma(w, x, b0)
-        b1 = std.simd.f64x4.fma(w, y, b1)
-        b2 = std.simd.f64x4.fma(w, z, b2)
-        w = std.simd.f64x4.splat(u[2])
-        c0 = std.simd.f64x4.fma(w, x, c0)
-        c1 = std.simd.f64x4.fma(w, y, c1)
-        c2 = std.simd.f64x4.fma(w, z, c2)
-        w = std.simd.f64x4.splat(u[3])
-        d0 = std.simd.f64x4.fma(w, x, d0)
-        d1 = std.simd.f64x4.fma(w, y, d1)
-        d2 = std.simd.f64x4.fma(w, z, d2)
+    let done: u64 = 0
+    while done < depth {
+        // A piece of known length needs one bounds check.
+        let whole = depth - done >= TILE_STEPS
+        let size = if whole { TILE_STEPS } else { depth - done }
+        let (u, v) = (pa[done * 4..(done + size) * 4], pb[done * 12..(done + size) * 12])
+        for p in 0..if whole { TILE_STEPS } else { size } {
+            let x = std.simd.f64x4.load_slice(v, 12 * p)
+            let y = std.simd.f64x4.load_slice(v, 12 * p + 4)
+            let z = std.simd.f64x4.load_slice(v, 12 * p + 8)
+            let w = std.simd.f64x4.splat(u[4 * p])
+            a0 = std.simd.f64x4.fma(w, x, a0)
+            a1 = std.simd.f64x4.fma(w, y, a1)
+            a2 = std.simd.f64x4.fma(w, z, a2)
+            w = std.simd.f64x4.splat(u[4 * p + 1])
+            b0 = std.simd.f64x4.fma(w, x, b0)
+            b1 = std.simd.f64x4.fma(w, y, b1)
+            b2 = std.simd.f64x4.fma(w, z, b2)
+            w = std.simd.f64x4.splat(u[4 * p + 2])
+            c0 = std.simd.f64x4.fma(w, x, c0)
+            c1 = std.simd.f64x4.fma(w, y, c1)
+            c2 = std.simd.f64x4.fma(w, z, c2)
+            w = std.simd.f64x4.splat(u[4 * p + 3])
+            d0 = std.simd.f64x4.fma(w, x, d0)
+            d1 = std.simd.f64x4.fma(w, y, d1)
+            d2 = std.simd.f64x4.fma(w, z, d2)
+        }
+        done += size
     }
     let sums = [a0, a1, a2, b0, b1, b2, c0, c1, c2, d0, d1, d2]
-    if cols == TILE_COLS {
-        for r in 0..rows {
-            for j in 0..3u64 {
-                let to = at + r * n + 4 * j
-                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(c, to) + sums[3 * r + j], mut c, to)
-            }
-        }
-        return
+    for j in 0..12u64 {
+        let to = at + 4 * j
+        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(c, to) + sums[j], mut c, to)
     }
-    for r in 0..rows { for j in 0..cols { c[at + r * n + j] += std.simd.f64x4.lane(sums[3 * r + j / 4], j % 4) } }
 }
 
 /// Adds four consecutive rows of `b`, the first at `at`, to the row of `c` at `out`.
@@ -312,11 +386,9 @@ pub fn matvec(a: librosa.Array, x: [f64]) -> Vec<f64> fails { librosa.Error } {
 
 /// The Gram matrix `a.T @ a`, exactly symmetric.
 pub fn gram(a: librosa.Array) -> librosa.Array fails { librosa.Error } {
-    let (_, n) = dims2(a, "a")?
-    let g = matmul_tn(a, a)?
-    for i in 0..n {
-        for j in 0..i { g.data[i * n + j] = g.data[j * n + i] }
-    }
+    let (m, n) = dims2(a, "a")?
+    let g = librosa.Array.zeros([n, n])
+    gram_rows(n, m, a.transpose().data, mut g.data)
     g
 }
 

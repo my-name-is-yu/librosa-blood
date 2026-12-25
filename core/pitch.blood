@@ -40,6 +40,17 @@ pub struct Piptrack {
 /// Pitches as the peaks of each frame of a spectrogram, refined by fitting a parabola to the peak and its
 /// neighbours. A peak in the very last bin, which only an odd `n_fft` allows, stays unrefined.
 pub fn piptrack(source: SpectrogramSource, options: PiptrackOptions = PiptrackOptions {}) -> Piptrack fails { Error } {
+    let spec = pitch_spectrum(source, options)?
+    let out = Piptrack { pitches: Array.zeros(spec.s.shape.clone()), magnitudes: Array.zeros(spec.s.shape.clone()) }
+    pitch_peaks(spec, options) { at, pitch, magnitude =>
+        out.pitches.data[at] = pitch
+        out.magnitudes.data[at] = magnitude
+    }?
+    out
+}
+
+/// The magnitudes that `piptrack` looks for peaks in.
+priv fn pitch_spectrum(source: SpectrogramSource, options: PiptrackOptions) -> Spectrogram fails { Error } {
     pitch_check_rate(options.sr)?
     let spec = spectrogram(source, .{
         n_fft: options.n_fft
@@ -49,11 +60,17 @@ pub fn piptrack(source: SpectrogramSource, options: PiptrackOptions = PiptrackOp
         center: options.center
         pad_mode: options.pad_mode
     })?
+    if spec.s.min() < 0.0 { for v in mut spec.s.data { v = v.abs() } }
+    spec
+}
+
+/// Calls `found(at, pitch, magnitude)` for each peak, in the order of its position `at` in the spectrogram.
+priv fn pitch_peaks(
+    spec: Spectrogram, options: PiptrackOptions, found: (u64, f64, f64) -> () from { found }
+) fails { Error } {
     let (bins, cols) = (spec.s.rows(), spec.s.cols())
     let size = bins * cols
-    let out = Piptrack { pitches: Array.zeros(spec.s.shape.clone()), magnitudes: Array.zeros(spec.s.shape.clone()) }
-    if size == 0 { return out }
-    if spec.s.min() < 0.0 { for v in mut spec.s.data { v = v.abs() } }
+    if size == 0 { return }
     let freqs = fft_frequencies(.{ sr: options.sr, n_fft: spec.n_fft })
     for b in 0..spec.s.batches() {
         let s = spec.s.data.view_of()[b * size..(b + 1) * size]
@@ -65,17 +82,27 @@ pub fn piptrack(source: SpectrogramSource, options: PiptrackOptions = PiptrackOp
             let last = k + 1 == bins
             let (here, below) = (s[k * cols..(k + 1) * cols], s[(k - 1) * cols..k * cols])
             let above = if last { here } else { s[(k + 1) * cols..(k + 2) * cols] }
-            for t in 0..cols {
-                let (v, lo, hi) = (here[t], below[t], above[t])
-                if !(v > lo && v >= hi && v > least[t]) { continue }
-                let shift = if last { 0.0 } else { pitch_shift(lo, v, hi) }
-                let at = b * size + k * cols + t
-                out.pitches.data[at] = (k.to_f64() + shift) * options.sr / spec.n_fft.to_f64()
-                out.magnitudes.data[at] = v + 0.5 * (0.5 * (hi - lo)) * shift
+            let t: u64 = 0
+            while t < cols {
+                if t + 4 <= cols {
+                    let v = std.simd.f64x4.load_slice(here, t)
+                    let peaks = (v > std.simd.f64x4.load_slice(below, t)) & (v >= std.simd.f64x4.load_slice(above, t))
+                    if !(peaks & (v > std.simd.f64x4.load_slice(least, t))).any() {
+                        t += 4
+                        continue
+                    }
+                }
+                for i in t..std.num.min(t + 4, cols) {
+                    let (v, lo, hi) = (here[i], below[i], above[i])
+                    if !(v > lo && v >= hi && v > least[i]) { continue }
+                    let shift = if last { 0.0 } else { pitch_shift(lo, v, hi) }
+                    let pitch = (k.to_f64() + shift) * options.sr / spec.n_fft.to_f64()
+                    found(b * size + k * cols + i, pitch, v + 0.5 * (0.5 * (hi - lo)) * shift)
+                }
+                t += 4
             }
         }
     }
-    out
 }
 
 /// How far from the middle of three samples the vertex of the parabola through them lies; 0 if that is not
@@ -94,7 +121,13 @@ priv fn pitch_references(s: [f64], cols: u64, ref: Reference, threshold: f64) ->
         let out = s[..cols].to_vec()
         for r in 1..s.len() / cols {
             let row = s[r * cols..(r + 1) * cols]
-            for t in 0..cols { if row[t] > out[t] || row[t].is_nan() { out[t] = row[t] } }
+            let t: u64 = 0
+            while t + 4 <= cols {
+                let (x, m) = (std.simd.f64x4.load_slice(row, t), std.simd.f64x4.load_slice(out, t))
+                std.simd.f64x4.store_slice(std.simd.f64x4.select((x > m) | (x != x), x, m), mut out, t)
+                t += 4
+            }
+            for i in t..cols { if row[i] > out[i] || row[i].is_nan() { out[i] = row[i] } }
         }
         for v in mut out { v *= threshold }
         return out
@@ -151,10 +184,14 @@ pub struct EstimateTuningOptions {
 pub fn estimate_tuning(
     source: SpectrogramSource, options: EstimateTuningOptions = EstimateTuningOptions {}
 ) -> f64 fails { Error } {
-    let found = piptrack(source, options.track)?
-    let (pitches, mags) = (found.pitches.data.view_of(), found.magnitudes.data.view_of())
-    let heights = [mags[i] for i in 0..mags.len() if pitches[i] > 0.0]
+    let (pitches, heights): (Vec<f64>, Vec<f64>) = ([], [])
+    pitch_peaks(pitch_spectrum(source, options.track)?, options.track) { _, pitch, magnitude =>
+        if pitch > 0.0 {
+            pitches.push(pitch)
+            heights.push(magnitude)
+        }
+    }?
     let threshold = if heights.is_empty() { 0.0 } else { librosa.util.median(heights) }
-    let loud = [pitches[i] for i in 0..mags.len() if pitches[i] > 0.0 && mags[i] >= threshold]
+    let loud = [pitches[i] for i in 0..heights.len() if heights[i] >= threshold]
     pitch_tuning(loud, .{ resolution: options.resolution, bins_per_octave: options.bins_per_octave })?
 }

@@ -70,12 +70,23 @@ priv fn spectral_sum(shape: [u64], add: (u64, mut [f64]) -> () from { add }) -> 
     out
 }
 
+/// Whether there is no infinity and no NaN in `xs`.
+priv fn spectral_finite(xs: [f64]) -> bool {
+    // Either leaves a NaN here.
+    let (p, q) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let (x, y) = (std.simd.f64x4.load_slice(xs, i), std.simd.f64x4.load_slice(xs, i + 4))
+        p = p + (x - x)
+        q = q + (y - y)
+        i += 8
+    }
+    std.simd.f64x4.reduce_add(p + q) == 0.0 && xs[i..].all({ x => x.is_finite() })
+}
+
 /// The sum of each column, or 1 where it is so small that `librosa.util.normalize` leaves the column alone.
 priv fn spectral_totals(s: librosa.Array) -> librosa.Array fails { librosa.Error } {
-    // Infinities and NaN leave a NaN here.
-    let probe: f64 = 0.0
-    for x in s.data { probe += x - x }
-    if probe != 0.0 { fail spectral_bad("the spectrogram must be finite") }
+    if !spectral_finite(s.data) { fail spectral_bad("the spectrogram must be finite") }
     let out = spectral_sum(s.shape, { i, mut sums =>
         let row = s.row(i)
         for t in 0..row.len() { sums[t] += row[t] }
@@ -213,14 +224,18 @@ pub fn spectral_contrast(
         let side = std.num.max((o.quantile * rows.len().to_f64()).round_ties_even().to_u64(), 1)
         if k < o.n_bands && !rows.is_empty() { rows.truncate(rows.len() - 1) }
         let n = std.num.min(side, rows.len())
-        let column = Vec.filled<f64>(rows.len(), 0.0)
         for b in 0..r.s.batches() {
+            let to = (b * (o.n_bands + 1) + k) * cols
+            let from = r.s.data.view_of()[b * bins * cols..(b + 1) * bins * cols]
+            if n > 0 && n <= 32 && spectral_extremes(
+                from, cols, rows, n, mut valley.data.slice_mut(to, to + cols), mut peak.data.slice_mut(to, to + cols)
+            ) { continue }
+            let column = Vec.filled<f64>(rows.len(), 0.0)
             for t in 0..cols {
-                for i in 0..rows.len() { column[i] = r.s.data[(b * bins + rows[i]) * cols + t] }
+                for i in 0..rows.len() { column[i] = from[rows[i] * cols + t] }
                 std.slice.sort_f64(mut column)
-                let to = (b * (o.n_bands + 1) + k) * cols + t
-                valley.data[to] = spectral_average(column[..n])
-                peak.data[to] = spectral_average(column[rows.len() - n..])
+                valley.data[to + t] = spectral_average(column[..n])
+                peak.data[to + t] = spectral_average(column[rows.len() - n..])
             }
         }
     }
@@ -247,6 +262,61 @@ priv fn spectral_band(freq: [f64], fmin: f64, k: u64, last: u64) -> Vec<u64> fai
     if k > 0 { inside[if found[0] == 0 { freq.len() - 1 } else { found[0] - 1 }] = true }
     if k == last { for i in found[found.len() - 1]..freq.len() { inside[i] = true } }
     [i for i in 0..freq.len() if inside[i]]
+}
+
+/// The means of the `n` smallest and of the `n` largest elements among the given `rows` of each column of `s`. Returns
+/// false, with the results unset, if there is a NaN among them.
+priv fn spectral_extremes(s: [f64], cols: u64, rows: [u64], n: u64, mut low: [f64], mut high: [f64]) -> bool {
+    let tile: u64 = 64
+    // The best so far of each column, in order: `n` rows of `tile` elements.
+    let least = Vec.filled<f64>(n * tile, 0.0)
+    let most = Vec.filled<f64>(n * tile, 0.0)
+    let row = Vec.filled<f64>(tile, 0.0)
+    let last = (n - 1) * tile
+    let left: u64 = 0
+    while left < cols {
+        let wide = std.num.min(tile, cols - left)
+        for v in mut least { v = std.f64.INFINITY }
+        for v in mut most { v = 0.0 - std.f64.INFINITY }
+        for k in rows {
+            let from = s[k * cols + left..k * cols + left + wide]
+            for t in 0..wide { row[t] = from[t] }
+            let j: u64 = 0
+            while j < wide {
+                let x = std.simd.f64x4.load_slice(row, j)
+                if (x != x).any() { return false }
+                if (x < std.simd.f64x4.load_slice(least, last + j)).any() {
+                    let v = x
+                    for i in 0..n {
+                        let old = std.simd.f64x4.load_slice(least, i * tile + j)
+                        std.simd.f64x4.store_slice(std.simd.f64x4.min(v, old), mut least, i * tile + j)
+                        v = std.simd.f64x4.max(v, old)
+                    }
+                }
+                if (x > std.simd.f64x4.load_slice(most, last + j)).any() {
+                    let v = x
+                    for i in 0..n {
+                        let old = std.simd.f64x4.load_slice(most, i * tile + j)
+                        std.simd.f64x4.store_slice(std.simd.f64x4.max(v, old), mut most, i * tile + j)
+                        v = std.simd.f64x4.min(v, old)
+                    }
+                }
+                j += 4
+            }
+        }
+        // From the smallest to the largest, like the mean of a sorted column.
+        for t in 0..wide {
+            let (a, b): (f64, f64) = (0.0, 0.0)
+            for i in 0..n {
+                a += least[i * tile + t]
+                b += most[(n - 1 - i) * tile + t]
+            }
+            low[left + t] = a / n.to_f64()
+            high[left + t] = b / n.to_f64()
+        }
+        left += wide
+    }
+    true
 }
 
 priv fn spectral_average(xs: [f64]) -> f64 {
