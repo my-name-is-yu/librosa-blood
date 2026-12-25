@@ -1,0 +1,390 @@
+namespace librosa.signal
+
+@derive(Copy, Eq, Show)
+pub enum BandType { Lowpass, Highpass, Bandpass, Bandstop }
+
+/// A digital filter as zeros, poles and gain.
+pub struct Zpk { pub z: Vec<librosa.Complex>, pub p: Vec<librosa.Complex>, pub k: f64 }
+
+/// A transfer function: numerator `b` and denominator `a`, in falling powers of `z`.
+pub struct Ba { pub b: Vec<f64>, pub a: Vec<f64> }
+
+/// The lowest elliptic order that meets a specification, with its critical frequencies.
+pub struct FilterOrder { pub n: u64, pub wn: Vec<f64> }
+
+priv fn cplx(re: f64, im: f64) -> librosa.Complex { librosa.Complex { re, im } }
+priv fn cneg(z: librosa.Complex) -> librosa.Complex { cplx(-z.re, -z.im) }
+priv fn csqrt(z: librosa.Complex) -> librosa.Complex {
+    let m = z.abs()
+    if m == 0.0 { return librosa.COMPLEX_ZERO }
+    if z.re >= 0.0 {
+        let s = ((m + z.re) / 2.0).sqrt()
+        cplx(s, z.im / (2.0 * s))
+    } else {
+        let s = ((m - z.re) / 2.0).sqrt()
+        cplx(z.im.abs() / (2.0 * s), s.copysign(z.im))
+    }
+}
+priv fn cproduct(xs: [librosa.Complex]) -> librosa.Complex {
+    let acc = cplx(1.0, 0.0)
+    for x in xs { acc = acc.mul(x) }
+    acc
+}
+
+/// `10^x - 1`.
+priv fn pow10m1(x: f64) -> f64 { (2.302585092994046 * x).expm1() }
+
+/// The complete elliptic integral `K(m)`, given `1 - m`.
+priv fn ellipk_comp(m1: f64) -> f64 {
+    if m1 <= 0.0 { return std.f64.INFINITY }
+    let (a, b): (f64, f64) = (1.0, m1.sqrt())
+    for _ in 0..60 {
+        if (a - b).abs() <= 1e-16 * a { break }
+        let t = (a * b).sqrt()
+        a = (a + b) / 2.0
+        b = t
+    }
+    std.f64.PI / (a + b)
+}
+priv fn ellipk(m: f64) -> f64 { ellipk_comp(1.0 - m) }
+
+/// Jacobi elliptic functions of argument `u` and parameter `m`.
+@derive(Copy)
+priv struct Jacobi { sn: f64, cn: f64, dn: f64 }
+priv fn ellipj(u: f64, m: f64) -> Jacobi {
+    if m < 1e-9 {
+        let (t, b) = u.sin_cos()
+        let ai = 0.25 * m * (u - t * b)
+        return Jacobi { sn: t - ai * b, cn: b + ai * t, dn: 1.0 - 0.5 * m * t * t }
+    }
+    if m >= 0.9999999999 {
+        let ai = 0.25 * (1.0 - m)
+        let (b, t) = (u.cosh(), u.tanh())
+        let phi = 1.0 / b
+        let twon = b * u.sinh()
+        let sn = t + ai * (twon - u) / (b * b)
+        let bi = ai * t * phi
+        return Jacobi { sn, cn: phi - bi * (twon - u), dn: phi + bi * (twon + u) }
+    }
+    let a: Vec<f64> = [1.0]
+    let c: Vec<f64> = [m.sqrt()]
+    let b = (1.0 - m).sqrt()
+    let twon: f64 = 1.0
+    let i: u64 = 0
+    while (c[i] / a[i]).abs() > std.f64.EPSILON / 2.0 && i < 8 {
+        let ai = a[i]
+        c.push((ai - b) / 2.0)
+        a.push((ai + b) / 2.0)
+        b = (ai * b).sqrt()
+        twon *= 2.0
+        i += 1
+    }
+    let phi = twon * a[i] * u
+    let prev = phi
+    while i > 0 {
+        prev = phi
+        phi = ((c[i] * phi.sin() / a[i]).asin() + phi) / 2.0
+        i -= 1
+    }
+    let (sn, cn) = phi.sin_cos()
+    let f = (phi - prev).cos()
+    Jacobi { sn, cn, dn: if f.abs() < 0.1 { (1.0 - m * sn * sn).sqrt() } else { cn / f } }
+}
+
+/// Solves the degree equation `n K(m) / K'(m) = K(m1) / K'(m1)` for `m` with nomes.
+priv fn ellip_degree(n: f64, m1: f64) -> f64 {
+    let q = (-std.f64.PI * ellipk_comp(m1) / ellipk(m1)).exp().pow(1.0 / n)
+    let (num, den): (f64, f64) = (0.0, 1.0)
+    for k in 0..8 {
+        let j: u64 = k
+        num += q.pow((j * (j + 1)).to_f64())
+        den += 2.0 * q.pow(((j + 1) * (j + 1)).to_f64())
+    }
+    16.0 * q * (num / den).pow(4.0)
+}
+
+/// The real `z` with `w = sc(z, 1 - m)`, by Landen transformations of `sn` on the imaginary axis.
+priv fn arc_jacobi_sc(w: f64, m: f64) -> f64 {
+    let k = m.sqrt()
+    let y = w
+    let scale: f64 = 1.0
+    for _ in 0..10 {
+        if k == 0.0 { break }
+        let kp = ((1.0 - k) * (1.0 + k)).sqrt()
+        let next = (1.0 - kp) / (1.0 + kp)
+        y = 2.0 * y / ((1.0 + next) * (1.0 + (1.0 + k * y * (k * y)).sqrt()))
+        scale *= 1.0 + next
+        k = next
+    }
+    scale * asinh(y)
+}
+
+/// The analog elliptic lowpass prototype of order `n`.
+priv fn ellip_prototype(n: u64, rp: f64, rs: f64) -> Zpk fails { librosa.Error } {
+    if n == 0 { return Zpk { z: [], p: [], k: 10.0f64.pow(-rp / 20.0) } }
+    let eps_sq = pow10m1(0.1 * rp)
+    if n == 1 {
+        let p = -(1.0 / eps_sq).sqrt()
+        return Zpk { z: [], p: [cplx(p, 0.0)], k: -p }
+    }
+    let ck1_sq = eps_sq / pow10m1(0.1 * rs)
+    if ck1_sq == 0.0 || !ck1_sq.is_finite() { fail bad_parameter("cannot design a filter with these ripple specifications") }
+    let nf = n.to_f64()
+    let m = ellip_degree(nf, ck1_sq)
+    let capk = ellipk(m)
+    let v0 = capk * arc_jacobi_sc(1.0 / eps_sq.sqrt(), ck1_sq) / (nf * ellipk(ck1_sq))
+    let v = ellipj(v0, 1.0 - m)
+    let z: Vec<librosa.Complex> = []
+    let p: Vec<librosa.Complex> = []
+    let j = 1 - n % 2
+    while j < n {
+        let e = ellipj(j.to_f64() * capk / nf, m)
+        if e.sn.abs() > 2e-16 { z.push(cplx(0.0, 1.0 / (m.sqrt() * e.sn))) }
+        let d = 1.0 - (e.dn * v.sn) * (e.dn * v.sn)
+        p.push(cplx(-(e.cn * e.dn * v.sn * v.cn) / d, -(e.sn * v.dn) / d))
+        j += 2
+    }
+    for i in 0..z.len() { z.push(z[i].conj()) }
+    let norm: f64 = 0.0
+    for q in p { norm += q.abs2() }
+    for i in 0..p.len() {
+        if n % 2 == 0 || p[i].im.abs() > 2e-16 * norm.sqrt() { p.push(p[i].conj()) }
+    }
+    let k = cproduct([cneg(q) for q in p]).div(cproduct([cneg(q) for q in z])).re
+    if n % 2 == 0 { k /= (1.0 + eps_sq).sqrt() }
+    Zpk { z: move z, p: move p, k }
+}
+
+/// Both roots `s` of the band transform `s^2 - 2 q s + w0^2 = 0`, sums first.
+priv fn band_roots(q: [librosa.Complex], wo: f64) -> Vec<librosa.Complex> {
+    let r = [csqrt(x.mul(x).sub(cplx(wo * wo, 0.0))) for x in q]
+    Vec.from_fn(2 * q.len()) { i =>
+        if i < q.len() { q[i].add(r[i]) } else { q[i - q.len()].sub(r[i - q.len()]) }
+    }
+}
+
+/// Designs a digital elliptic filter of order `n` with `rp` dB of passband ripple and `rs` dB of
+/// stopband attenuation. `wn` holds one critical frequency, or two for the band types, as a
+/// fraction of the Nyquist frequency.
+pub fn ellip(n: u64, rp: f64, rs: f64, wn: [f64], btype: BandType) -> Zpk fails { librosa.Error } {
+    let banded = btype is .Bandpass | .Bandstop
+    if wn.len() != (if banded { 2 } else { 1 }) { fail bad_parameter("wn needs one frequency, or two for a band filter") }
+    for w in wn { if !(w > 0.0 && w < 1.0) { fail bad_parameter("critical frequencies must lie between 0 and 1") } }
+    if banded && !(wn[0] < wn[1]) { fail bad_parameter("wn[0] must be less than wn[1]") }
+    if !(rp > 0.0) || !(rs > 0.0) { fail bad_parameter("ripple and attenuation must be positive") }
+    let Zpk { z, p, k } = ellip_prototype(n, rp, rs)?
+    let degree = p.len() - z.len()
+    let warped = [4.0 * (std.f64.PI * w / 2.0).tan() for w in wn]
+    match btype {
+        .Lowpass => {
+            z = [x.scale(warped[0]) for x in z]
+            p = [x.scale(warped[0]) for x in p]
+            k *= warped[0].pow(degree.to_f64())
+        }
+        .Highpass => {
+            k *= cproduct([cneg(x) for x in z]).div(cproduct([cneg(x) for x in p])).re
+            z = [cplx(warped[0], 0.0).div(x) for x in z]
+            p = [cplx(warped[0], 0.0).div(x) for x in p]
+            for _ in 0..degree { z.push(librosa.COMPLEX_ZERO) }
+        }
+        .Bandpass => {
+            let bw = warped[1] - warped[0]
+            let wo = (warped[0] * warped[1]).sqrt()
+            z = band_roots([x.scale(bw / 2.0) for x in z], wo)
+            p = band_roots([x.scale(bw / 2.0) for x in p], wo)
+            for _ in 0..degree { z.push(librosa.COMPLEX_ZERO) }
+            k *= bw.pow(degree.to_f64())
+        }
+        .Bandstop => {
+            let half = cplx((warped[1] - warped[0]) / 2.0, 0.0)
+            let wo = (warped[0] * warped[1]).sqrt()
+            k *= cproduct([cneg(x) for x in z]).div(cproduct([cneg(x) for x in p])).re
+            z = band_roots([half.div(x) for x in z], wo)
+            p = band_roots([half.div(x) for x in p], wo)
+            for _ in 0..degree { z.push(cplx(0.0, wo)) }
+            for _ in 0..degree { z.push(cplx(0.0, -wo)) }
+        }
+    }
+    // The bilinear transform at a sampling rate of 2.
+    let four = cplx(4.0, 0.0)
+    let zeros = [four.add(x).div(four.sub(x)) for x in z]
+    let poles = [four.add(x).div(four.sub(x)) for x in p]
+    for _ in 0..p.len() - z.len() { zeros.push(cplx(-1.0, 0.0)) }
+    k *= cproduct([four.sub(x) for x in z]).div(cproduct([four.sub(x) for x in p])).re
+    Zpk { z: move zeros, p: move poles, k }
+}
+
+priv fn check_bands(wp: [f64], ws: [f64], gpass: f64, gstop: f64) -> BandType fails { librosa.Error } {
+    if !(gpass > 0.0) || !(gstop > 0.0) { fail bad_parameter("gpass and gstop must be larger than 0") }
+    if gpass > gstop { fail bad_parameter("gpass must be smaller than gstop") }
+    if wp.len() != ws.len() || wp.is_empty() || wp.len() > 2 {
+        fail bad_parameter("wp and ws must have one or two elements each, and the same shape")
+    }
+    for i in 0..wp.len() {
+        if !(wp[i] > 0.0 && wp[i] < 1.0 && ws[i] > 0.0 && ws[i] < 1.0) {
+            fail bad_parameter("band edges must lie between 0 and 1")
+        }
+    }
+    if wp.len() == 1 { return if wp[0] < ws[0] { .Lowpass } else { .Highpass } }
+    if ws[0] < wp[0] && wp[1] < ws[1] { return .Bandpass }
+    if wp[0] < ws[0] && ws[1] < wp[1] { return .Bandstop }
+    fail bad_parameter("the passband must lie strictly inside the stopband or vice versa")
+}
+
+/// The order of the smallest digital elliptic filter that loses at most `gpass` dB in the
+/// passband and at least `gstop` dB in the stopband. Edges are fractions of the Nyquist
+/// frequency. Bandstop specifications, which need a numerical search, are `Unsupported`.
+pub fn ellipord(wp: [f64], ws: [f64], gpass: f64, gstop: f64) -> FilterOrder fails { librosa.Error } {
+    let btype = check_bands(wp, ws, gpass, gstop)?
+    if btype is .Bandstop {
+        fail librosa.Error.Unsupported { message: "ellipord does not handle bandstop specifications" }
+    }
+    let pass = [(std.f64.PI * w / 2.0).tan() for w in wp]
+    let stop = [(std.f64.PI * w / 2.0).tan() for w in ws]
+    let nat = std.f64.INFINITY
+    for s in stop {
+        let r = match btype {
+            .Lowpass => s / pass[0]
+            .Highpass => pass[0] / s
+            .Bandpass | .Bandstop => (s * s - pass[0] * pass[1]) / (s * (pass[0] - pass[1]))
+        }
+        nat = nat.min(r.abs())
+    }
+    let arg1 = pow10m1(0.1 * gpass) / pow10m1(0.1 * gstop)
+    let arg0 = 1.0 / nat * (1.0 / nat)
+    let n = (ellipk(arg0) * ellipk_comp(arg1) / (ellipk_comp(arg0) * ellipk(arg1))).ceil()
+    if !n.is_finite() { fail bad_parameter("no elliptic filter meets this specification") }
+    FilterOrder { n: n.to_u64(), wn: [x.atan() * 2.0 / std.f64.PI for x in pass] }
+}
+
+/// `scipy.signal.iirdesign` for digital elliptic filters: the smallest one that meets the
+/// specification of `ellipord`. Convert the result with `to_sos` or `to_ba`.
+pub fn iirdesign(wp: [f64], ws: [f64], gpass: f64, gstop: f64) -> Zpk fails { librosa.Error } {
+    let btype = check_bands(wp, ws, gpass, gstop)?
+    let ord = ellipord(wp, ws, gpass, gstop)?
+    ellip(ord.n, gpass, gstop, ord.wn, btype)?
+}
+
+/// The monic polynomial with these roots, which come in conjugate pairs.
+priv fn real_poly(roots: [librosa.Complex]) -> Vec<f64> {
+    let c: Vec<librosa.Complex> = [cplx(1.0, 0.0)]
+    for r in roots {
+        c.push(librosa.COMPLEX_ZERO)
+        for back in 1..c.len() {
+            let i = c.len() - back
+            c[i] = c[i].sub(r.mul(c[i - 1]))
+        }
+    }
+    [x.re for x in c]
+}
+
+/// The filter as one transfer function. High orders lose precision; prefer `to_sos`.
+pub fn Zpk.to_ba(f: Zpk) -> Ba {
+    Ba { b: [f.k * x for x in real_poly(f.z)], a: real_poly(f.p) }
+}
+
+/// Orders roots as conjugate pairs, reduced to their upper half, then real ones.
+priv fn pair_roots(roots: [librosa.Complex]) -> Vec<librosa.Complex> fails { librosa.Error } {
+    let tol = 100.0 * std.f64.EPSILON
+    let all = roots.to_vec()
+    all.sort_by { a, b => a.re.cmp(b.re).then(a.im.abs().cmp(b.im.abs())) }
+    let real = [cplx(x.re, 0.0) for x in all if x.im.abs() <= tol * x.abs()]
+    let up = [x for x in all if x.im.abs() > tol * x.abs() && x.im > 0.0]
+    let down = [x for x in all if x.im.abs() > tol * x.abs() && x.im < 0.0]
+    if up.len() != down.len() { fail bad_parameter("a complex root has no matching conjugate") }
+    let start: u64 = 0
+    while start < up.len() {
+        let stop = start + 1
+        while stop < up.len() && up[stop].re - up[stop - 1].re <= tol * up[stop - 1].abs() { stop += 1 }
+        let u = up.slice_mut(start, stop)
+        u.sort_by { a, b => a.im.cmp(b.im) }
+        let d = down.slice_mut(start, stop)
+        d.sort_by { a, b => b.im.cmp(a.im) }
+        start = stop
+    }
+    let out: Vec<librosa.Complex> = Vec.with_capacity(up.len() + real.len())
+    for i in 0..up.len() {
+        let d = down[i].conj()
+        if up[i].sub(d).abs() > tol * d.abs() { fail bad_parameter("a complex root has no matching conjugate") }
+        out.push(up[i].add(d).scale(0.5))
+    }
+    for x in real { out.push(x) }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum RootKind { Any, Real, Complex }
+
+/// The index of the root of this kind with the smallest `cost`.
+priv fn best_root(roots: [librosa.Complex], kind: RootKind, cost: librosa.Complex -> f64 from { cost }) -> Option<u64> {
+    let best: Option<u64> = .None
+    let low = std.f64.INFINITY
+    for i in 0..roots.len() {
+        let is_real = roots[i].im == 0.0
+        if (kind is .Real && !is_real) || (kind is .Complex && is_real) { continue }
+        let c = cost(roots[i])
+        if best.is_none() || c < low {
+            best = .Some(i)
+            low = c
+        }
+    }
+    best
+}
+
+priv fn take_root(mut roots: Vec<librosa.Complex>, at: Option<u64>) -> librosa.Complex fails { librosa.Error } {
+    let .Some(i) = at else { fail bad_parameter("the roots do not pair up into real sections") }
+    let r = roots[i]
+    for k in i + 1..roots.len() { roots[k - 1] = roots[k] }
+    roots.truncate(roots.len() - 1)
+    r
+}
+priv fn count_real(roots: [librosa.Complex]) -> u64 {
+    let n: u64 = 0
+    for r in roots { if r.im == 0.0 { n += 1 } }
+    n
+}
+
+/// The filter as second-order sections of shape `(n_sections, 6)`, with SciPy's `nearest`
+/// pairing of poles and zeros.
+pub fn Zpk.to_sos(f: Zpk) -> librosa.Array fails { librosa.Error } {
+    let n = std.num.max(f.z.len(), f.p.len())
+    if n == 0 { return librosa.Array.new([1, 6], [f.k, 0.0, 0.0, 1.0, 0.0, 0.0]) }
+    let sections = (n + 1) / 2
+    let z = f.z.clone()
+    let p = f.p.clone()
+    for _ in z.len()..2 * sections { z.push(librosa.COMPLEX_ZERO) }
+    for _ in p.len()..2 * sections { p.push(librosa.COMPLEX_ZERO) }
+    z = pair_roots(z)?
+    p = pair_roots(p)?
+    let sos = librosa.Array.zeros([sections, 6])
+    for back in 1..=sections {
+        let s = sections - back
+        let p1 = take_root(mut p, best_root(p, .Any) { r => (1.0 - r.abs()).abs() })?
+        let p1_real = p1.im == 0.0
+        if p1_real && count_real(p) == 0 {
+            let z1 = take_root(mut z, best_root(z, .Real) { r => p1.sub(r).abs() })?
+            write_section(mut sos, s, [z1, librosa.COMPLEX_ZERO], [p1, librosa.COMPLEX_ZERO])
+            continue
+        }
+        if p.len() + 1 == z.len() && !p1_real && count_real(p) == 1 && count_real(z) == 1 {
+            let z1 = take_root(mut z, best_root(z, .Complex) { r => p1.sub(r).abs() })?
+            write_section(mut sos, s, [z1, z1.conj()], [p1, p1.conj()])
+            continue
+        }
+        let p2 = if p1_real { take_root(mut p, best_root(p, .Real) { r => (1.0 - r.abs()).abs() })? } else { p1.conj() }
+        let z1 = take_root(mut z, best_root(z, .Any) { r => p1.sub(r).abs() })?
+        let z2 = if z1.im != 0.0 { z1.conj() } else { take_root(mut z, best_root(z, .Real) { r => p1.sub(r).abs() })? }
+        write_section(mut sos, s, [z1, z2], [p1, p2])
+    }
+    for c in 0..3 { sos.data[c] *= f.k }
+    sos
+}
+priv fn write_section(mut sos: librosa.Array, s: u64, z: [librosa.Complex], p: [librosa.Complex]) {
+    let b = real_poly(z)
+    let a = real_poly(p)
+    for c in 0..3 {
+        let i: u64 = c
+        sos.set(s, i, b[i])
+        sos.set(s, 3 + i, a[i])
+    }
+}

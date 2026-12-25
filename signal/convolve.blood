@@ -1,0 +1,57 @@
+namespace librosa.signal
+
+@derive(Copy, Eq, Show)
+pub enum ConvolveMode {
+    /// Every overlap: `n + m - 1` samples.
+    Full
+    /// The middle of `Full`, as long as the first input.
+    Same
+    /// Only complete overlaps.
+    Valid
+}
+@derive(Copy, Eq, Show)
+pub enum ConvolveMethod { Auto, Direct, Fft }
+
+@derive(Copy)
+pub struct ConvolveOptions { pub mode: ConvolveMode = .Full, pub method: ConvolveMethod = .Auto }
+
+/// Convolves the last axis of `x` with `h`. With `Valid`, the longer input sets the output size.
+pub fn convolve(x: librosa.Array, h: [f64], opts: ConvolveOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    require_samples(x)?
+    if h.is_empty() { fail bad_parameter("the kernel must not be empty") }
+    let (n, m) = (x.cols(), h.len())
+    let full = n + m - 1
+    let (from, size) = match opts.mode {
+        .Full => (0u64, full)
+        .Same => ((m - 1) / 2, n)
+        .Valid => (std.num.min(n, m) - 1, std.num.max(n, m) - std.num.min(n, m) + 1)
+    }
+    let small = std.num.min(n, m).to_f64()
+    let use_fft = match opts.method {
+        .Direct => false
+        .Fft => true
+        .Auto => small > 32.0 && small * std.num.max(n, m).to_f64() / 4.0 > 20.0 * full.to_f64() * full.to_f64().log2()
+    }
+    if use_fft {
+        let size_fft = librosa.fft.next_pow2(full)
+        let plan = librosa.fft.Plan.new(size_fft)
+        let spec = plan.rfft(h)
+        return along(x, -1, size) { line, mut out =>
+            let f = plan.rfft(line)
+            for k in 0..f.len() { f[k] = f[k].mul(spec[k]) }
+            let y = plan.irfft(f)
+            for i in 0..size { out[i] = y[from + i] }
+        }?
+    }
+    let rev = h.to_vec()
+    rev.reverse()
+    along(x, -1, size) { line, mut out =>
+        for i in 0..size {
+            // Output `t` of the full convolution overlaps samples `lo..hi` of the line.
+            let t = from + i
+            let lo = std.num.max(t + 1, m) - m
+            let hi = std.num.min(t + 1, n)
+            out[i] = dot(line[lo..hi], rev.view_of()[lo + m - 1 - t..hi + m - 1 - t])
+        }
+    }?
+}

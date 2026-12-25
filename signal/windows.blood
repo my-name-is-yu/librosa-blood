@@ -1,0 +1,241 @@
+namespace librosa.signal
+
+/// A window shape, as accepted by `scipy.signal.get_window` and `librosa.filters.get_window`.
+@derive(Eq)
+pub enum Window {
+    Boxcar
+    Triangle
+    Bartlett
+    BartHann
+    Parzen
+    Bohman
+    Hann
+    Hamming
+    Blackman
+    BlackmanHarris
+    Nuttall
+    FlatTop
+    Cosine
+    Lanczos
+    Kaiser { beta: f64 }
+    /// Kaiser-Bessel derived; only symmetric windows of even length exist.
+    KaiserBesselDerived { beta: f64 }
+    Gaussian { std: f64 }
+    GeneralGaussian { p: f64, sig: f64 }
+    GeneralHamming { alpha: f64 }
+    /// A sum of cosines with these coefficients.
+    GeneralCosine { coeffs: Vec<f64> }
+    /// `alpha` is the fraction of the window inside the cosine tapers.
+    Tukey { alpha: f64 = 0.5 }
+    /// Exponential decay on both sides of `center`, which defaults to the middle.
+    Exponential { center: Option<f64> = .None, tau: f64 = 1.0 }
+    /// Dolph-Chebyshev window with `at` decibels of attenuation.
+    Chebyshev { at: f64 }
+    Taylor { nbar: u64 = 4, sll: f64 = 30.0, norm: bool = true }
+    /// Precomputed samples; the requested length must match.
+    Custom { samples: Vec<f64> }
+}
+
+/// The window SciPy knows under `name`, including the short aliases. Windows with mandatory
+/// parameters (`kaiser`, `gaussian`, ...) have to be built as enum values and fail here.
+/// The `_periodic` and `_symmetric` name suffixes are not accepted: use `fftbins`.
+pub fn Window.parse(name: str) -> Window fails { librosa.Error } {
+    match name {
+        "boxcar" | "box" | "ones" | "rect" | "rectangular" => .Boxcar
+        "triangle" | "triang" | "tri" => .Triangle
+        "bartlett" | "bart" | "brt" => .Bartlett
+        "barthann" | "brthan" | "bth" => .BartHann
+        "parzen" | "parz" | "par" => .Parzen
+        "bohman" | "bman" | "bmn" => .Bohman
+        "hann" | "han" => .Hann
+        "hamming" | "hamm" | "ham" => .Hamming
+        "blackman" | "black" | "blk" => .Blackman
+        "blackmanharris" | "blackharr" | "bkh" => .BlackmanHarris
+        "nuttall" | "nutl" | "nut" => .Nuttall
+        "flattop" | "flat" | "flt" => .FlatTop
+        "cosine" | "halfcosine" => .Cosine
+        "lanczos" | "sinc" => .Lanczos
+        "tukey" | "tuk" => .Tukey { alpha: 0.5 }
+        "exponential" | "poisson" => .Exponential { center: .None, tau: 1.0 }
+        "taylor" | "taylorwin" => .Taylor { nbar: 4, sll: 30.0, norm: true }
+        "kaiser" | "ksr" | "gaussian" | "gauss" | "gss" | "chebwin" | "cheb" | "dpss" | "general_cosine" | "general cosine"
+        | "general_gaussian" | "general gaussian" | "general_gauss" | "general gauss" | "ggs" | "general_hamming"
+        | "general hamming" | "kaiser_bessel_derived" | "kaiser bessel derived" | "kbd" =>
+            fail bad_parameter("window '$name' must have parameters")
+        _ => fail bad_parameter("invalid window name '$name'")
+    }
+}
+
+/// `n` samples of the window: periodic when `fftbins`, for use with an FFT, else symmetric.
+pub fn get_window(spec: Window, n: u64, fftbins: bool = true) -> Vec<f64> fails { librosa.Error } {
+    if n == 0 { fail bad_parameter("window length must be positive") }
+    if spec is .Custom(samples) {
+        if samples.len() != n { fail bad_parameter("window size mismatch: ${samples.len()} != $n") }
+        return samples.clone()
+    }
+    if spec is .KaiserBesselDerived(beta) {
+        if fftbins { fail bad_parameter("Kaiser-Bessel derived windows are only defined for symmetric shapes") }
+        return kaiser_bessel_derived(n, beta)?
+    }
+    if spec is .Exponential { center, .. } && !fftbins && center.is_some() {
+        fail bad_parameter("a symmetric exponential window takes no center")
+    }
+    if n == 1 { return [1.0] }
+    let w = symmetric_window(spec, if fftbins { n + 1 } else { n })
+    w.truncate(n)
+    w
+}
+
+priv fn cosine_sum(m: u64, a: [f64]) -> Vec<f64> {
+    let step = 2.0 * std.f64.PI / (m - 1).to_f64()
+    let out = Vec.filled<f64>(m, 0.0)
+    for i in 0..m {
+        let x = i.to_f64() * step - std.f64.PI
+        for k in 0..a.len() { out[i] += a[k] * (k.to_f64() * x).cos() }
+    }
+    out
+}
+
+/// Samples `0..m` of a symmetric window with `m >= 2`.
+priv fn symmetric_window(spec: Window, m: u64) -> Vec<f64> {
+    let last = (m - 1).to_f64()
+    let mid = last / 2.0
+    let size = m.to_f64()
+    match spec {
+        .Boxcar | .Custom(_) | .KaiserBesselDerived(_) => Vec.filled<f64>(m, 1.0)
+        .Hann => cosine_sum(m, [0.5, 0.5])
+        .Hamming => cosine_sum(m, [0.54, 1.0 - 0.54])
+        .GeneralHamming(alpha) => cosine_sum(m, [alpha, 1.0 - alpha])
+        .GeneralCosine(coeffs) => cosine_sum(m, coeffs)
+        .Blackman => cosine_sum(m, [0.42, 0.50, 0.08])
+        .Nuttall => cosine_sum(m, [0.3635819, 0.4891775, 0.1365995, 0.0106411])
+        .BlackmanHarris => cosine_sum(m, [0.35875, 0.48829, 0.14128, 0.01168])
+        .FlatTop => cosine_sum(m, [0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368])
+        .Triangle => Vec.from_fn(m) { i =>
+            let k = (std.num.min(i, m - 1 - i) + 1).to_f64()
+            if m % 2 == 0 { (2.0 * k - 1.0) / size } else { 2.0 * k / (size + 1.0) }
+        }
+        .Bartlett => Vec.from_fn(m) { i =>
+            let r = 2.0 * i.to_f64() / last
+            if i.to_f64() <= mid { r } else { 2.0 - r }
+        }
+        .BartHann => Vec.from_fn(m) { i =>
+            let f = (i.to_f64() / last - 0.5).abs()
+            0.62 - 0.48 * f + 0.38 * (2.0 * std.f64.PI * f).cos()
+        }
+        .Parzen => Vec.from_fn(m) { i =>
+            let d = (i.to_f64() - mid).abs()
+            let r = d / (size / 2.0)
+            if d <= last / 4.0 { 1.0 - 6.0 * r * r + 6.0 * r * r * r } else { 2.0 * (1.0 - r) * (1.0 - r) * (1.0 - r) }
+        }
+        .Bohman => Vec.from_fn(m) { i =>
+            if i == 0 || i == m - 1 { 0.0 } else {
+                let f = (2.0 * i.to_f64() / last - 1.0).abs()
+                (1.0 - f) * (std.f64.PI * f).cos() + (std.f64.PI * f).sin() / std.f64.PI
+            }
+        }
+        .Cosine => Vec.from_fn(m) { i => (std.f64.PI / size * (i.to_f64() + 0.5)).sin() }
+        .Lanczos => Vec.from_fn(m) { i => sinc(2.0 * std.num.max(i, m - 1 - i).to_f64() / last - 1.0) }
+        .Kaiser(beta) => {
+            let q = beta * beta / 4.0
+            let top = bessel_i0_of(q)
+            Vec.from_fn(m) { i =>
+                let r = (i.to_f64() - mid) / mid
+                bessel_i0_of(q * (1.0 - r * r)) / top
+            }
+        }
+        .Gaussian(std) => Vec.from_fn(m) { i =>
+            let d = i.to_f64() - mid
+            (-(d * d) / (2.0 * std * std)).exp()
+        }
+        .GeneralGaussian { p, sig } => Vec.from_fn(m) { i =>
+            (-0.5 * ((i.to_f64() - mid) / sig).abs().pow(2.0 * p)).exp()
+        }
+        .Tukey(alpha) => {
+            if alpha <= 0.0 { return Vec.filled<f64>(m, 1.0) }
+            if alpha >= 1.0 { return cosine_sum(m, [0.5, 0.5]) }
+            let width = (alpha * last / 2.0).floor().to_u64()
+            Vec.from_fn(m) { i =>
+                let r = 2.0 * i.to_f64() / alpha / last
+                if i <= width { 0.5 * (1.0 + (std.f64.PI * (r - 1.0)).cos()) }
+                else if i + width + 1 >= m { 0.5 * (1.0 + (std.f64.PI * (r + 1.0 - 2.0 / alpha)).cos()) }
+                else { 1.0 }
+            }
+        }
+        .Exponential { center, tau } => {
+            let c = center ?? mid
+            Vec.from_fn(m) { i => (-(i.to_f64() - c).abs() / tau).exp() }
+        }
+        .Chebyshev(at) => chebyshev_window(m, at)
+        .Taylor { nbar, sll, norm } => taylor_window(m, nbar, sll, norm)
+    }
+}
+
+priv fn kaiser_bessel_derived(n: u64, beta: f64) -> Vec<f64> fails { librosa.Error } {
+    if n % 2 == 1 { fail bad_parameter("Kaiser-Bessel derived windows need an even length") }
+    let half = n / 2
+    let k = symmetric_window(.Kaiser(beta), half + 1)
+    let total: f64 = 0.0
+    for x in k { total += x }
+    let out = Vec.filled<f64>(n, 0.0)
+    let run: f64 = 0.0
+    for i in 0..half {
+        run += k[i]
+        let v = (run / total).sqrt()
+        out[i] = v
+        out[n - 1 - i] = v
+    }
+    out
+}
+
+priv fn chebyshev_window(m: u64, at: f64) -> Vec<f64> {
+    let order = (m - 1).to_f64()
+    let beta = (acosh(10.0f64.pow(at.abs() / 20.0)) / order).cosh()
+    let p: Vec<librosa.Complex> = Vec.with_capacity(m)
+    let odd = m % 2 == 1
+    for k in 0..m {
+        let turn = std.f64.PI * k.to_f64() / m.to_f64()
+        let x = beta * turn.cos()
+        let v = if x > 1.0 { (order * acosh(x)).cosh() }
+            else if x < -1.0 { (if odd { 1.0 } else { -1.0 }) * (order * acosh(-x)).cosh() }
+            else { (order * x.acos()).cos() }
+        p.push(if odd { librosa.Complex.new(v, 0.0) } else { librosa.Complex.from_polar(v, turn) })
+    }
+    librosa.fft.Plan.new(m).forward(mut p)
+    let half = m / 2
+    let w = Vec.from_fn(m) { i =>
+        if odd { p[if i >= half { i - half } else { half - i }].re }
+        else { p[if i >= half { i - half + 1 } else { half - i }].re }
+    }
+    let top = w[0]
+    for x in w { top = top.max(x) }
+    [x / top for x in w]
+}
+
+priv fn taylor_window(m: u64, nbar: u64, sll: f64, norm: bool) -> Vec<f64> {
+    let a = acosh(10.0f64.pow(sll / 20.0)) / std.f64.PI
+    let nb = nbar.to_f64()
+    let s2 = nb * nb / (a * a + (nb - 0.5) * (nb - 0.5))
+    let f: Vec<f64> = []
+    for i in 1..nbar {
+        let i2 = (i * i).to_f64()
+        let numer = if i % 2 == 1 { 1.0 } else { -1.0 }
+        let denom = 2.0
+        for j in 1..nbar {
+            let h = j.to_f64() - 0.5
+            numer *= 1.0 - i2 / s2 / (a * a + h * h)
+            if j != i { denom *= 1.0 - i2 / (j * j).to_f64() }
+        }
+        f.push(numer / denom)
+    }
+    let size = m.to_f64()
+    let scale = if norm { 1.0 / taylor_at(f, (size - 1.0) / 2.0, size) } else { 1.0 }
+    Vec.from_fn(m) { i => scale * taylor_at(f, i.to_f64(), size) }
+}
+priv fn taylor_at(f: [f64], at: f64, size: f64) -> f64 {
+    let s: f64 = 1.0
+    for k in 0..f.len() {
+        s += 2.0 * f[k] * (2.0 * std.f64.PI * (k + 1).to_f64() * (at - size / 2.0 + 0.5) / size).cos()
+    }
+    s
+}

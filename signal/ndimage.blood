@@ -1,0 +1,259 @@
+namespace librosa.signal
+
+/// How the one-dimensional filters run over an array.
+@derive(Copy)
+pub struct FilterOptions {
+    /// The axis to filter along; negative numbers count from the end.
+    pub axis: i64 = -1
+    pub mode: Boundary = .Reflect
+    /// The value outside the input when `mode` is `Constant`.
+    pub cval: f64 = 0.0
+    /// Shifts the window: 0 centres it, `-(size / 2)` makes it start at the current sample.
+    pub origin: i64 = 0
+}
+
+/// What a sliding window computes from its samples.
+priv enum WindowOp {
+    /// The element of this rank in ascending order.
+    Rank { rank: u64 }
+    /// The maximum of the samples times this sign.
+    Extreme { sign: f64 }
+    Mean
+    /// The dot product with these weights.
+    Weights { w: Vec<f64> }
+}
+
+/// Slides a window of `size` samples along one axis.
+priv fn windowed(x: librosa.Array, size: u64, op: WindowOp, opts: FilterOptions) -> librosa.Array fails { librosa.Error } {
+    if size == 0 { fail bad_parameter("the filter size must be positive") }
+    let before = (size / 2).to_i64() + opts.origin
+    if before < 0 || before >= size.to_i64() { fail bad_parameter("invalid filter origin ${opts.origin}") }
+    require_samples(x)?
+    let n = x.shape[resolve_axis(x, opts.axis)?]
+    // Output `i` sees `ext[i..i + size]`.
+    let ext = Vec.filled<f64>(n + size - 1, 0.0)
+    along(x, opts.axis, n) { line, mut out =>
+        extend_line(line, before.to_u64(), opts.mode, opts.cval, mut ext)
+        match op {
+            .Rank(rank) => rank_line(ext, size, rank, mut out)
+            .Extreme(sign) => extreme_line(ext, size, sign, mut out)
+            .Mean => mean_line(ext, size, mut out)
+            .Weights(w) => { for i in 0..n { out[i] = dot(ext[i..i + size], w) } }
+        }
+    }?
+}
+
+/// Ascending order with NaN last.
+@inline
+priv fn sorts_before(a: f64, b: f64) -> bool { a < b || (b != b && a == a) }
+
+/// The element of rank `rank` in each window of `size` samples, by keeping the window sorted.
+priv fn rank_line(ext: [f64], size: u64, rank: u64, mut out: [f64]) {
+    let win = ext[0..size].to_vec()
+    std.slice.sort_f64(mut win)
+    out[0] = win[rank]
+    let w = win.slice_mut(0, size)
+    for i in 1..out.len() {
+        let old = ext[i - 1]
+        let new = ext[i + size - 1]
+        let (lo, hi): (u64, u64) = (0, size - 1)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if sorts_before(w[mid], old) { lo = mid + 1 } else { hi = mid }
+        }
+        while lo + 1 < size && sorts_before(w[lo + 1], new) {
+            w[lo] = w[lo + 1]
+            lo += 1
+        }
+        while lo > 0 && sorts_before(new, w[lo - 1]) {
+            w[lo] = w[lo - 1]
+            lo -= 1
+        }
+        w[lo] = new
+        out[i] = w[rank]
+    }
+}
+
+/// The running median over `size` samples along one axis. An even window gives its upper median.
+/// NaN counts as larger than every number.
+pub fn median_filter(x: librosa.Array, size: u64, opts: FilterOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    windowed(x, size, .Rank(size / 2), opts)?
+}
+
+/// The running percentile, without interpolation: element `size * percentile / 100` of the
+/// sorted window.
+pub fn percentile_filter(x: librosa.Array, percentile: f64, size: u64, opts: FilterOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    if !(percentile >= 0.0 && percentile <= 100.0) { fail bad_parameter("percentile=$percentile must be in [0, 100]") }
+    let rank = if percentile == 100.0 { std.num.max(size, 1) - 1 } else { (size.to_f64() * percentile / 100.0).to_u64() }
+    windowed(x, size, .Rank(rank), opts)?
+}
+
+/// The running maximum over `size` samples along one axis.
+pub fn maximum_filter1d(x: librosa.Array, size: u64, opts: FilterOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    windowed(x, size, .Extreme(1.0), opts)?
+}
+/// The running minimum over `size` samples along one axis.
+pub fn minimum_filter1d(x: librosa.Array, size: u64, opts: FilterOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    windowed(x, size, .Extreme(-1.0), opts)?
+}
+
+/// The window maximum of `sign * ext`, times `sign`, in time independent of `size`.
+priv fn extreme_line(ext: [f64], size: u64, sign: f64, mut out: [f64]) {
+    // Positions of candidates with falling values; the live ones are `queue[head..tail]`.
+    let queue = Vec.filled<u64>(ext.len(), 0)
+    let (head, tail): (u64, u64) = (0, 0)
+    for i in 0..ext.len() {
+        while tail > head && sign * ext[queue[tail - 1]] <= sign * ext[i] { tail -= 1 }
+        queue[tail] = i
+        tail += 1
+        if queue[head] + size <= i { head += 1 }
+        if i + 1 >= size { out[i + 1 - size] = ext[queue[head]] }
+    }
+}
+
+/// The running mean over `size` samples along one axis.
+pub fn uniform_filter1d(x: librosa.Array, size: u64, opts: FilterOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    windowed(x, size, .Mean, opts)?
+}
+priv fn mean_line(ext: [f64], size: u64, mut out: [f64]) {
+    let len = size.to_f64()
+    let sum = total(ext[0..size])
+    out[0] = sum / len
+    for i in 1..out.len() {
+        sum += ext[i + size - 1] - ext[i - 1]
+        out[i] = sum / len
+    }
+}
+
+/// `scipy.ndimage.convolve1d`: weights are flipped, and the output is as long as the input.
+pub fn convolve1d(x: librosa.Array, weights: [f64], opts: FilterOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let w = weights.to_vec()
+    w.reverse()
+    let n = w.len()
+    let mirrored = FilterOptions { origin: mirrored_origin(n, opts.origin), ..opts }
+    windowed(x, n, .Weights(move w), mirrored)?
+}
+priv fn mirrored_origin(size: u64, origin: i64) -> i64 { if size % 2 == 0 { -origin - 1 } else { -origin } }
+
+@derive(Copy)
+pub struct ConvolveNdOptions { pub mode: Boundary = .Reflect, pub cval: f64 = 0.0 }
+
+/// `scipy.ndimage.convolve` with a kernel that spans at most the last two axes: each matrix of
+/// `x` is convolved with `kernel`, whose leading axes must have size 1.
+pub fn convolve_nd(x: librosa.Array, kernel: librosa.Array, opts: ConvolveNdOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    require_samples(x)?
+    let (kr, kc) = (kernel.rows(), kernel.cols())
+    if kernel.batches() != 1 || kernel.data.is_empty() {
+        fail bad_parameter("the kernel must be a non-empty matrix")
+    }
+    if kr > 1 && x.ndim() < 2 { fail bad_parameter("the kernel has more dimensions than the input") }
+    let w = kernel.data.clone()
+    w.reverse()
+    let (rows, cols) = (x.rows(), x.cols())
+    // One output row needs `kr` extended input rows; a fill row is all `cval`.
+    let (top, left) = ((kr - 1) / 2, (kc - 1) / 2)
+    let width = cols + kc - 1
+    let out = librosa.Array.zeros(x.shape.clone())
+    let ext = Vec.filled<f64>(rows * width, 0.0)
+    for b in 0..x.batches() {
+        for r in 0..rows {
+            extend_line(x.row(b * rows + r), left, opts.mode, opts.cval, mut ext.slice_mut(r * width, (r + 1) * width))
+        }
+        for r in 0..rows {
+            let dst = out.data.slice_mut((b * rows + r) * cols, (b * rows + r + 1) * cols)
+            for k in 0..kr {
+                let row = w.view_of()[k * kc..(k + 1) * kc]
+                match boundary_index(opts.mode, (r + k).to_i64() - top.to_i64(), rows) {
+                    .Some(s) => {
+                        let src = ext.view_of()[s * width..(s + 1) * width]
+                        for c in 0..cols { dst[c] += dot(src[c..c + kc], row) }
+                    }
+                    .None => {
+                        let fill = opts.cval * total(row)
+                        for c in 0..cols { dst[c] += fill }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Rotates a matrix by `angle` degrees in the plane of its axes, enlarging it to hold the
+/// result, as `scipy.ndimage.rotate(x, angle, order=5, prefilter=False)`: samples weight a quintic
+/// B-spline directly, which also smooths, and anything outside the input is 0.
+pub fn rotate(x: librosa.Array, angle: f64) -> librosa.Array fails { librosa.Error } {
+    if x.ndim() != 2 { fail bad_parameter("rotate needs a matrix") }
+    require_samples(x)?
+    let (s, c) = sin_cos_degrees(angle)
+    let (iy, ix) = (x.shape[0].to_f64(), x.shape[1].to_f64())
+    let oy = (span([0.0, s * ix, c * iy, c * iy + s * ix]) + 0.5).to_u64()
+    let ox = (span([0.0, c * ix, -s * iy, c * ix - s * iy]) + 0.5).to_u64()
+    let (hy, hx) = ((oy.to_f64() - 1.0) / 2.0, (ox.to_f64() - 1.0) / 2.0)
+    let shift_y = (iy - 1.0) / 2.0 - (c * hy + s * hx)
+    let shift_x = (ix - 1.0) / 2.0 - (-s * hy + c * hx)
+    let out = librosa.Array.zeros([oy, ox])
+    for r in 0..oy {
+        for q in 0..ox {
+            let y = c * r.to_f64() + s * q.to_f64() + shift_y
+            let t = -s * r.to_f64() + c * q.to_f64() + shift_x
+            if y < 0.0 || y > iy - 1.0 || t < 0.0 || t > ix - 1.0 { continue }
+            let (wy, wx) = (quintic_weights(y - y.floor()), quintic_weights(t - t.floor()))
+            let acc: f64 = 0.0
+            for i in 0u64..6 {
+                let .Some(sy) = boundary_index(.Mirror, y.floor().to_i64() - 2 + i.to_i64(), x.shape[0]) else { continue }
+                for j in 0u64..6 {
+                    let .Some(sx) = boundary_index(.Mirror, t.floor().to_i64() - 2 + j.to_i64(), x.shape[1]) else { continue }
+                    acc += x.at(sy, sx) * wy[i] * wx[j]
+                }
+            }
+            out.set(r, q, acc)
+        }
+    }
+    out
+}
+
+priv fn span(xs: [f64]) -> f64 {
+    let (lo, hi) = (xs[0], xs[0])
+    for x in xs {
+        lo = lo.min(x)
+        hi = hi.max(x)
+    }
+    hi - lo
+}
+
+/// Exact at multiples of 90 degrees.
+priv fn sin_cos_degrees(angle: f64) -> (f64, f64) {
+    let a = angle.rem_euclid(360.0)
+    if a == 0.0 { return (0.0, 1.0) }
+    if a == 90.0 { return (1.0, 0.0) }
+    if a == 180.0 { return (0.0, -1.0) }
+    if a == 270.0 { return (-1.0, 0.0) }
+    (angle * std.f64.PI / 180.0).sin_cos()
+}
+
+/// Quintic B-spline weights of the samples at offsets `-2..=3` from a point `f` past sample 0.
+priv fn quintic_weights(f: f64) -> [f64; 6] {
+    let g = 1.0 - f
+    [quintic_outer(g), quintic_middle(1.0 + f), quintic_centre(f), quintic_centre(g), quintic_middle(1.0 + g), quintic_outer(f)]
+}
+priv fn quintic_centre(t: f64) -> f64 {
+    let u = t * t
+    u * (u * (0.25 - t / 12.0) - 0.5) + 0.55
+}
+priv fn quintic_middle(t: f64) -> f64 {
+    t * (t * (t * (t * (t / 24.0 - 0.375) + 1.25) - 1.75) + 0.625) + 0.425
+}
+/// `(3 - t)^5 / 120`, given `3 - t`.
+priv fn quintic_outer(d: f64) -> f64 { d * d * d * d * d / 120.0 }
+
+/// Marks with 1 the elements strictly greater than both neighbours along `axis`, the peaks that
+/// `scipy.signal.argrelmax` lists; the ends never qualify.
+pub fn relative_maxima(x: librosa.Array, axis: i64 = -1) -> librosa.Array fails { librosa.Error } {
+    let n = x.shape[resolve_axis(x, axis)?]
+    along(x, axis, n) { line, mut out =>
+        for i in 1..std.num.max(n, 2) - 1 {
+            if line[i] > line[i - 1] && line[i] > line[i + 1] { out[i] = 1.0 }
+        }
+    }?
+}

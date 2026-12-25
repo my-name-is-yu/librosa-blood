@@ -1,0 +1,422 @@
+namespace librosa.tests.signal
+
+/// `""` when the result matches `fixtures/signal/<name>.npy`.
+priv fn compare(got: librosa.Array, name: str, rtol: f64 = 1e-9, atol: f64 = 1e-11) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, real(name)?, rtol, atol)
+    if d == "" { "" } else { "$name: $d" }
+}
+priv fn compare_vec(got: [f64], name: str, atol: f64 = 1e-11) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    compare(librosa.Array.from_slice(got), name, 1e-9, atol)?
+}
+priv fn compare_complex(got: [librosa.Complex], name: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let n = got.len()
+    librosa.testkit.diff_complex(librosa.CArray.new([n], got.to_vec()), librosa.testkit.complex("signal/$name")?, 1e-9, 1e-11)
+}
+priv fn real(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } { librosa.testkit.real("signal/$name")? }
+
+/// The windows in the order of `WINDOWS` in `tools/fixtures_signal.py`.
+priv fn windows() -> Vec<librosa.signal.Window> fails { librosa.Error } {
+    let out: Vec<librosa.signal.Window> = []
+    for name in ["boxcar", "triangle", "bartlett", "barthann", "parzen", "bohman", "hann", "hamming", "blackman",
+        "blackmanharris", "nuttall", "flattop", "cosine", "lanczos"] { out.push(librosa.signal.Window.parse(name)?) }
+    out.push(.Kaiser(4.0))
+    out.push(.Kaiser(14.0))
+    out.push(.Gaussian(5.0))
+    out.push(.GeneralGaussian { p: 1.5, sig: 4.0 })
+    out.push(.GeneralHamming(0.6))
+    out.push(.GeneralCosine([0.4, 0.4, 0.2]))
+    out.push(librosa.signal.Window.parse("tukey")?)
+    out.push(.Tukey(0.25))
+    out.push(librosa.signal.Window.parse("exponential")?)
+    out.push(.Exponential { tau: 3.0 })
+    out.push(.Chebyshev(80.0))
+    out.push(librosa.signal.Window.parse("taylor")?)
+    out.push(.Taylor { nbar: 6, sll: 45.0, norm: false })
+    out
+}
+
+priv fn window_table(n: u64, fftbins: bool) -> librosa.Array fails { librosa.Error } {
+    let all: Vec<f64> = []
+    let specs = windows()?
+    for w in specs { all.append_copy(librosa.signal.get_window(w, n, fftbins)?) }
+    librosa.Array.new([specs.len(), n], move all)
+}
+
+test "windows match scipy" {
+    provide { std.sys.Host } {
+        for n in [2u64, 16, 33] {
+            assert compare(window_table(n, true)?, "win_periodic_$n")? == ""
+            assert compare(window_table(n, false)?, "win_symmetric_$n")? == ""
+        }
+        assert compare_vec(librosa.signal.get_window(.KaiserBesselDerived(5.0), 16, false)?, "win_kbd")? == ""
+        assert librosa.signal.get_window(.Hann, 1)? == [1.0]
+        assert librosa.signal.get_window(.Custom([1.0, 5.0]), 2)? == [1.0, 5.0]
+    }
+}
+
+test "every name in WINDOW_BANDWIDTHS gives its bandwidth" {
+    provide { std.sys.Host } {
+        let names = ["bart", "barthann", "bartlett", "bkh", "black", "blackharr", "blackman", "blackmanharris", "blk", "bman",
+            "bmn", "bohman", "box", "boxcar", "brt", "brthan", "bth", "cosine", "flat", "flattop", "flt", "halfcosine", "ham",
+            "hamm", "hamming", "han", "hann", "nut", "nutl", "nuttall", "ones", "par", "parz", "parzen", "rect", "rectangular",
+            "tri", "triang", "triangle"]
+        let got: Vec<f64> = []
+        for name in names {
+            let w = librosa.signal.get_window(librosa.signal.Window.parse(name)?, 1000)?
+            let (s, s2): (f64, f64) = (0.0, 0.0)
+            for v in w {
+                s += v
+                s2 += v * v
+            }
+            got.push(1000.0 * s2 / (s * s))
+        }
+        assert compare_vec(got, "win_bandwidths")? == ""
+    }
+}
+
+test "transfer function filters match scipy" {
+    provide { std.sys.Host } {
+        let x = real("x")?
+        let (b, a) = (real("tf_b")?.data, real("tf_a")?.data)
+        assert compare(librosa.signal.lfilter(b, a, x)?, "lfilter")? == ""
+        assert compare(librosa.signal.lfilter([1.0, -0.97], [1.0], x)?, "lfilter_fir")? == ""
+        assert compare(librosa.signal.lfilter([1.0], [1.0, -0.97], x)?, "lfilter_iir")? == ""
+        assert compare_vec(librosa.signal.lfilter_zi(b, a)?, "lfilter_zi")? == ""
+        assert compare_vec(librosa.signal.lfilter_zi([1.0, 0.5, 0.2], [1.0, -0.9])?, "lfilter_zi_short")? == ""
+        let r = librosa.signal.lfilter_from(b, a, x, real("lfilter_from_zi")?)?
+        assert compare(r.y, "lfilter_from_y")? == ""
+        assert compare(r.zf, "lfilter_from_zf")? == ""
+        assert compare(librosa.signal.filtfilt(b, a, x)?, "filtfilt")? == ""
+        assert compare(librosa.signal.filtfilt(b, a, x, .Some(7))?, "filtfilt_pad7")? == ""
+        assert compare_complex(librosa.signal.freqz(b, a, .{ wor_n: 32 }).h, "freqz")? == ""
+    }
+}
+
+test "a filter continues from its final state" {
+    provide { std.sys.Host } {
+        let x = librosa.Array.from_slice(real("x")?.row(0))
+        let (b, a) = (real("tf_b")?.data, real("tf_a")?.data)
+        let whole = librosa.signal.lfilter(b, a, x)?
+        let rest = librosa.Array.from_vec([0.0, 0.0, 0.0])
+        let head = librosa.signal.lfilter_from(b, a, librosa.Array.from_slice(x.data.view_of()[0..25]), rest)?
+        let tail = librosa.signal.lfilter_from(b, a, librosa.Array.from_slice(x.data.view_of()[25..]), head.zf)?
+        let joined = head.y.data.clone()
+        joined.append_copy(tail.y.data)
+        assert joined == whole.data
+    }
+}
+
+test "second-order sections match scipy" {
+    provide { std.sys.Host } {
+        let x = real("x")?
+        let sos = real("sos")?
+        assert compare(librosa.signal.sosfilt(sos, x)?, "sosfilt")? == ""
+        assert compare(librosa.signal.sosfilt_zi(sos)?, "sosfilt_zi")? == ""
+        let r = librosa.signal.sosfilt_from(sos, x, real("sosfilt_from_zi")?)?
+        assert compare(r.y, "sosfilt_from_y")? == ""
+        assert compare(r.zf, "sosfilt_from_zf")? == ""
+        let rest = librosa.signal.sosfilt_from(sos, x, librosa.Array.zeros([sos.rows(), 2]))?
+        assert compare(rest.y, "sosfilt")? == ""
+        assert compare(librosa.signal.sosfiltfilt(sos, x)?, "sosfiltfilt")? == ""
+        let f = librosa.signal.freqz_sos(sos, .{ wor_n: 50, whole: true, fs: 100.0 })?
+        assert compare_vec(f.w, "freqz_sos_w")? == ""
+        assert compare_complex(f.h, "freqz_sos_h")? == ""
+    }
+}
+
+test "elliptic designs match librosa's semitone filterbank" {
+    provide { std.sys.Host } {
+        let freqs = real("semitone_freqs")?
+        let rates = real("semitone_rates")?
+        let (sos, ba): (Vec<f64>, Vec<f64>) = ([], [])
+        for i in 0..freqs.len() {
+            let (f, ny) = (freqs.data[i], rates.data[i] / 2.0)
+            let bw = f / 25.0
+            let wp = [(f - bw / 2.0) / ny, (f + bw / 2.0) / ny]
+            let ws = [(f - bw) / ny, (f + bw) / ny]
+            let z = librosa.signal.iirdesign(wp, ws, 1.0, 50.0)?
+            sos.append_copy(z.to_sos()?.data)
+            let t = z.to_ba()
+            ba.append_copy(t.b)
+            ba.append_copy(t.a)
+        }
+        // Clustered poles amplify rounding, most of all in the expanded polynomials.
+        let want = real("semitone_sos")?
+        assert compare(librosa.Array.new(want.shape.clone(), move sos), "semitone_sos", 1e-8, 1e-9)? == ""
+        let want_ba = real("semitone_ba")?
+        assert compare(librosa.Array.new(want_ba.shape.clone(), move ba), "semitone_ba", 1e-8, 1e-9)? == ""
+    }
+}
+
+priv struct Spec { name: str, wp: Vec<f64>, ws: Vec<f64>, gpass: f64, gstop: f64 }
+
+test "elliptic designs of every band type match scipy" {
+    provide { std.sys.Host } {
+        let specs: Vec<Spec> = [
+            Spec { name: "low", wp: [0.2], ws: [0.3], gpass: 1.0, gstop: 40.0 },
+            Spec { name: "high", wp: [0.5], ws: [0.35], gpass: 0.5, gstop: 60.0 },
+            Spec { name: "wide", wp: [0.2, 0.5], ws: [0.1, 0.6], gpass: 2.0, gstop: 70.0 },
+        ]
+        for s in specs {
+            let o = librosa.signal.ellipord(s.wp, s.ws, s.gpass, s.gstop)?
+            let row: Vec<f64> = [o.n.to_f64()]
+            row.append_copy(o.wn)
+            assert compare_vec(row, "ellipord_${s.name}")? == ""
+            let z = librosa.signal.iirdesign(s.wp, s.ws, s.gpass, s.gstop)?
+            assert compare(z.to_sos()?, "iirdesign_${s.name}_sos")? == ""
+            let t = z.to_ba()
+            let n = t.b.len()
+            let both = t.b.clone()
+            both.append_copy(t.a)
+            assert compare(librosa.Array.new([2, n], move both), "iirdesign_${s.name}_ba")? == ""
+        }
+        for n in [1u64, 2, 5] {
+            assert compare(librosa.signal.ellip(n, 1.0, 50.0, [0.3, 0.6], .Bandstop)?.to_sos()?, "ellip_stop_$n")? == ""
+        }
+    }
+}
+
+test "fourier and polyphase resampling match scipy" {
+    provide { std.sys.Host } {
+        let x = real("x")?
+        for num in [60u64, 30, 31, 45, 90, 101] {
+            assert compare(librosa.signal.resample(x, num)?, "resample_$num")? == ""
+        }
+        let odd = librosa.signal.along(x, -1, 59) { line, mut out => for i in 0..59 { out[i] = line[i] } }?
+        assert compare(librosa.signal.resample(odd, 100)?, "resample_odd")? == ""
+        for r in [(1u64, 2u64), (2, 1), (3, 2), (160, 147), (6, 4), (2, 7)] {
+            assert compare(librosa.signal.resample_poly(x, r.0, r.1)?, "resample_poly_${r.0}_${r.1}")? == ""
+        }
+        assert librosa.signal.resample_poly(x, 5, 5)? == x
+    }
+}
+
+test "sinc resampling agrees with soxr inside the passband" {
+    provide { std.sys.Host } {
+        let x = real("band")?
+        // soxr designs a different filter, whose own ripple shows at about 1e-8.
+        for r in [(22050.0f64, 11025.0f64, "22050_11025"), (22050.0, 44100.0, "22050_44100"), (22050.0, 16000.0, "22050_16000"),
+            (16000.0, 22050.0, "16000_22050"), (3.0, 3.7, "3.0_3.7")] {
+            let vhq = librosa.signal.resample_sinc(x, r.0, r.1, .VeryHigh)?
+            // At this ratio soxr itself is 1e-5 away from the sampled cosines the fixture is made of.
+            let atol = if r.1 == 16000.0 { 1.2e-5 } else { 1e-7 }
+            assert compare(vhq, "soxr_vhq_${r.2}", 0.0, atol)? == ""
+            assert compare(librosa.signal.resample_sinc(x, r.0, r.1)?, "soxr_vhq_${r.2}", 0.0, atol.max(1e-6))? == ""
+        }
+        assert compare(librosa.signal.resample_sinc(x, 1.0, 2.0, .Medium)?, "soxr_vhq_22050_44100", 0.0, 3e-5)? == ""
+        assert compare(librosa.signal.resample_sinc(x, 1.0, 2.0, .Low)?, "soxr_lq", 0.0, 5e-5)? == ""
+        // soxr computes this grade in single precision.
+        assert compare(librosa.signal.resample_sinc(x, 22050.0, 16000.0, .Quick)?, "soxr_qq", 0.0, 2e-6)? == ""
+    }
+}
+
+/// The largest magnitude away from the ends.
+priv fn interior_peak(y: [f64], margin: u64) -> f64 {
+    let top: f64 = 0.0
+    for i in margin..y.len() - margin { top = top.max(y[i].abs()) }
+    top
+}
+
+/// A sine at `f` times the Nyquist frequency.
+priv fn tone(f: f64) -> librosa.Array {
+    librosa.Array.from_vec(Vec.from_fn(6000) { i => (std.f64.PI * f * i.to_f64() + 0.3).sin() })
+}
+
+test "sinc resampling rejects aliases by 120 dB and keeps the passband" {
+    for quality in [librosa.signal.SincQuality.High, .VeryHigh] {
+        for target in [22050.0f64, 16000.0, 11025.5] {
+            let limit = target / 44100.0
+            for f in [1.001f64, 1.05, 1.5] {
+                let y = librosa.signal.resample_sinc(tone(f * limit), 44100.0, target, quality)?
+                assert interior_peak(y.data, 400) < 1e-6
+            }
+            let y = librosa.signal.resample_sinc(tone(0.92 * limit), 44100.0, target, quality)?
+            let step = 44100.0 / target
+            let err = Vec.from_fn(y.len()) { i => y.data[i] - (std.f64.PI * 0.92 * limit * i.to_f64() * step + 0.3).sin() }
+            assert interior_peak(err, 400) < 1e-6
+        }
+    }
+}
+
+test "sinc resampling lengths, channels and names" {
+    let two = librosa.Array.new([2, 501], Vec.from_fn(1002) { i => (i % 7).to_f64() })
+    let y = librosa.signal.resample_sinc(two, 22050.0, 11025.0)?
+    assert y.shape == [2, 251]
+    let second = librosa.signal.resample_sinc(librosa.Array.from_slice(two.row(1)), 22050.0, 11025.0)?
+    assert librosa.Array.from_slice(y.row(1)) == second
+    assert librosa.signal.resample_sinc(two, 8000.0, 8000.0)? == two
+    assert librosa.signal.SincQuality.parse("soxr_hq")? == .High
+    assert (try librosa.signal.SincQuality.parse("kaiser_best")).is_err()
+    // A long period falls back to weights computed for each sample.
+    let long = librosa.signal.resample_sinc(two, 44100.0, 44099.0)?
+    assert long.shape == [2, 501]
+}
+
+test "convolution matches scipy" {
+    provide { std.sys.Host } {
+        let x = real("x")?
+        let h = real("h")?.data
+        let short = h.view_of()[0..8]
+        for m in [(librosa.signal.ConvolveMode.Full, "full"), (.Same, "same"), (.Valid, "valid")] {
+            for method in [librosa.signal.ConvolveMethod.Auto, .Direct, .Fft] {
+                assert compare(librosa.signal.convolve(x, h, .{ mode: m.0, method })?, "convolve_${m.1}")? == ""
+                assert compare(librosa.signal.convolve(x, short, .{ mode: m.0, method })?, "convolve_even_${m.1}")? == ""
+                let line = librosa.Array.from_slice(x.row(0))
+                assert compare(librosa.signal.convolve(line, real("h_long")?.data, .{ mode: m.0, method })?, "convolve_long_${m.1}")? == ""
+            }
+        }
+        let a = librosa.Array.from_vec(Vec.from_fn(3000) { i => (i * i % 101).to_f64() })
+        let b = Vec.from_fn(700) { i => (i * 7 % 13).to_f64() - 6.0 }
+        let direct = librosa.signal.convolve(a, b, .{ method: .Direct })?
+        assert librosa.testkit.diff(librosa.signal.convolve(a, b)?, direct, 1e-9, 1e-7) == ""
+    }
+}
+
+test "savitzky-golay filters match librosa's delta" {
+    provide { std.sys.Host } {
+        let m = real("m")?
+        for order in [1u64, 2] {
+            for axis in [-1i64, -2] {
+                let y = librosa.signal.savgol_filter(m, 9, order, .{ deriv: order, axis })?
+                assert compare(y, "delta_${order}_$axis")? == ""
+            }
+        }
+        for mode in [(librosa.signal.SavgolMode.Mirror, "mirror"), (.Constant, "constant"), (.Nearest, "nearest"), (.Wrap, "wrap")] {
+            let y = librosa.signal.savgol_filter(m, 7, 1, .{ deriv: 1, mode: mode.0, cval: 1.5 })?
+            assert compare(y, "delta_${mode.1}")? == ""
+        }
+        assert compare(librosa.signal.savgol_filter(m, 11, 5, .{ deriv: 2, delta: 0.5 })?, "savgol")? == ""
+        assert compare(librosa.signal.savgol_filter(m, 6, 3)?, "savgol_even")? == ""
+        assert librosa.signal.savgol_filter(m, 5, 2, .{ deriv: 3 })? == librosa.Array.zeros(m.shape.clone())
+    }
+}
+
+test "waveforms match scipy" {
+    provide { std.sys.Host } {
+        let t = Vec.from_fn(150) { i => i.to_f64() / 50.0 }
+        assert compare_vec(librosa.signal.chirp(t, 2.0, 3.0, 20.0, .{ phi: -90.0 })?, "chirp_linear")? == ""
+        assert compare_vec(librosa.signal.chirp(t, 2.0, 3.0, 20.0, .{ method: .Logarithmic, phi: 30.0 })?, "chirp_log")? == ""
+        assert compare_vec(librosa.signal.chirp(t, 5.0, 3.0, 5.0, .{ method: .Logarithmic })?, "chirp_flat")? == ""
+        let u = real("saw_t")?.data
+        let saw = librosa.signal.sawtooth(u)
+        saw.append_copy(librosa.signal.sawtooth(u, 0.5))
+        saw.append_copy(librosa.signal.sawtooth(u, 0.0))
+        assert compare(librosa.Array.new([3, u.len()], move saw), "sawtooth")? == ""
+        let sq = librosa.signal.square(u)
+        sq.append_copy(librosa.signal.square(u, 0.3))
+        assert compare(librosa.Array.new([2, u.len()], move sq), "square")? == ""
+        assert librosa.signal.sawtooth([1.0], 1.5)[0].is_nan()
+    }
+}
+
+test "cosine transforms match scipy" {
+    provide { std.sys.Host } {
+        let m = real("m")?
+        for dct_type in [1u64, 2, 3] {
+            for n in [(librosa.signal.DctNorm.Backward, "None"), (.Ortho, "ortho")] {
+                assert compare(librosa.signal.dct(m, .{ dct_type, norm: n.0 })?, "dct_${dct_type}_${n.1}")? == ""
+                assert compare(librosa.signal.idct(m, .{ dct_type, norm: n.0 })?, "idct_${dct_type}_${n.1}")? == ""
+            }
+        }
+        assert compare(librosa.signal.dct(m, .{ norm: .Ortho, axis: -2 })?, "dct_rows")? == ""
+        assert compare(librosa.signal.idct(m, .{ norm: .Ortho, axis: -2, n: .Some(20) })?, "idct_padded")? == ""
+        assert compare(librosa.signal.dct(m, .{ dct_type: 3, n: .Some(8) })?, "dct_cropped")? == ""
+    }
+}
+
+test "order filters match scipy" {
+    provide { std.sys.Host } {
+        let g = real("g")?
+        for size in [1u64, 5, 6, 31] {
+            assert compare(librosa.signal.median_filter(g, size)?, "median_cols_$size")? == ""
+            assert compare(librosa.signal.median_filter(g, size, .{ axis: -2 })?, "median_rows_$size")? == ""
+        }
+        for name in ["reflect", "mirror", "nearest", "wrap", "constant"] {
+            let mode = librosa.signal.Boundary.parse(name)?
+            let rows = librosa.signal.FilterOptions { axis: -2, origin: -3, mode, cval: 3.5 }
+            let long = librosa.signal.FilterOptions { mode, cval: 3.5 }
+            assert compare(librosa.signal.maximum_filter1d(g, 6, rows)?, "max_$name")? == ""
+            assert compare(librosa.signal.minimum_filter1d(g, 6, rows)?, "min_$name")? == ""
+            assert compare(librosa.signal.uniform_filter1d(g, 6, rows)?, "mean_$name")? == ""
+            assert compare(librosa.signal.maximum_filter1d(g, 50, long)?, "max_${name}_long")? == ""
+            assert compare(librosa.signal.minimum_filter1d(g, 50, long)?, "min_${name}_long")? == ""
+            assert compare(librosa.signal.uniform_filter1d(g, 50, long)?, "mean_${name}_long")? == ""
+            let p = librosa.signal.percentile_filter(g, 30.0, 7, .{ origin: 2, mode, cval: 3.5 })?
+            assert compare(p, "percentile_$name")? == ""
+            let h = real("h")?.data
+            let c = librosa.signal.convolve1d(g, h.view_of()[0..6], .{ origin: 1, mode, cval: 3.5 })?
+            assert compare(c, "convolve1d_$name")? == ""
+            let k = librosa.Array.new([2, 3], h.view_of()[0..6].to_vec())
+            assert compare(librosa.signal.convolve_nd(g, k, .{ mode, cval: 3.5 })?, "ndconvolve_$name")? == ""
+        }
+        assert compare(librosa.signal.percentile_filter(g, 100.0, 7)?, "percentile_100")? == ""
+        assert compare(librosa.signal.relative_maxima(g, 0)?, "argrelmax")? == ""
+    }
+}
+
+test "median filter ranks NaN last" {
+    let nan = std.f64.NAN
+    let x = librosa.Array.from_vec([3.0, nan, 1.0, 2.0, nan, nan, 0.0])
+    let y = librosa.signal.median_filter(x, 3)?
+    assert librosa.testkit.diff(y, librosa.Array.from_vec([3.0, 3.0, 2.0, 2.0, nan, nan, 0.0])) == ""
+}
+
+test "matrix convolution and rotation match scipy" {
+    provide { std.sys.Host } {
+        let (g, m, h) = (real("g")?, real("m")?, real("h")?)
+        let big = librosa.Array.new([1, 30, 5], Vec.from_fn(150) { i => h.data[i % 9] })
+        let even = librosa.Array.new([4, 4], Vec.from_fn(16) { i => h.data[i % 9] })
+        assert compare(librosa.signal.convolve_nd(m, big)?, "ndconvolve_big")? == ""
+        assert compare(librosa.signal.convolve_nd(g, even)?, "ndconvolve_even")? == ""
+        assert compare(librosa.signal.convolve_nd(m, h, .{ mode: .Constant })?, "ndconvolve_cens")? == ""
+        for r in [(9u64, 20.0f64), (10, -13.5), (7, 45.0), (6, 90.0)] {
+            assert compare(librosa.signal.rotate(real("rotate_in_${r.0}")?, r.1)?, "rotate_${r.0}")? == ""
+        }
+    }
+}
+
+test "bad arguments fail" {
+    let x = librosa.Array.from_vec([1.0, 2.0, 3.0, 4.0])
+    let empty = librosa.Array.zeros([2, 0])
+    let sos = librosa.Array.new([1, 6], [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    assert (try librosa.signal.Window.parse("nonexistent")).is_err()
+    assert (try librosa.signal.Window.parse("kaiser")).is_err()
+    assert (try librosa.signal.get_window(.Hann, 0)).is_err()
+    assert (try librosa.signal.get_window(.Custom([1.0]), 2)).is_err()
+    assert (try librosa.signal.get_window(.KaiserBesselDerived(4.0), 8)).is_err()
+    assert (try librosa.signal.get_window(.KaiserBesselDerived(4.0), 7, false)).is_err()
+    assert (try librosa.signal.get_window(.Exponential { center: .Some(1.0) }, 8, false)).is_err()
+    assert (try librosa.signal.Boundary.parse("interp")).is_err()
+    assert (try librosa.signal.lfilter([], [1.0], x)).is_err()
+    assert (try librosa.signal.lfilter([1.0], [0.0], x)).is_err()
+    assert (try librosa.signal.lfilter_from([1.0, 1.0], [1.0], x, librosa.Array.zeros([2]))).is_err()
+    assert (try librosa.signal.lfilter_zi([1.0], [1.0, -1.0])).is_err()
+    assert (try librosa.signal.filtfilt([1.0, 1.0], [1.0], x)).is_err()
+    assert (try librosa.signal.sosfilt(x, x)).is_err()
+    assert (try librosa.signal.sosfilt(librosa.Array.zeros([1, 6]), x)).is_err()
+    assert (try librosa.signal.sosfilt_from(sos, x, librosa.Array.zeros([2, 2]))).is_err()
+    assert (try librosa.signal.sosfiltfilt(sos, librosa.Array.zeros([3]))).is_err()
+    assert (try librosa.signal.iirdesign([0.2], [0.3], 3.0, 1.0)).is_err()
+    assert (try librosa.signal.iirdesign([0.2, 0.4], [0.3, 0.5], 1.0, 40.0)).is_err()
+    assert (try librosa.signal.iirdesign([0.2], [1.3], 1.0, 40.0)).is_err()
+    assert (try librosa.signal.iirdesign([0.1, 0.6], [0.2, 0.5], 1.0, 40.0)) is .Err(.Unsupported(_))
+    assert (try librosa.signal.ellip(3, 1.0, 40.0, [0.5, 0.2], .Bandpass)).is_err()
+    assert (try librosa.signal.resample(x, 0)).is_err()
+    assert (try librosa.signal.resample_poly(x, 0, 1)).is_err()
+    assert (try librosa.signal.resample_sinc(x, 0.0, 1.0)).is_err()
+    assert (try librosa.signal.resample_sinc(empty, 2.0, 1.0)).is_err()
+    assert (try librosa.signal.convolve(x, [])).is_err()
+    assert (try librosa.signal.savgol_filter(x, 9, 1)).is_err()
+    assert (try librosa.signal.savgol_filter(x, 3, 3)).is_err()
+    assert (try librosa.signal.chirp([0.0], 0.0, 1.0, 5.0, .{ method: .Logarithmic })).is_err()
+    assert (try librosa.signal.dct(x, .{ dct_type: 5 })).is_err()
+    assert (try librosa.signal.dct(x, .{ dct_type: 4 })) is .Err(.Unsupported(_))
+    assert (try librosa.signal.dct(x, .{ axis: 1 })).is_err()
+    assert (try librosa.signal.dct(x, .{ dct_type: 1, n: .Some(1) })).is_err()
+    assert (try librosa.signal.median_filter(x, 0)).is_err()
+    assert (try librosa.signal.median_filter(x, 3, .{ origin: 2 })).is_err()
+    assert (try librosa.signal.median_filter(empty, 3)).is_err()
+    assert (try librosa.signal.percentile_filter(x, 101.0, 3)).is_err()
+    assert (try librosa.signal.convolve_nd(x, librosa.Array.zeros([2, 2]))).is_err()
+    assert (try librosa.signal.rotate(x, 10.0)).is_err()
+}

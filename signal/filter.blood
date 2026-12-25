@@ -1,0 +1,294 @@
+namespace librosa.signal
+
+/// A filtered signal with the state left at its end, ready to filter what follows.
+pub struct Filtered { pub y: librosa.Array, pub zf: librosa.Array }
+
+/// Transfer function coefficients scaled to `a[0] == 1` and padded to one length.
+priv struct Tf { b: Vec<f64>, a: Vec<f64> }
+
+priv fn normalized_tf(b: [f64], a: [f64]) -> Tf fails { librosa.Error } {
+    if b.is_empty() || a.is_empty() { fail bad_parameter("filter coefficients must not be empty") }
+    let lead = a[0]
+    if lead == 0.0 { fail bad_parameter("the first denominator coefficient must not be zero") }
+    let n = std.num.max(b.len(), a.len())
+    Tf {
+        b: Vec.from_fn(n) { i => if i < b.len() { b[i] / lead } else { 0.0 } }
+        a: Vec.from_fn(n) { i => if i < a.len() { a[i] / lead } else { 0.0 } }
+    }
+}
+
+/// Direct form II transposed. `z` holds one value fewer than the filter and is updated.
+priv fn run_tf(f: Tf, x: [f64], mut y: [f64], mut z: [f64]) {
+    let (b, a) = (f.b.view_of(), f.a.view_of())
+    let order = z.len()
+    if order == 0 {
+        for i in 0..x.len() { y[i] = b[0] * x[i] }
+        return
+    }
+    for i in 0..x.len() {
+        let v = x[i]
+        let out = b[0] * v + z[0]
+        for k in 1..order { z[k - 1] = z[k] + b[k] * v - a[k] * out }
+        z[order - 1] = b[order] * v - a[order] * out
+        y[i] = out
+    }
+}
+
+/// Filters along the last axis with numerator `b` and denominator `a`, starting at rest.
+pub fn lfilter(b: [f64], a: [f64], x: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    let f = normalized_tf(b, a)?
+    along(x, -1, x.cols()) { line, mut out =>
+        let z = Vec.filled<f64>(f.b.len() - 1, 0.0)
+        run_tf(f, line, mut out, mut z)
+    }?
+}
+
+/// `lfilter` from the state `zi`, whose last axis holds `max(len(a), len(b)) - 1` values. Give one
+/// state for every line of `x`, or a single one that all lines start from. `zf` has the
+/// leading axes of `x`.
+pub fn lfilter_from(b: [f64], a: [f64], x: librosa.Array, zi: librosa.Array) -> Filtered fails { librosa.Error } {
+    let f = normalized_tf(b, a)?
+    let order = f.b.len() - 1
+    if x.shape.is_empty() { fail bad_parameter("the input must have at least one axis") }
+    let n = x.cols()
+    let lines = librosa.shape_size(x.shape.view_of()[..x.shape.len() - 1])
+    if zi.cols() != order || (zi.data.len() != order && zi.data.len() != order * lines) {
+        fail bad_parameter("the initial state must hold $order values, or $order for each line")
+    }
+    let shared = zi.data.len() == order
+    let z: Vec<f64> = Vec.with_capacity(order * lines)
+    for r in 0..lines {
+        for k in 0..order { z.push(zi.data[if shared { k } else { r * order + k }]) }
+    }
+    let y = librosa.Array.zeros(x.shape.clone())
+    for r in 0..lines {
+        run_tf(f, x.row(r), mut y.data.slice_mut(r * n, (r + 1) * n), mut z.slice_mut(r * order, (r + 1) * order))
+    }
+    let shape = x.shape.clone()
+    shape[shape.len() - 1] = order
+    Filtered { y: move y, zf: librosa.Array.new(move shape, move z) }
+}
+
+/// The filter state that a unit step settles to.
+pub fn lfilter_zi(b: [f64], a: [f64]) -> Vec<f64> fails { librosa.Error } {
+    steady_state(normalized_tf(b, a)?)?
+}
+
+priv fn steady_state(f: Tf) -> Vec<f64> fails { librosa.Error } {
+    let (sb, sa) = (total(f.b), total(f.a))
+    if sa == 0.0 { fail bad_parameter("the filter has a pole at z = 1") }
+    let gain = sb / sa
+    let n = f.b.len()
+    let z = Vec.filled<f64>(n - 1, 0.0)
+    let run: f64 = 0.0
+    for back in 1..n {
+        let k = n - back
+        run += f.b[k] - gain * f.a[k]
+        z[k - 1] = run
+    }
+    z
+}
+
+priv fn total(xs: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for x in xs { s += x }
+    s
+}
+
+/// `x` continued by `edge` samples on both sides, point-reflected about its end values.
+priv fn odd_extension(x: [f64], edge: u64) -> Vec<f64> {
+    let n = x.len()
+    let out: Vec<f64> = Vec.with_capacity(n + 2 * edge)
+    for k in 0..edge { out.push(2.0 * x[0] - x[edge - k]) }
+    for v in x { out.push(v) }
+    for k in 0..edge { out.push(2.0 * x[n - 1] - x[n - 2 - k]) }
+    out
+}
+
+priv fn check_edge(x: librosa.Array, edge: u64) fails { librosa.Error } {
+    if x.cols() <= edge { fail bad_parameter("the input must be longer than the padding of $edge samples") }
+}
+
+/// Runs the filter forward and backward along the last axis, for zero phase and twice the
+/// attenuation. Edges get odd padding of `padlen` samples, by default three times the filter length.
+pub fn filtfilt(b: [f64], a: [f64], x: librosa.Array, padlen: Option<u64> = .None) -> librosa.Array fails { librosa.Error } {
+    let f = normalized_tf(b, a)?
+    let edge = padlen ?? 3 * f.b.len()
+    check_edge(x, edge)?
+    let zi = steady_state(f)?
+    along(x, -1, x.cols()) { line, mut out =>
+        there_and_back(line, edge, mut out) { u, mut v =>
+            let z = [k * u[0] for k in zi]
+            run_tf(f, u, mut v, mut z)
+        }
+    }?
+}
+
+/// Applies `run` to the extended line, then to its reversed result, and keeps the original span.
+priv fn there_and_back(x: [f64], edge: u64, mut out: [f64], run: ([f64], mut [f64]) -> () from {}) {
+    let ext = odd_extension(x, edge)
+    let y = Vec.filled<f64>(ext.len(), 0.0)
+    run(ext, mut y)
+    y.reverse()
+    run(y, mut ext)
+    let top = ext.len() - 1 - edge
+    for i in 0..x.len() { out[i] = ext[top - i] }
+}
+
+priv fn check_sos(sos: librosa.Array) -> u64 fails { librosa.Error } {
+    if sos.ndim() != 2 || sos.cols() != 6 || sos.shape[0] == 0 { fail bad_parameter("sos must have shape (n_sections, 6)") }
+    for s in 0..sos.shape[0] {
+        if sos.at(s, 3) != 1.0 { fail bad_parameter("sos[:, 3] must be all ones") }
+    }
+    sos.shape[0]
+}
+
+/// Cascade of direct form II transposed sections in place; `z` holds two values per section.
+priv fn run_sos(sos: [f64], mut y: [f64], mut z: [f64]) {
+    for s in 0..z.len() / 2 {
+        let (b0, b1, b2) = (sos[6 * s], sos[6 * s + 1], sos[6 * s + 2])
+        let (a1, a2) = (sos[6 * s + 4], sos[6 * s + 5])
+        let (z0, z1) = (z[2 * s], z[2 * s + 1])
+        for v in mut y {
+            let out = b0 * v + z0
+            z0 = b1 * v - a1 * out + z1
+            z1 = b2 * v - a2 * out
+            v = out
+        }
+        z[2 * s] = z0
+        z[2 * s + 1] = z1
+    }
+}
+
+/// Filters along the last axis with second-order sections of shape `(n_sections, 6)`.
+pub fn sosfilt(sos: librosa.Array, x: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    let sections = check_sos(sos)?
+    along(x, -1, x.cols()) { line, mut out =>
+        for i in 0..line.len() { out[i] = line[i] }
+        let z = Vec.filled<f64>(2 * sections, 0.0)
+        run_sos(sos.data, mut out, mut z)
+    }?
+}
+
+/// `sosfilt` from the state `zi`, of SciPy's shape `(n_sections, .., 2)`, or `(n_sections, 2)`
+/// to start every line alike. `zf` has the former shape.
+pub fn sosfilt_from(sos: librosa.Array, x: librosa.Array, zi: librosa.Array) -> Filtered fails { librosa.Error } {
+    let sections = check_sos(sos)?
+    if x.shape.is_empty() { fail bad_parameter("the input must have at least one axis") }
+    let lead = x.shape.view_of()[..x.shape.len() - 1]
+    let lines = librosa.shape_size(lead)
+    let want: Vec<u64> = [sections]
+    for d in lead { want.push(d) }
+    want.push(2)
+    let shared = zi.shape.view_of() == [sections, 2]
+    if !shared && zi.shape != want { fail bad_parameter("the initial state must have shape (n_sections, .., 2)") }
+    let n = x.cols()
+    let y = x.clone()
+    let zf = librosa.Array.zeros(move want)
+    let z = Vec.filled<f64>(2 * sections, 0.0)
+    for r in 0..lines {
+        for s in 0..sections {
+            let from = if shared { 2 * s } else { 2 * (s * lines + r) }
+            z[2 * s] = zi.data[from]
+            z[2 * s + 1] = zi.data[from + 1]
+        }
+        run_sos(sos.data, mut y.data.slice_mut(r * n, (r + 1) * n), mut z)
+        for s in 0..sections {
+            zf.data[2 * (s * lines + r)] = z[2 * s]
+            zf.data[2 * (s * lines + r) + 1] = z[2 * s + 1]
+        }
+    }
+    Filtered { y: move y, zf: move zf }
+}
+
+/// The cascade state, of shape `(n_sections, 2)`, that a unit step settles to.
+pub fn sosfilt_zi(sos: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    let sections = check_sos(sos)?
+    let zi = librosa.Array.zeros([sections, 2])
+    let scale: f64 = 1.0
+    for s in 0..sections {
+        let (b, a) = (sos.row(s)[0..3], sos.row(s)[3..6])
+        let z = lfilter_zi(b, a)?
+        zi.set(s, 0, scale * z[0])
+        zi.set(s, 1, scale * z[1])
+        scale *= total(b) / total(a)
+    }
+    zi
+}
+
+/// `filtfilt` for second-order sections, with SciPy's default odd padding.
+pub fn sosfiltfilt(sos: librosa.Array, x: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    let sections = check_sos(sos)?
+    let (zb, za): (u64, u64) = (0, 0)
+    for s in 0..sections {
+        if sos.at(s, 2) == 0.0 { zb += 1 }
+        if sos.at(s, 5) == 0.0 { za += 1 }
+    }
+    let edge = 3 * (2 * sections + 1 - std.num.min(zb, za))
+    check_edge(x, edge)?
+    let zi = sosfilt_zi(sos)?
+    along(x, -1, x.cols()) { line, mut out =>
+        there_and_back(line, edge, mut out) { u, mut v =>
+            for i in 0..u.len() { v[i] = u[i] }
+            let z = [k * u[0] for k in zi.data]
+            run_sos(sos.data, mut v, mut z)
+        }
+    }?
+}
+
+@derive(Copy)
+pub struct FreqzOptions {
+    /// How many equally spaced frequencies to evaluate.
+    pub wor_n: u64 = 512
+    /// Go all the way round the unit circle instead of stopping at the Nyquist frequency.
+    pub whole: bool = false
+    /// The sampling rate that sets the unit of `w`.
+    pub fs: f64 = 6.283185307179586
+}
+
+/// A frequency response: `h[i]` at frequency `w[i]`.
+pub struct Response { pub w: Vec<f64>, pub h: Vec<librosa.Complex> }
+
+priv fn freq_grid(opts: FreqzOptions) -> Vec<f64> {
+    let top = if opts.whole { opts.fs } else { opts.fs / 2.0 }
+    Vec.from_fn(opts.wor_n) { i => top * i.to_f64() / opts.wor_n.to_f64() }
+}
+
+/// The response of a transfer function.
+pub fn freqz(b: [f64], a: [f64], opts: FreqzOptions = .{}) -> Response {
+    let w = freq_grid(opts)
+    let h = freqz_at(b, a, w, opts.fs)
+    Response { w: move w, h: move h }
+}
+/// The response of a transfer function at the frequencies `w`, in the units of `fs`.
+pub fn freqz_at(b: [f64], a: [f64], w: [f64], fs: f64) -> Vec<librosa.Complex> {
+    [tf_response(b, a, librosa.Complex.from_polar(1.0, -2.0 * std.f64.PI * f / fs)) for f in w]
+}
+/// The response of second-order sections.
+pub fn freqz_sos(sos: librosa.Array, opts: FreqzOptions = .{}) -> Response fails { librosa.Error } {
+    let w = freq_grid(opts)
+    let h = freqz_sos_at(sos, w, opts.fs)?
+    Response { w: move w, h: move h }
+}
+/// The response of second-order sections at the frequencies `w`, in the units of `fs`.
+pub fn freqz_sos_at(sos: librosa.Array, w: [f64], fs: f64) -> Vec<librosa.Complex> fails { librosa.Error } {
+    let sections = check_sos(sos)?
+    let out: Vec<librosa.Complex> = Vec.with_capacity(w.len())
+    for f in w {
+        let z = librosa.Complex.from_polar(1.0, -2.0 * std.f64.PI * f / fs)
+        let h = librosa.Complex.new(1.0, 0.0)
+        for s in 0..sections { h = h.mul(tf_response(sos.row(s)[0..3], sos.row(s)[3..6], z)) }
+        out.push(h)
+    }
+    out
+}
+
+priv fn tf_response(b: [f64], a: [f64], z: librosa.Complex) -> librosa.Complex { horner(b, z).div(horner(a, z)) }
+priv fn horner(c: [f64], z: librosa.Complex) -> librosa.Complex {
+    let acc = librosa.COMPLEX_ZERO
+    for back in 1..=c.len() {
+        acc = acc.mul(z)
+        acc.re += c[c.len() - back]
+    }
+    acc
+}
