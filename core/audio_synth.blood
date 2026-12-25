@@ -96,7 +96,10 @@ pub fn tone(frequency: f64, options: ToneOptions) -> Array fails { Error } {
     let n = audio_synth_len(options.length, options.duration, options.sr)?
     let phi = options.phi ?? (0.0 - std.f64.HALF_PI)
     let w = std.f64.TAU * frequency
-    let y = [(w * i.to_f64() / options.sr + phi).cos() for i in 0..n]
+    let y = librosa.simd.build(n) { at, mut out =>
+        for i in 0..out.len() { out[i] = w * (at + i).to_f64() / options.sr + phi }
+        librosa.simd.cos(mut out)
+    }
     if options.taper {
         if !(frequency > 0.0) { fail .Parameter { message: "frequency=$frequency must be strictly positive when taper=true" } }
         let fade = std.num.min((options.sr / frequency).round_ties_even().to_u64(), n / 2)
@@ -142,23 +145,31 @@ pub fn chirp(options: ChirpOptions) -> Array fails { Error } {
     let phi = options.phi ?? (0.0 - std.f64.HALF_PI)
     let limited = options.weighting.is_some() || std.num.max(f0, f1) >= nyquist
     let n = audio_count(duration * sr)?
-    let y: Vec<f64> = Vec.with_capacity(n)
-    for i in 0..n {
-        let t = i.to_f64() / sr
-        let cycles = if options.linear {
-            f0 * t + 0.5 * ((f1 - f0) / duration) * t * t
-        } else if f0 == f1 {
-            f0 * t
+    let slope = 0.5 * ((f1 - f0) / duration)
+    let ratio = f1 / f0
+    let turns = duration / ratio.ln() * f0
+    let rise = Vec.filled<f64>(librosa.simd.BLOCK, 0.0)
+    let y = librosa.simd.build(n) { at, mut out =>
+        // How far the frequency has come at each sample: linearly from 0 to 1, or as a factor from 1 to `ratio`.
+        for i in 0..rise.len() { rise[i] = (at + i).to_f64() / sr / duration }
+        if !options.linear { librosa.simd.pow_base(ratio, mut rise) }
+        if options.linear || f0 == f1 {
+            for i in 0..out.len() {
+                let t = (at + i).to_f64() / sr
+                out[i] = f0 * t + (if options.linear { slope * t * t } else { 0.0 })
+            }
         } else {
-            duration / (f1 / f0).ln() * f0 * ((f1 / f0).pow(t / duration) - 1.0)
+            for i in 0..out.len() { out[i] = turns * (rise[i] - 1.0) }
         }
-        let x = (std.f64.TAU * cycles + phi).cos()
+        for v in mut out { v = std.f64.TAU * v + phi }
+        librosa.simd.cos(mut out)
         if limited {
-            let f = if options.linear { f0 + (f1 - f0) * (t / duration) } else { f0 * (f1 / f0).pow(t / duration) }
-            if options.weighting is .Some(w) { x *= if f < 30.0 { 0.0 } else { audio_synth_gain(f, w) } }
-            if f >= nyquist { x = 0.0 }
+            for i in 0..out.len() {
+                let f = if options.linear { f0 + (f1 - f0) * rise[i] } else { f0 * rise[i] }
+                if options.weighting is .Some(w) { out[i] *= if f < 30.0 { 0.0 } else { audio_synth_gain(f, w) } }
+                if f >= nyquist { out[i] = 0.0 }
+            }
         }
-        y.push(x)
     }
     Array.from_vec(move y)
 }

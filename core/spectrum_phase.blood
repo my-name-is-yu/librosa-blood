@@ -3,14 +3,30 @@ namespace librosa
 /// The magnitudes of `d`, raised to `power`, and its phases as complex numbers of magnitude 1, so that
 /// `d = magnitude * phase` for `power == 1`. The phase of 0 is 1.
 pub fn magphase(d: CArray, power: f64 = 1.0) -> (Array, CArray) {
-    let mag = d.abs()
-    let phase = CArray.zeros(d.shape.clone())
-    for i in 0..d.len() {
-        let (z, m) = (d.data[i], mag.data[i])
-        phase.data[i] = if m == 0.0 { Complex { re: 1.0, im: 0.0 } } else { Complex { re: z.re / m, im: z.im / m } }
+    let z = d.data.view_of()
+    let phase: Vec<Complex> = Vec.with_capacity(z.len())
+    let units = [COMPLEX_ZERO; 512]
+    let mag = librosa.simd.build(z.len()) { at, mut out =>
+        let n = out.len()
+        let from = z[at..at + n]
+        librosa.simd.abs(from, mut out)
+        spectrum_units(from, out, mut units[..n])
+        phase.items.copy_from_slice(at, units, 0, n)
+        librosa.simd.pow(mut out, power)
+    };
+    (Array { shape: d.shape.clone(), data: move mag }, CArray { shape: d.shape.clone(), data: move phase })
+}
+
+/// Each of `z` divided by its magnitude in `mag`, or 1 where that is 0.
+priv fn spectrum_units(z: [Complex], mag: [f64], mut out: [Complex]) {
+    let n = out.len()
+    let (from, size) = (z[..n], mag[..n])
+    for i in 0..n {
+        let (w, m) = (from[i], size[i])
+        let re = w.re / m
+        let im = w.im / m
+        out[i] = Complex { re: if m == 0.0 { 1.0 } else { re }, im: if m == 0.0 { 0.0 } else { im } }
     }
-    if power != 1.0 { for m in mut mag.data { m = m.pow(power) } }
-    (move mag, move phase)
 }
 
 /// Where the output frames of `phase_vocoder` lie, in input frames.

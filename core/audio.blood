@@ -385,9 +385,14 @@ pub struct MuOptions {
 pub fn mu_compress(x: Array, options: MuOptions) -> Array fails { Error } {
     let mu = options.mu
     if !(mu > 0.0) { fail .Parameter { message: "mu-law compression parameter mu=$mu must be strictly positive" } }
-    audio_check_unit(x)?
+    audio_check_unit(x.data)?
     let scale = mu.log1p()
-    let y = x.map { v => if v == 0.0 { 0.0 } else { ((mu * v.abs()).log1p() / scale).copysign(v) } }
+    let (m, span, zero) = (std.simd.f64x4.splat(mu), std.simd.f64x4.splat(scale), std.simd.f64x4.splat(0.0))
+    let data = librosa.simd.collect(x.data) { v =>
+        let y = librosa.simd.log1p_x4(m * librosa.simd.abs_x4(v)) / span
+        std.simd.f64x4.select(v == zero, zero, librosa.simd.copysign_x4(y, v))
+    }
+    let y = Array { shape: x.shape.clone(), data: move data }
     if !options.quantize { return y }
     // `np.digitize` over `1 + int(mu)` points evenly spaced on -1..=1.
     let points = (1.0 + mu).to_u64()
@@ -406,11 +411,22 @@ pub fn mu_compress(x: Array, options: MuOptions) -> Array fails { Error } {
 pub fn mu_expand(x: Array, options: MuOptions) -> Array fails { Error } {
     let mu = options.mu
     if !(mu > 0.0) { fail .Parameter { message: "inverse mu-law compression parameter mu=$mu must be strictly positive" } }
-    let y = if options.quantize { x.map { v => v * 2.0 / (1.0 + mu) } } else { x.clone() }
+    // Real values need no copy, only the integer codes are scaled first.
+    let scaled = if options.quantize { x.map { v => v * 2.0 / (1.0 + mu) } } else { Array.zeros([0]) }
+    let y = if options.quantize { scaled.data.view_of() } else { x.data.view_of() }
     audio_check_unit(y)?
-    y.map { v => if v == 0.0 { 0.0 } else { (((1.0 + mu).pow(v.abs()) - 1.0) / mu).copysign(v) } }
+    let base = librosa.simd.Base.new(1.0 + mu)
+    let (m, one, zero) = (std.simd.f64x4.splat(mu), std.simd.f64x4.splat(1.0), std.simd.f64x4.splat(0.0))
+    let data = librosa.simd.collect(y) { v =>
+        let r = (base.pow_x4(librosa.simd.abs_x4(v)) - one) / m
+        std.simd.f64x4.select(v == zero, zero, librosa.simd.copysign_x4(r, v))
+    }
+    Array { shape: x.shape.clone(), data: move data }
 }
 
-priv fn audio_check_unit(x: Array) fails { Error } {
-    for v in x.data { if v < -1.0 || v > 1.0 { fail .Parameter { message: "mu-law input $v must be in the range [-1, +1]" } } }
+priv fn audio_check_unit(x: [f64]) fails { Error } {
+    let odd: u64 = 0
+    for v in x { odd |= if v < -1.0 || v > 1.0 { 1 } else { 0 } }
+    if odd == 0 { return }
+    for v in x { if v < -1.0 || v > 1.0 { fail .Parameter { message: "mu-law input $v must be in the range [-1, +1]" } } }
 }

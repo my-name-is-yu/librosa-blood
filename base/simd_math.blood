@@ -1,0 +1,621 @@
+// Kernel: elementary functions evaluated in f64x4 lanes; a rare group with special values takes the scalar functions.
+// Reference: tests/simd_math_tests.blood#simd_reference
+// Test: tests/simd_math_tests.blood#vector maths matches the scalar functions on special values and random blocks
+/// Elementary functions applied to every element of a slice in place, four elements at a time.
+///
+/// Each works on any length and takes every `f64`: zeros of both signs, subnormals, infinities and NaN give what the
+/// scalar function in `std` gives. Ordinary numbers may differ from `std` in the last bits. The largest errors seen
+/// against 80-bit arithmetic are in the test file and lie below 0.9 ulp, except for `expm1` at 1.2 ulp.
+namespace librosa.simd
+
+/// Elements that the functions here handle at a time. A block and a copy of it fit into the first-level cache.
+pub const BLOCK: u64 = 512
+
+/// `n` numbers made block by block: `f(at, block)` sets the elements from `at` on, which start at 0.
+pub fn build(n: u64, f: (u64, mut [f64]) -> () from { f }) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let zeros = [0.0f64; 512]
+    let at: u64 = 0
+    while at < n {
+        let to = std.num.min(at + BLOCK, n)
+        out.items.copy_from_slice(at, zeros, 0, to - at)
+        f(at, mut out.slice_mut(at, to))
+        at = to
+    }
+    out
+}
+
+/// Copies `xs` block by block and calls `f` on each block of the copy, so that several passes over the elements
+/// stay in the cache.
+pub fn map(xs: [f64], f: (mut [f64]) -> () from { f }) -> Vec<f64> {
+    let n = xs.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let at: u64 = 0
+    while at < n {
+        let to = std.num.min(at + BLOCK, n)
+        out.items.copy_from_slice(at, xs, at, to - at)
+        f(mut out.slice_mut(at, to))
+        at = to
+    }
+    out
+}
+
+/// `f` of `xs`, four elements at a time and in one pass, which for large arrays is faster than several. The last group is
+/// filled up with ones.
+@inline(always)
+pub fn collect(xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    append(mut out, xs) { x => f(x) }
+    out
+}
+
+/// Appends `f` of `xs` to `out`, like `collect`.
+@inline(always)
+pub fn append(mut out: Vec<f64>, xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) {
+    let (n, at) = (xs.len(), out.len())
+    out.reserve(n)
+    let i: u64 = 0
+    while i < n {
+        let full = n - i >= 4
+        let y = f(if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) }).to_array()
+        if full { out.items.copy_from_slice(at + i, y, 0, 4) } else { out.items.copy_from_slice(at + i, y, 0, n - i) }
+        i += 4
+    }
+}
+
+/// Replaces `xs` by `f` of it, four elements at a time. The last group is filled up with ones.
+@inline(always)
+pub fn each(mut xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) {
+    let n = xs.len()
+    let i: u64 = 0
+    while i < n {
+        let full = n - i >= 4
+        let y = f(if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) })
+        if full { std.simd.f64x4.store_slice(y, mut xs, i) } else { store_rest(y, mut xs, i) }
+        i += 4
+    }
+}
+
+/// `e^x`.
+pub fn exp(mut xs: [f64]) { each(mut xs) { x => exp_x4(x) } }
+
+/// `e^x - 1`, accurate near zero.
+pub fn expm1(mut xs: [f64]) { each(mut xs) { x => expm1_x4(x) } }
+
+/// `base^x` for a constant `base`.
+pub fn pow_base(base: f64, mut xs: [f64]) {
+    let b = Base.new(base)
+    each(mut xs) { x => b.pow_x4(x) }
+}
+
+/// `x^y` for a constant exponent `y`.
+pub fn pow(mut xs: [f64], y: f64) {
+    if y == 1.0 { return }
+    if y == 2.0 {
+        for v in mut xs { v *= v }
+        return
+    }
+    if y == 0.5 { each(mut xs) { x => if ordinary(x) { x.sqrt() } else { by_lane(x, { v => v.pow(0.5) }) } } } else {
+        each(mut xs) { x => pow_x4(x, y) }
+    }
+}
+
+/// The natural logarithm.
+pub fn ln(mut xs: [f64]) { each(mut xs) { x => ln_x4(x) } }
+
+/// The logarithm to base 2, exact for powers of 2.
+pub fn log2(mut xs: [f64]) { each(mut xs) { x => log2_x4(x) } }
+
+/// The logarithm to base 10, exact for powers of 10.
+pub fn log10(mut xs: [f64]) { each(mut xs) { x => log10_x4(x) } }
+
+/// `ln(1 + x)`, accurate near zero.
+pub fn log1p(mut xs: [f64]) { each(mut xs) { x => log1p_x4(x) } }
+
+/// The sine of angles in radians.
+pub fn sin(mut xs: [f64]) {
+    each(mut xs) { x => if within(abs_x4(x), 0.0, NEAR) { sin_cos_lanes(x).0 } else { by_lane(x, { v => v.sin() }) } }
+}
+
+/// The cosine of angles in radians.
+pub fn cos(mut xs: [f64]) { each(mut xs) { x => cos_x4(x) } }
+
+@inline(always)
+pub fn exp_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if within(abs_x4(x), 0.0, 708.0) { exp_pair(x, splat(0.0)) } else { by_lane(x, { v => v.exp() }) }
+}
+
+@inline(always)
+pub fn expm1_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if within(abs_x4(x), 1e-15, 708.0) && within(x, -36.0, 708.0) { expm1_lanes(x) } else { by_lane(x, { v => v.expm1() }) }
+}
+
+@inline(always)
+pub fn ln_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if !ordinary(x) { return by_lane(x, { v => v.ln() }) }
+    let (k, f) = split(x)
+    let half = splat(0.5) * f * f
+    let tail = ln_tail(f, half)
+    fma(k, splat(LN2_HI), f - (half - fma(k, splat(LN2_LO), tail)))
+}
+
+@inline(always)
+pub fn log2_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if !ordinary(x) { return by_lane(x, { v => v.log2() }) }
+    let (k, hi, lo) = ln_parts(x)
+    let c = splat(LOG2_E)
+    let big = hi * c
+    let small = fma(hi, c, -big) + fma(lo, c, hi * splat(LOG2_E_REST))
+    let w = k + big
+    w + (((k - w) + big) + small)
+}
+
+@inline(always)
+pub fn log10_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if !ordinary(x) { return by_lane(x, { v => v.log10() }) }
+    let (k, hi, lo) = ln_parts(x)
+    let c = splat(LOG10_E)
+    let big = hi * c
+    let small = fma(hi, c, -big) + fma(lo, c, fma(hi, splat(LOG10_E_REST), k * splat(LOG10_2_LO)))
+    // This product is exact.
+    let y = k * splat(LOG10_2_HI)
+    let w = y + big
+    w + (((y - w) + big) + small)
+}
+
+@inline(always)
+pub fn log1p_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if within(x, -0.9, 1e15) { log1p_lanes(x) } else { by_lane(x, { v => v.log1p() }) }
+}
+
+@inline(always)
+pub fn cos_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if within(abs_x4(x), 0.0, NEAR) { sin_cos_lanes(x).1 } else { by_lane(x, { v => v.cos() }) }
+}
+
+/// `x^y`.
+@inline(always)
+pub fn pow_x4(x: simd<f64, 4>, y: f64) -> simd<f64, 4> {
+    if ordinary(x) {
+        let (hi, lo) = ln_pair(x)
+        let power = splat(y)
+        let p = power * hi
+        // An infinite product leaves this range too.
+        if within(abs_x4(p), 0.0, 708.0) { return exp_pair(p, fma(power, hi, -p) + power * lo) }
+    }
+    by_lane(x, { v => v.pow(y) })
+}
+
+/// A constant that is raised to many powers.
+@derive(Copy)
+pub struct Base {
+    priv base: f64
+    /// Its natural logarithm is `hi + lo`; NaN sends every power to the scalar function.
+    priv hi: f64
+    priv lo: f64
+}
+
+pub fn Base.new(base: f64) -> Base {
+    if !(base > 1e-300 && base < std.f64.INFINITY && base != 1.0) { return Base { base, hi: std.f64.NAN, lo: 0.0 } }
+    let (hi, lo) = ln_pair(splat(base))
+    Base { base, hi: hi.lane(0), lo: lo.lane(0) }
+}
+
+/// `b^x`.
+@inline(always)
+pub fn Base.pow_x4(b: Base, x: simd<f64, 4>) -> simd<f64, 4> {
+    let hi = splat(b.hi)
+    let p = x * hi
+    if within(abs_x4(p), 0.0, 708.0) { return exp_pair(p, fma(x, hi, -p) + x * splat(b.lo)) }
+    by_lane(x, { v => b.base.pow(v) })
+}
+
+/// The magnitude of each lane.
+@inline(always)
+pub fn abs_x4(x: simd<f64, 4>) -> simd<f64, 4> { by_lane(x, { v => v.abs() }) }
+
+/// `x` with the signs of `y`.
+@inline(always)
+pub fn copysign_x4(x: simd<f64, 4>, y: simd<f64, 4>) -> simd<f64, 4> { with_signs(abs_x4(x), y) }
+
+/// The largest element: NaN if there is a NaN, and minus infinity if there is nothing.
+pub fn max(xs: [f64]) -> f64 {
+    let (top, more, odd) = (splat(std.f64.NEG_INFINITY), splat(std.f64.NEG_INFINITY), splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let (a, b) = (std.simd.f64x4.load_slice(xs, i), std.simd.f64x4.load_slice(xs, i + 4))
+        top = pick(a > top, a, top)
+        more = pick(b > more, b, more)
+        // 0 until there is a NaN.
+        odd = odd + pick(a == a, splat(0.0), a) + pick(b == b, splat(0.0), b)
+        i += 8
+    }
+    let m = std.f64.maximum(top.reduce_max(), more.reduce_max()) + odd.reduce_add()
+    while i < xs.len() {
+        m = m.maximum(xs[i])
+        i += 1
+    }
+    m
+}
+
+/// The smallest element: NaN if there is a NaN, and infinity if there is nothing.
+pub fn min(xs: [f64]) -> f64 {
+    let (low, more, odd) = (splat(std.f64.INFINITY), splat(std.f64.INFINITY), splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let (a, b) = (std.simd.f64x4.load_slice(xs, i), std.simd.f64x4.load_slice(xs, i + 4))
+        low = pick(a < low, a, low)
+        more = pick(b < more, b, more)
+        odd = odd + pick(a == a, splat(0.0), a) + pick(b == b, splat(0.0), b)
+        i += 8
+    }
+    let m = std.f64.minimum(low.reduce_min(), more.reduce_min()) + odd.reduce_add()
+    while i < xs.len() {
+        m = m.minimum(xs[i])
+        i += 1
+    }
+    m
+}
+
+/// `mag * exp(i * angle)` for each angle in radians and its magnitude.
+pub fn polar(mag: [f64], angle: [f64], mut out: [librosa.Complex]) {
+    let n = out.len()
+    assert mag.len() == n && angle.len() == n
+    let i: u64 = 0
+    while i + 4 <= n {
+        let x = std.simd.f64x4.load_slice(angle, i)
+        if within(abs_x4(x), 0.0, NEAR) {
+            let m = std.simd.f64x4.load_slice(mag, i)
+            let (s, c) = sin_cos_lanes(x)
+            let (re, im) = ((m * c).to_array(), (m * s).to_array())
+            for k in 0..4u64 { out[i + k] = librosa.Complex { re: re[k], im: im[k] } }
+        } else {
+            for k in i..i + 4 { out[k] = librosa.Complex.from_polar(mag[k], angle[k]) }
+        }
+        i += 4
+    }
+    while i < n {
+        out[i] = librosa.Complex.from_polar(mag[i], angle[i])
+        i += 1
+    }
+}
+
+/// The magnitude of each complex number: `librosa.Complex.abs`, bit for bit.
+pub fn abs(z: [librosa.Complex], mut out: [f64]) {
+    let n = z.len()
+    assert out.len() == n
+    let at: u64 = 0
+    while at < n {
+        let to = std.num.min(at + BLOCK, n)
+        abs_block(z[at..to], mut out[at..to])
+        at = to
+    }
+}
+
+/// A loop that the compiler can vectorise as it stands.
+priv fn abs_block(z: [librosa.Complex], mut out: [f64]) {
+    let n = out.len()
+    let from = z[..n]
+    let odd: u64 = 0
+    for i in 0..n {
+        let (re, im) = (from[i].re, from[i].im)
+        let s = re * re + im * im
+        out[i] = s.sqrt()
+        odd |= if (s > 1e-280 && s < 1e280) || (re == 0.0 && im == 0.0) { 0 } else { 1 }
+    }
+    if odd != 0 { for i in 0..n { out[i] = from[i].abs() } }
+}
+
+/// The phase of each complex number in radians, between -pi and pi.
+pub fn angle(z: [librosa.Complex], mut out: [f64]) {
+    let n = z.len()
+    assert out.len() == n
+    let i: u64 = 0
+    while i + 4 <= n {
+        let (a, b, c, d) = (z[i], z[i + 1], z[i + 2], z[i + 3])
+        let x = std.simd.f64x4.from_array([a.re, b.re, c.re, d.re])
+        let y = std.simd.f64x4.from_array([a.im, b.im, c.im, d.im])
+        let (ax, ay) = (abs_x4(x), abs_x4(y))
+        let steep = ay > ax
+        let (big, small) = (pick(steep, ay, ax), pick(steep, ax, ay))
+        if within(big, 1e-280, 1e280) {
+            std.simd.f64x4.store_slice(angle_lanes(x, y, steep, big, small), mut out, i)
+        } else {
+            for k in i..i + 4 { out[k] = z[k].angle() }
+        }
+        i += 4
+    }
+    while i < n {
+        out[i] = z[i].angle()
+        i += 1
+    }
+}
+
+priv const SIGN: u64 = 1 << 63
+priv const EXPONENT: u64 = 0xfff0_0000_0000_0000
+priv const ONE: u64 = 0x3ff0_0000_0000_0000
+/// The bits of 2^52; an integer below 2^52 in the fraction field adds its value.
+priv const TWO_52: u64 = 0x4330_0000_0000_0000
+/// Added to the bits of a number, it carries into the exponent when the fraction lies above that of the root of 2.
+priv const HALF_ROOT: u64 = 0x0009_5f61_9980_c432
+/// `1.5 * 2^52`: a number much smaller than this is rounded to an integer when it is added.
+priv const ROUND: f64 = 6755399441055744.0
+
+/// `ln 2`, `log10 2` and `pi / 2` in pieces. All but the last have so few bits that the products with the integers
+/// they meet here are exact.
+priv const LN2_HI: f64 = 6.93147180369123816490e-01
+priv const LN2_LO: f64 = 1.90821492927058770002e-10
+priv const LOG10_2_HI: f64 = std.f64.from_bits(0x3fd3_4413_509f_6000)
+priv const LOG10_2_LO: f64 = std.f64.from_bits(0x3d59_fef3_11f1_2b36)
+priv const HALF_PI_A: f64 = 1.570796325802803
+priv const HALF_PI_B: f64 = 9.920935739593517e-10
+priv const HALF_PI_C: f64 = 5.721188709663575e-18
+priv const HALF_PI_D: f64 = 1.6446256936324258e-26
+/// Rounded constants, and what they lack to the exact values.
+priv const LOG2_E: f64 = 1.4426950408889634
+priv const LOG2_E_REST: f64 = 2.0355273740931033e-17
+priv const LOG10_E: f64 = 0.4342944819032518
+priv const LOG10_E_REST: f64 = 1.098319650216765e-17
+priv const HALF_PI: f64 = 1.5707963267948966
+priv const HALF_PI_REST: f64 = 6.123233995736766e-17
+
+/// Below this magnitude the reduction of angles is exact enough.
+priv const NEAR: f64 = 6.7e7
+
+@cold
+priv fn load_rest(xs: [f64], from: u64) -> simd<f64, 4> {
+    let v = [1.0f64; 4]
+    for i in from..xs.len() { v[i - from] = xs[i] }
+    std.simd.f64x4.from_array(v)
+}
+
+@cold
+priv fn store_rest(y: simd<f64, 4>, mut xs: [f64], from: u64) {
+    let v = y.to_array()
+    for i in from..xs.len() { xs[i] = v[i - from] }
+}
+
+/// `f` of each lane: work on the bits of a number, which the compiler turns into vector code, or special values.
+@inline(always)
+priv fn by_lane(x: simd<f64, 4>, f: f64 -> f64 from {}) -> simd<f64, 4> {
+    let v = x.to_array()
+    for k in 0..4u64 { v[k] = f(v[k]) }
+    std.simd.f64x4.from_array(v)
+}
+
+@inline(always)
+priv fn splat(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always)
+priv fn fma(a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.fma(a, b, c) }
+
+@inline(always)
+priv fn pick(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+
+/// Whether every lane lies between `low` and `high`, which NaN does not.
+@inline(always)
+priv fn within(x: simd<f64, 4>, low: f64, high: f64) -> bool { ((x >= splat(low)) & (x <= splat(high))).all() }
+
+/// Whether every lane is a normal positive number.
+@inline(always)
+priv fn ordinary(x: simd<f64, 4>) -> bool { within(x, std.f64.MIN_POSITIVE, std.f64.MAX) }
+
+/// `a * x + b`.
+@inline(always)
+priv fn line(x: simd<f64, 4>, a: f64, b: f64) -> simd<f64, 4> { fma(x, splat(a), splat(b)) }
+
+/// The rounded sum and its error.
+@inline(always)
+priv fn two_sum(a: simd<f64, 4>, b: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let s = a + b
+    let t = s - a;
+    (s, (a - (s - t)) + (b - t))
+}
+
+/// `(e^r - 1 - r) / r^2` for `|r| <= ln(2) / 2`, to within 2^-59 of `e^r`.
+@inline(always)
+priv fn exp_tail(r: simd<f64, 4>) -> simd<f64, 4> {
+    let q = r * r
+    let a = fma(line(r, 0.008333333333330065, 0.041666666666666664), q, line(r, 0.16666666666666669, 0.5))
+    let b = fma(line(r, 2.7557268480310024e-06, 2.4801587317135164e-05), q, line(r, 0.00019841269863040545, 0.0013888888888886554))
+    let c = fma(q, splat(2.091122972975856e-09), line(r, 2.5100375832561234e-08, 2.755728298405588e-07))
+    fma(fma(c, q * q, b), q * q, a)
+}
+
+/// `(z, r, r_lo)` with `x + x_lo = k ln 2 + r + r_lo`, where the lowest bits of `z` hold the integer `k`.
+@inline(always)
+priv fn exp_split(x: simd<f64, 4>, x_lo: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>, simd<f64, 4>) {
+    let z = fma(x, splat(LOG2_E), splat(ROUND))
+    let k = z - splat(ROUND)
+    let a = fma(k, splat(-LN2_HI), x)
+    let b = fma(k, splat(-LN2_LO), x_lo)
+    let r = a + b;
+    (z, r, (a - r) + b)
+}
+
+/// `e^(x + x_lo)` for `|x| <= 708` and an `x_lo` that is tiny beside 1.
+@inline(always)
+priv fn exp_pair(x: simd<f64, 4>, x_lo: simd<f64, 4>) -> simd<f64, 4> {
+    let (z, r, r_lo) = exp_split(x, x_lo)
+    let s = splat(1.0) + r
+    let y = s + fma(r * r, exp_tail(r), ((splat(1.0) - s) + r) + r_lo)
+    y * by_lane(z, { v => power_of_2(v, 1023) })
+}
+
+/// `2^(k + bias - 1023)` for the integer `k` in the lowest bits of `z`.
+@inline(always) @overflow(wrap)
+priv fn power_of_2(z: f64, bias: u64) -> f64 { std.f64.from_bits((z.to_bits() + bias) << 52) }
+
+@inline(always)
+priv fn expm1_lanes(x: simd<f64, 4>) -> simd<f64, 4> {
+    let (z, r, r_lo) = exp_split(x, splat(0.0))
+    let scale = by_lane(z, { v => power_of_2(v, 1023) })
+    let whole = scale - splat(1.0)
+    let sum = fma(scale, r, whole)
+    let rest = fma(scale, r, whole - sum) + ((scale - whole) - splat(1.0))
+    sum + fma(scale, fma(r * r, exp_tail(r), r_lo), rest)
+}
+
+/// Splits a normal positive `x` into `2^k * m` with `m` between the square roots of 1/2 and 2, and gives `(k, m - 1)`.
+@inline(always)
+priv fn split(x: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let k = by_lane(x, { v => std.f64.from_bits((v.to_bits().wrapping_add(HALF_ROOT) >> 52) | TWO_52) })
+    let m = by_lane(x, { v => std.f64.from_bits(v.to_bits().wrapping_sub(exponent(v))) });
+    (k - splat(4503599627370496.0 + 1023.0), m - splat(1.0))
+}
+
+/// The exponent bits of the `2^k` in `split`, less those of 1.
+@inline(always)
+priv fn exponent(x: f64) -> u64 { x.to_bits().wrapping_add(HALF_ROOT).wrapping_sub(ONE) & EXPONENT }
+
+/// `ln(1 + f) - (f - half)` with `half = f^2 / 2`, for `1 + f` between the square roots of 1/2 and 2.
+@inline(always)
+priv fn ln_tail(f: simd<f64, 4>, half: simd<f64, 4>) -> simd<f64, 4> {
+    let s = f / (splat(2.0) + f)
+    let z = s * s
+    let w = z * z
+    let low = line(z, 3.999999999940941908e-01, 6.666666666666735130e-01)
+    let mid = line(z, 2.222219843214978396e-01, 2.857142874366239149e-01)
+    let high = fma(w, splat(1.479819860511658591e-01), line(z, 1.531383769920937332e-01, 1.818357216161805012e-01))
+    s * fma(z, fma(fma(high, w, mid), w, low), half)
+}
+
+/// `(k, hi, lo)` with `ln x = k ln 2 + hi + lo` for a normal positive `x`.
+@inline(always)
+priv fn ln_parts(x: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>, simd<f64, 4>) {
+    let (k, f) = split(x)
+    let half = splat(0.5) * f * f
+    let hi = f - half;
+    (k, hi, ((f - hi) - half) + ln_tail(f, half))
+}
+
+/// `ln x` as an unevaluated sum, accurate to about 2^-64 of it, for a normal positive `x`.
+@inline(always)
+priv fn ln_pair(x: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let (k, f) = split(x)
+    // `s + s_lo = f / (2 + f)`, and `ln(1 + f) = 2 s (1 + s^2 / 3 + s^4 / 5 + ..)`.
+    let d = splat(2.0) + f
+    let d_lo = f - (d - splat(2.0))
+    let inverse = splat(1.0) / d
+    let s = f * inverse
+    let s_lo = (fma(-s, d, f) - s * d_lo) * inverse
+    let z = s * s
+    let two = s + s
+    let z_lo = fma(s, s, -z) + two * s_lo
+    let q = z * z
+    let low = fma(line(z, 0.07692303093788408, 0.09090909113659157), q, line(z, 0.11111111111068964, 0.142857142857143))
+    let high = fma(q, splat(0.057861707150757544), line(z, 0.05860663376054611, 0.06667108344052133))
+    let series = z * fma(high, q * q, low)
+    let fifth = splat(0.2) + series
+    let fifth_lo = ((splat(0.2) - fifth) + series) - splat(1.1102230246251566e-17)
+    let more = z * fifth
+    let more_lo = fma(z, fifth, -more) + fma(z, fifth_lo, z_lo * fifth)
+    let a = splat(0.3333333333333333) + more
+    let a_lo = ((splat(0.3333333333333333) - a) + more) + (more_lo + splat(1.850371707708594e-17))
+    let b = z * a
+    let b_lo = fma(z, a, -b) + fma(z, a_lo, z_lo * a)
+    let c = two * b
+    let two_lo = s_lo + s_lo
+    let c_lo = fma(two, b, -c) + fma(two, b_lo, two_lo * b)
+    let m = two + c
+    let m_lo = ((two - m) + c) + (c_lo + two_lo)
+    let whole = k * splat(LN2_HI)
+    let sum = whole + m
+    let rest = ((whole - sum) + m) + fma(k, splat(LN2_LO), m_lo)
+    let hi = sum + rest;
+    (hi, (sum - hi) + rest)
+}
+
+@inline(always)
+priv fn log1p_lanes(x: simd<f64, 4>) -> simd<f64, 4> {
+    // `1 + x = sum + rest` exactly, and `sum = 2^k * m`.
+    let (sum, rest) = two_sum(splat(1.0), x)
+    let (k, f) = split(sum)
+    let shrink = by_lane(sum, { v => std.f64.from_bits(ONE.wrapping_sub(exponent(v))) })
+    // `rest / sum`, for which four terms of the series of `1 / (1 + f)` are plenty.
+    let more = rest * shrink * fma(line(f, -1.0, 1.0), f * f, line(f, -1.0, 1.0))
+    let half = splat(0.5) * f * f
+    let (hi, lo) = two_sum(f, -half)
+    let (big, small) = two_sum(k * splat(LN2_HI), hi)
+    // The result has the sign of `x`, even for -0.
+    with_signs(big + (small + fma(k, splat(LN2_LO), lo + (ln_tail(f, half) + more))), x)
+}
+
+/// The sine and cosine of angles below `NEAR`.
+@inline(always)
+priv fn sin_cos_lanes(x: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    // `r + r_lo = x - turns * pi / 2`.
+    let quarter = fma(x, splat(0.6366197723675814), splat(ROUND))
+    let turns = quarter - splat(ROUND)
+    let (a, a_lo) = two_sum(fma(turns, splat(-HALF_PI_A), x), turns * splat(-HALF_PI_B))
+    let (b, b_lo) = two_sum(a, turns * splat(-HALF_PI_C))
+    let rest = fma(turns, splat(-HALF_PI_D), a_lo + b_lo)
+    let r = b + rest
+    let r_lo = (b - r) + rest
+    let z = r * r
+    let w = z * z
+    let half = splat(0.5) * z
+    let odd = fma(line(z, 1.58969099521155010221e-10, -2.50507602534068634195e-08), w, line(z, 2.75573137070700676789e-06, -1.98412698298579493134e-04))
+    let s_tail = fma(odd, w, line(z, 8.33333333332248946124e-03, -1.66666666666666324348e-01))
+    let s = r + fma(r * z, s_tail, r_lo * (splat(1.0) - half))
+    let even = fma(line(z, -1.13596475577881948265e-11, 2.08757232129817482790e-09), w, line(z, -2.75573143513906633035e-07, 2.48015872894767294178e-05))
+    let c_tail = fma(even, w, line(z, -1.38888888888741095749e-03, 4.16666666666666019037e-02))
+    let near_one = splat(1.0) - half
+    let c = near_one + (((splat(1.0) - near_one) - half) + fma(w, c_tail, -(r * r_lo)))
+    // Odd quarters swap the two, and each is negative for half of the quarters.
+    let (q, sv, cv) = (quarter.to_array(), s.to_array(), c.to_array())
+    let sine = [turned(q[0], 0, sv[0], cv[0]), turned(q[1], 0, sv[1], cv[1]), turned(q[2], 0, sv[2], cv[2]), turned(q[3], 0, sv[3], cv[3])]
+    let cosine = [turned(q[0], 1, sv[0], cv[0]), turned(q[1], 1, sv[1], cv[1]), turned(q[2], 1, sv[2], cv[2]), turned(q[3], 1, sv[3], cv[3])];
+    // The reduction loses the sign of -0.
+    (pick(x == splat(0.0), x, std.simd.f64x4.from_array(sine)), std.simd.f64x4.from_array(cosine))
+}
+
+/// `sin(r + (k + more) pi / 2)` from the sine and cosine of `r`, for the integer `k` in the lowest bits of `quarter`.
+@inline(always) @overflow(wrap)
+priv fn turned(quarter: f64, more: u64, sine: f64, cosine: f64) -> f64 {
+    let q = quarter.to_bits() + more
+    let (s, c) = (sine.to_bits(), cosine.to_bits())
+    std.f64.from_bits(s ^ ((s ^ c) & (0 - (q & 1))) ^ ((q & 2) << 62))
+}
+
+/// The phase of `x + iy`, where `big` and `small` are the larger and the smaller magnitude of the two and `steep` says
+/// that `y` has the larger one.
+@inline(always)
+priv fn angle_lanes(
+    x: simd<f64, 4>, y: simd<f64, 4>, steep: simd<bool, 4>, big: simd<f64, 4>, small: simd<f64, 4>
+) -> simd<f64, 4> {
+    let zero = splat(0.0)
+    // The angle from the nearer axis is `atan(t + t_lo)` or `pi / 4 + atan(t + t_lo)`.
+    let far = small > splat(0.4142135623730951) * big
+    let over = pick(far, small - big, small)
+    let under = pick(far, small + big, big)
+    let over_lo = pick(far, small - (over + big), zero)
+    let under_lo = pick(far, small - (under - big), zero)
+    let inverse = splat(1.0) / under
+    let t = over * inverse
+    let t_lo = (fma(-t, under, over) + (over_lo - t * under_lo)) * inverse
+    let z = t * t
+    let q = z * z
+    let low = fma(line(z, 1.11111104054623557880e-01, -1.42857142725034663711e-01), q, line(z, 1.99999999998764832476e-01, -3.33333333333329318027e-01))
+    let mid = fma(line(z, 5.83357013379057348645e-02, -6.66107313738753120669e-02), q, line(z, 7.69187620504482999495e-02, -9.09088713343650656196e-02))
+    let high = fma(q, splat(-1.62858201153657823623e-02), line(z, 3.65315727442169155270e-02, -4.97687799461593236017e-02))
+    let tail = fma(t * z, fma(fma(high, q * q, mid), q * q, low), t_lo)
+    // Turned into the angle from the positive x axis, `turns * pi / 2 + sign * (t + tail)`.
+    let eighth = pick(far, splat(0.5), zero)
+    let turn = pick(steep, splat(1.0) - eighth, eighth)
+    let left = by_lane(x, { v => std.f64.from_bits(ONE | (v.to_bits() & SIGN)) }) < zero
+    let turns = pick(left, splat(2.0) - turn, turn)
+    let sign = pick(steep, splat(-1.0), splat(1.0)) * pick(left, splat(-1.0), splat(1.0))
+    let whole = turns * splat(HALF_PI)
+    let sum = fma(sign, t, whole)
+    let r = sum + (fma(sign, t, whole - sum) + fma(sign, tail, fma(turns, splat(HALF_PI), -whole) + turns * splat(HALF_PI_REST)))
+    with_signs(r, y)
+}
+
+/// Makes each lane of `x` negative where the one of `y` is, even if that is -0.
+@inline(always)
+priv fn with_signs(x: simd<f64, 4>, y: simd<f64, 4>) -> simd<f64, 4> {
+    let (v, w) = (x.to_array(), y.to_array())
+    for k in 0..4u64 { v[k] = std.f64.from_bits(v[k].to_bits() | (w[k].to_bits() & SIGN)) }
+    std.simd.f64x4.from_array(v)
+}

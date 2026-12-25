@@ -1,0 +1,177 @@
+namespace librosa.tests
+
+@derive(Copy, Eq, Show)
+priv enum SimdOp { Exp, Expm1, Ln, Log2, Log10, Log1p, Sin, Cos, Base(f64), Power(f64) }
+
+priv fn simd_reference(op: SimdOp, x: f64) -> f64 {
+    match op {
+        .Exp => x.exp()
+        .Expm1 => x.expm1()
+        .Ln => x.ln()
+        .Log2 => x.log2()
+        .Log10 => x.log10()
+        .Log1p => x.log1p()
+        .Sin => x.sin()
+        .Cos => x.cos()
+        .Base(b) => b.pow(x)
+        .Power(y) => x.pow(y)
+    }
+}
+
+priv fn simd_run(op: SimdOp, mut xs: [f64]) {
+    match op {
+        .Exp => librosa.simd.exp(mut xs)
+        .Expm1 => librosa.simd.expm1(mut xs)
+        .Ln => librosa.simd.ln(mut xs)
+        .Log2 => librosa.simd.log2(mut xs)
+        .Log10 => librosa.simd.log10(mut xs)
+        .Log1p => librosa.simd.log1p(mut xs)
+        .Sin => librosa.simd.sin(mut xs)
+        .Cos => librosa.simd.cos(mut xs)
+        .Base(b) => librosa.simd.pow_base(b, mut xs)
+        .Power(y) => librosa.simd.pow(mut xs, y)
+    }
+}
+
+/// How many `f64` lie between two numbers; 0 for two NaN, and the largest `u64` when signs or finiteness differ.
+priv fn simd_ulps(a: f64, b: f64) -> u64 {
+    if a.is_nan() && b.is_nan() { return 0 }
+    let (x, y) = (a.to_bits(), b.to_bits())
+    if x == y { return 0 }
+    if a.is_nan() || b.is_nan() || x >> 63 != y >> 63 { return std.u64.MAX }
+    if x > y { x - y } else { y - x }
+}
+
+/// The largest difference from the scalar function in ulp, and where it is.
+priv fn simd_worst(op: SimdOp, xs: [f64]) -> (u64, f64) {
+    let out = librosa.simd.map(xs) { mut part => simd_run(op, mut part) }
+    assert out.len() == xs.len()
+    let (worst, at): (u64, f64) = (0, 0.0)
+    for i in 0..xs.len() {
+        let gap = simd_ulps(out[i], simd_reference(op, xs[i]))
+        if gap > worst {
+            worst = gap
+            at = xs[i]
+        }
+    }
+    (worst, at)
+}
+
+/// The most ulp that any function may be away from the one in `std`, which has an error of its own. Against 80-bit
+/// arithmetic on 1.2 million arguments each, the largest errors were 0.79 ulp for `exp`, 0.75 for `pow_base` and `pow`,
+/// 0.82 for `ln`, 0.80 for `log2`, 0.68 for `log10`, 0.78 for `log1p`, 0.77 for `sin`, `cos` and `angle`, and 1.13 for
+/// `expm1`.
+priv const SIMD_LIMIT: u64 = 2
+
+const SIMD_SPECIAL: [f64; 44] = [
+    0.0, -0.0, 5e-324, -5e-324, 1e-310, -1e-310, 2.2250738585072014e-308, 1.7976931348623157e308, -1.7976931348623157e308,
+    std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN, 1.0, -1.0, -0.9999999999999999, 0.9999999999999999,
+    1.0000000000000002, 2.0, 0.5, -0.5, 10.0, 100.0, 1e22, 1e-17, -1e-17, 709.782712893384, 709.7827128933841, -708.4,
+    -745.1332191019411, -745.1332191019412, -745.2, -1e300, 1024.0, 308.25, 308.26, -323.0, -324.0, 1.5707963267948966,
+    3.141592653589793, 0.7853981633974483, 67108863.9, 67108864.0, 1e15, 14.0,
+]
+
+const SIMD_OPS: [SimdOp; 21] = [
+    .Exp, .Expm1, .Ln, .Log2, .Log10, .Log1p, .Sin, .Cos, .Base(10.0), .Base(256.0), .Base(2.0), .Base(0.3), .Base(1.0),
+    .Base(-2.0), .Base(0.0), .Power(0.5), .Power(0.98), .Power(-1.5), .Power(3.0), .Power(0.0), .Power(1e300),
+]
+
+test "vector maths matches the scalar functions on special values and random blocks" {
+    let rng = std.rand.seeded(11)
+    for op in SIMD_OPS {
+        // Special values on their own, so that no slow path of a neighbour hides the fast one, and all together.
+        for x in SIMD_SPECIAL {
+            let (gap, at) = simd_worst(op, [x, x, x, x, x])
+            assert gap <= SIMD_LIMIT || "$op of $at is $gap ulp off" == ""
+        }
+        let (gap, at) = simd_worst(op, SIMD_SPECIAL)
+        assert gap <= SIMD_LIMIT || "$op of $at is $gap ulp off" == ""
+        for n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 15, 17, 511, 512, 513, 5000] {
+            let sign: Vec<f64> = [if rng.unit() < 0.5 { -1.0 } else { 1.0 } for _ in 0..n]
+            let blocks: Vec<Vec<f64>> = [
+                [rng.unit() * 40.0 - 20.0 for _ in 0..n], [rng.unit() * 1500.0 - 760.0 for _ in 0..n],
+                [sign[i] * 10.0f64.pow(rng.unit() * 30.0 - 25.0) for i in 0..n], [rng.unit() for _ in 0..n],
+                [10.0f64.pow(rng.unit() * 600.0 - 300.0) for _ in 0..n], [sign[i] * rng.unit() * 6e7 for i in 0..n],
+                [0.7 + 0.8 * rng.unit() for _ in 0..n]
+            ]
+            for xs in blocks {
+                let (gap, at) = simd_worst(op, xs)
+                assert gap <= SIMD_LIMIT || "$op of $at is $gap ulp off" == ""
+            }
+        }
+    }
+}
+
+test "sines next to multiples of a quarter turn keep their precision" {
+    let xs = [(k.to_f64() - 20000.0) * 1.5707963267948966 for k in 0..40000u64]
+    for x in [6381956970095103.0f64 / 134217728.0 / 2.0, 51819.0 * 1.5707963267948966, 42000000.0 * 1.5707963267948966] { xs.push(x) }
+    for op in [SimdOp.Sin, SimdOp.Cos] {
+        let (gap, at) = simd_worst(op, xs)
+        assert gap <= SIMD_LIMIT || "$op of $at is $gap ulp off" == ""
+    }
+}
+
+test "the exact cases of vector powers and logarithms are exact" {
+    let whole = [k.to_f64() - 30.0 for k in 0..61u64]
+    let twos = librosa.simd.map(whole) { mut part => librosa.simd.pow_base(2.0, mut part) }
+    for i in 0..61 { assert twos[i] == whole[i].exp2() }
+    let tens = librosa.simd.map(whole[30..53]) { mut part => librosa.simd.pow_base(10.0, mut part) }
+    let power: f64 = 1.0
+    for x in tens {
+        assert x == power
+        power *= 10.0
+    }
+    librosa.simd.log10(mut tens)
+    for i in 0..tens.len() { assert tens[i] == i.to_f64() }
+    librosa.simd.log2(mut twos)
+    assert twos == whole
+}
+
+test "vector magnitudes, phases and polar forms match the scalar functions" {
+    let rng = std.rand.seeded(5)
+    let special: Vec<f64> = [0.0, -0.0, 5e-324, -1e-310, 1e-200, -1e200, 1e300, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN, 1.0, -3.0]
+    let z: Vec<librosa.Complex> = []
+    for re in special { for im in special { z.push(librosa.Complex.new(re, im)) } }
+    let cases: Vec<Vec<librosa.Complex>> = [[w] for w in z]
+    cases.push(move z)
+    for n in [0u64, 1, 2, 3, 4, 5, 6, 7, 511, 513, 4000] {
+        cases.push([librosa.Complex.new(rng.unit() - 0.5, rng.unit() - 0.5) for _ in 0..n])
+        // Real, imaginary and diagonal numbers.
+        cases.push([librosa.Complex.new((rng.below(3)).to_f64() - 1.0, (rng.below(3)).to_f64() - 1.0) for _ in 0..n])
+    }
+    for z in cases {
+        let (abs, angle) = (Vec.filled<f64>(z.len(), -1.0), Vec.filled<f64>(z.len(), -1.0))
+        librosa.simd.abs(z, mut abs)
+        librosa.simd.angle(z, mut angle)
+        let out = Vec.filled<librosa.Complex>(z.len(), librosa.COMPLEX_ZERO)
+        librosa.simd.polar(abs, angle, mut out)
+        for i in 0..z.len() {
+            assert simd_ulps(abs[i], z[i].abs()) == 0
+            assert simd_ulps(angle[i], z[i].angle()) <= 2 || "the phase of ${z[i]} is ${angle[i]}, not ${z[i].angle()}" == ""
+            let want = librosa.Complex.from_polar(abs[i], angle[i])
+            assert simd_ulps(out[i].re, want.re) <= 2 && simd_ulps(out[i].im, want.im) <= 2 || "the polar form of ${z[i]} is ${out[i]}" == ""
+        }
+    }
+}
+
+test "vector extremes match a plain search and pass NaN on" {
+    let rng = std.rand.seeded(3)
+    for n in [0u64, 1, 2, 7, 8, 9, 16, 100, 1001] {
+        let xs = [rng.unit() - 0.5 for _ in 0..n]
+        let (low, high) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+        for x in xs {
+            low = low.minimum(x)
+            high = high.maximum(x)
+        }
+        assert librosa.simd.min(xs) == low && librosa.simd.max(xs) == high
+        for k in 0..n {
+            let kept = xs[k]
+            for v in [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN] {
+                xs[k] = v
+                assert if v.is_nan() { librosa.simd.min(xs).is_nan() && librosa.simd.max(xs).is_nan() }
+                    else if v > 0.0 { librosa.simd.max(xs) == v } else { librosa.simd.min(xs) == v }
+            }
+            xs[k] = kept
+        }
+    }
+}
