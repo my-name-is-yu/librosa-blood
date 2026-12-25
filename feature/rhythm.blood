@@ -238,9 +238,15 @@ pub fn tempo(source: TempoSource, options: TempoOptions = .{}) -> librosa.Array 
         let first = bpms.find_index({ b => b < limit }) ?? 0
         for k in 0..first { logprior[k] = std.f64.NEG_INFINITY }
     }
-    librosa.util.reduce_axis(tg, -2, { v =>
-        bpms[librosa.util.argmax([(1e6 * v[k]).log1p() + logprior[k] for k in 0..v.len()])?]
-    })?
+    librosa.util.reduce_axis(tg, -2, { v => bpms[librosa.util.argmax(rhythm_scores(v, logprior))?] })?
+}
+
+/// How likely each lag of a column of a tempogram is, given the logarithms `prior` of what was expected.
+priv fn rhythm_scores(column: [f64], prior: [f64]) -> Vec<f64> {
+    let million = std.simd.f64x4.splat(1e6)
+    let out = librosa.simd.collect(column) { x => librosa.simd.log1p_x4(million * x) }
+    for k in 0..out.len() { out[k] += prior[k] }
+    out
 }
 
 priv fn rhythm_tempo_tempogram(

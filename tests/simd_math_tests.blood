@@ -59,7 +59,7 @@ priv fn simd_worst(op: SimdOp, xs: [f64]) -> (u64, f64) {
 
 /// The most ulp that any function may be away from the one in `std`, which has an error of its own. Against 80-bit
 /// arithmetic on 1.2 million arguments each, the largest errors were 0.79 ulp for `exp`, 0.75 for `pow_base` and `pow`,
-/// 0.82 for `ln`, 0.80 for `log2`, 0.68 for `log10`, 0.78 for `log1p`, 0.77 for `sin`, `cos` and `angle`, and 1.13 for
+/// 0.82 for `ln`, 0.80 for `log2`, 0.74 for `log10`, 0.88 for `log1p`, 0.78 for `sin`, `cos` and `angle`, and 0.83 for
 /// `expm1`.
 priv const SIMD_LIMIT: u64 = 2
 
@@ -172,6 +172,67 @@ test "vector extremes match a plain search and pass NaN on" {
                     else if v > 0.0 { librosa.simd.max(xs) == v } else { librosa.simd.min(xs) == v }
             }
             xs[k] = kept
+        }
+    }
+}
+
+test "decibels of odd lengths and special values match the formula" {
+    let rng = std.rand.seeded(4)
+    for n in [1u64, 2, 3, 5, 8, 13, 600] {
+        let s = librosa.Array.new([3, n], [(rng.unit() * 40.0 - 30.0).exp() for _ in 0..3 * n])
+        let db = librosa.power_to_db(s, .{ ref: .Value(2.0) })?
+        let want = s.map { v => 10.0 * v.max(1e-10).log10() - 10.0 * 2.0f64.log10() }
+        let floor = want.max() - 80.0
+        assert librosa.testkit.diff(db, want.map { v => v.max(floor) }, 1e-13, 1e-12) == ""
+        assert librosa.testkit.diff(librosa.db_to_power(db, 2.0), db.map { v => 2.0 * 10.0f64.pow(0.1 * v) }, 1e-14, 0.0) == ""
+        // The weights follow the rows, whichever elements share a level.
+        let weights = librosa.frequency_weighting_all([100.0, 1000.0, 9000.0], .{ kind: .A })
+        for axes in [librosa.ReferenceAxes.All, .Axes([-1]), .Axes([0]), .Axes([])] {
+            let options = librosa.PowerToDbOptions { axes: match axes { .All => .All, .Auto => .Auto, .Axes(a) => .Axes(a.clone()) } }
+            let plain = librosa.power_to_db(s, options)?
+            let got = librosa.perceptual_weighting(s, [100.0, 1000.0, 9000.0], .{ db: move options })?
+            for r in 0..3 { for c in 0..n { assert (got.at(r, c) - plain.at(r, c) - weights[r]).abs() < 1e-12 } }
+        }
+    }
+    // A NaN spreads through `top_db`, but only then.
+    let s = librosa.Array.from_vec([1.0, 0.0, std.f64.NAN, 10.0, -5.0])
+    for v in librosa.power_to_db(s)?.data { assert v.is_nan() }
+    let open = librosa.power_to_db(s, .{ top_db: .None })?
+    assert open.data[0] == 0.0 && open.data[1] == -100.0 && open.data[2].is_nan() && open.data[3] == 10.0 && open.data[4] == -100.0
+    assert librosa.power_to_db(librosa.Array.from_vec([std.f64.INFINITY, 1.0]))?.data == [std.f64.INFINITY, std.f64.INFINITY]
+}
+
+test "filters without feedback match the sum they stand for" {
+    let rng = std.rand.seeded(6)
+    for order in 1..7u64 {
+        for n in [1u64, 2, 6, 7, 8, 511, 512, 513, 1030] {
+            let b = [rng.unit() - 0.5 for _ in 0..order + 1]
+            let x = librosa.Array.from_vec([rng.unit() - 0.5 for _ in 0..n])
+            let zi = librosa.Array.from_vec([rng.unit() for _ in 0..order])
+            let f = librosa.signal.lfilter_from(b, [1.0], x, zi)?
+            for i in 0..n + order {
+                let want: f64 = if i < order { zi.data[i] } else { 0.0 }
+                for k in 0..order + 1 { if k <= i && i - k < n { want += b[k] * x.data[i - k] } }
+                let got = if i < n { f.y.data[i] } else { f.zf.data[i - n] }
+                assert (got - want).abs() < 1e-14
+            }
+        }
+    }
+}
+
+test "cosine transforms do not depend on how lines are grouped" {
+    let rng = std.rand.seeded(8)
+    for shape in [(1u64, 1u64), (1, 7), (3, 5), (5, 4), (9, 6), (2, 3)] {
+        let (rows, inner) = shape
+        for kind in 1..5u64 {
+            let x = librosa.Array.new([rows, 12, inner], [rng.unit() for _ in 0..rows * 12 * inner])
+            let all = librosa.signal.dct(x, .{ dct_type: kind, norm: .Ortho, axis: 1, n: .Some(10) })?
+            assert all.shape == [rows, 10, inner]
+            for r in 0..rows { for c in 0..inner {
+                let line = librosa.Array.from_vec([x.data[(r * 12 + i) * inner + c] for i in 0..12])
+                let one = librosa.signal.dct(line, .{ dct_type: kind, norm: .Ortho, n: .Some(10) })?
+                for i in 0..10 { assert all.data[(r * 10 + i) * inner + c] == one.data[i] }
+            } }
         }
     }
 }

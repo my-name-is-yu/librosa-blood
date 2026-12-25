@@ -680,12 +680,7 @@ pub fn griffinlim_cqt(C: Array, options: GriffinLimCqtOptions = GriffinLimCqtOpt
         length: o.length
         res_type: o.res_type
     })?
-    let angles = CArray.zeros(C.shape.clone())
-    let rng = std.rand.seeded(o.seed)
-    for i in 0..C.len() {
-        let phase = if o.init == .Random { 2.0 * std.f64.PI * rng.unit() } else { 0.0 }
-        angles.data[i] = Complex.from_polar(C.data[i], phase)
-    }
+    let angles = spectrum_first_guess(C, o.init, o.seed)
     if o.n_iter == 0 { return constantq_synthesize(synthesis, angles)? }
     let analysis = constantq_analysis(.{
         sr: o.sr
@@ -709,11 +704,8 @@ pub fn griffinlim_cqt(C: Array, options: GriffinLimCqtOptions = GriffinLimCqtOpt
         if rebuilt.shape != C.shape {
             fail constantq_bad("the transform of the reconstructed signal has ${rebuilt.cols()} frames, not ${C.cols()}")
         }
-        for i in 0..C.len() {
-            // `previous` is zero in the first iteration.
-            let z = rebuilt.data[i].sub(previous.data[i].scale(pull))
-            angles.data[i] = z.scale(1.0 / (z.abs() + std.f64.MIN_POSITIVE)).scale(C.data[i])
-        }
+        // `previous` is zero in the first iteration.
+        spectrum_next_guess(C.data, rebuilt.data, previous.data, pull, mut angles.data)
         previous = move rebuilt
     }
     constantq_synthesize(synthesis, angles)?

@@ -5,7 +5,7 @@
 ///
 /// Each works on any length and takes every `f64`: zeros of both signs, subnormals, infinities and NaN give what the
 /// scalar function in `std` gives. Ordinary numbers may differ from `std` in the last bits. The largest errors seen
-/// against 80-bit arithmetic are in the test file and lie below 0.9 ulp, except for `expm1` at 1.2 ulp.
+/// against 80-bit arithmetic are in the test file and lie below 0.9 ulp.
 namespace librosa.simd
 
 /// Elements that the functions here handle at a time. A block and a copy of it fit into the first-level cache.
@@ -44,7 +44,7 @@ pub fn map(xs: [f64], f: (mut [f64]) -> () from { f }) -> Vec<f64> {
 /// filled up with ones.
 @inline(always)
 pub fn collect(xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) -> Vec<f64> {
-    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    let out: Vec<f64> = Vec.with_capacity(xs.len() + 4)
     append(mut out, xs) { x => f(x) }
     out
 }
@@ -53,14 +53,19 @@ pub fn collect(xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) -> Vec<f
 @inline(always)
 pub fn append(mut out: Vec<f64>, xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) {
     let (n, at) = (xs.len(), out.len())
-    out.reserve(n)
-    let i: u64 = 0
-    while i < n {
-        let full = n - i >= 4
-        let y = f(if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) }).to_array()
-        if full { out.items.copy_from_slice(at + i, y, 0, 4) } else { out.items.copy_from_slice(at + i, y, 0, n - i) }
-        i += 4
+    out.reserve(n + 4)
+    let rest = load_rest(xs, n / 4 * 4).to_array()
+    // First the full groups, then the filled up one, whose surplus is cut off in the end.
+    for part in 0..2u64 {
+        let from = if part == 0 { xs[..n / 4 * 4] } else { rest[..] }
+        let i: u64 = 0
+        while i + 4 <= from.len() {
+            let y = f(std.simd.f64x4.load_slice(from, i)).to_array()
+            out.items.copy_from_slice(out.len(), y, 0, 4)
+            i += 4
+        }
     }
+    out.truncate(at + n)
 }
 
 /// Appends `f` of the pairs of elements of `xs` and `ys`, which have the same length, to `out`, like `collect`.
@@ -68,16 +73,18 @@ pub fn append(mut out: Vec<f64>, xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> fr
 pub fn append_pairs(mut out: Vec<f64>, xs: [f64], ys: [f64], f: (simd<f64, 4>, simd<f64, 4>) -> simd<f64, 4> from { f }) {
     let (n, at) = (xs.len(), out.len())
     assert ys.len() == n
-    out.reserve(n)
-    let i: u64 = 0
-    while i < n {
-        let full = n - i >= 4
-        let x = if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) }
-        let y = if full { std.simd.f64x4.load_slice(ys, i) } else { load_rest(ys, i) }
-        let r = f(x, y).to_array()
-        if full { out.items.copy_from_slice(at + i, r, 0, 4) } else { out.items.copy_from_slice(at + i, r, 0, n - i) }
-        i += 4
+    out.reserve(n + 4)
+    let (rest, other) = (load_rest(xs, n / 4 * 4).to_array(), load_rest(ys, n / 4 * 4).to_array())
+    for part in 0..2u64 {
+        let (from, with) = if part == 0 { (xs[..n / 4 * 4], ys[..n / 4 * 4]) } else { (rest[..], other[..]) }
+        let i: u64 = 0
+        while i + 4 <= from.len() {
+            let y = f(std.simd.f64x4.load_slice(from, i), std.simd.f64x4.load_slice(with, i)).to_array()
+            out.items.copy_from_slice(out.len(), y, 0, 4)
+            i += 4
+        }
     }
+    out.truncate(at + n)
 }
 
 /// Replaces `xs` by `f` of it, four elements at a time. The last group is filled up with ones.
@@ -445,11 +452,11 @@ priv fn two_sum(a: simd<f64, 4>, b: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>
     (s, (a - (s - t)) + (b - t))
 }
 
-/// `(e^r - 1 - r) / r^2` for `|r| <= ln(2) / 2`, to within 2^-59 of `e^r`.
+/// `(e^r - 1 - r) / r^2` for `|r| <= ln(2) / 2`, to within 2^-59 of `e^r`, if `half` is 0.5. With 0, it lacks the term 1/2.
 @inline(always)
-priv fn exp_tail(r: simd<f64, 4>) -> simd<f64, 4> {
+priv fn exp_tail(r: simd<f64, 4>, half: f64) -> simd<f64, 4> {
     let q = r * r
-    let a = fma(line(r, 0.008333333333330065, 0.041666666666666664), q, line(r, 0.16666666666666669, 0.5))
+    let a = fma(line(r, 0.008333333333330065, 0.041666666666666664), q, line(r, 0.16666666666666669, half))
     let b = fma(line(r, 2.7557268480310024e-06, 2.4801587317135164e-05), q, line(r, 0.00019841269863040545, 0.0013888888888886554))
     let c = fma(q, splat(2.091122972975856e-09), line(r, 2.5100375832561234e-08, 2.755728298405588e-07))
     fma(fma(c, q * q, b), q * q, a)
@@ -471,7 +478,7 @@ priv fn exp_split(x: simd<f64, 4>, x_lo: simd<f64, 4>) -> (simd<f64, 4>, simd<f6
 priv fn exp_pair(x: simd<f64, 4>, x_lo: simd<f64, 4>) -> simd<f64, 4> {
     let (z, r, r_lo) = exp_split(x, x_lo)
     let s = splat(1.0) + r
-    let y = s + fma(r * r, exp_tail(r), ((splat(1.0) - s) + r) + r_lo)
+    let y = s + fma(r * r, exp_tail(r, 0.5), ((splat(1.0) - s) + r) + r_lo)
     y * by_lane(z, { v => power_of_2(v, 1023) })
 }
 
@@ -486,7 +493,11 @@ priv fn expm1_lanes(x: simd<f64, 4>) -> simd<f64, 4> {
     let whole = scale - splat(1.0)
     let sum = fma(scale, r, whole)
     let rest = fma(scale, r, whole - sum) + ((scale - whole) - splat(1.0))
-    sum + fma(scale, fma(r * r, exp_tail(r), r_lo), rest)
+    // The square is large enough beside the result for its rounding error to count.
+    let q = r * r
+    let half = splat(0.5) * scale
+    let (big, small) = two_sum(sum, half * q)
+    big + fma(scale, fma(q, exp_tail(r, 0.0), r_lo), rest + small + half * fma(r, r, -q))
 }
 
 /// Splits a normal positive `x` into `2^k * m` with `m` between the square roots of 1/2 and 2, and gives `(k, m - 1)`.

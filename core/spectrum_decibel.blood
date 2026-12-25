@@ -154,7 +154,7 @@ priv fn spectrum_to_db(
     base = spectrum_levels(base, squared, amin)
     if runs {
         // Logarithms keep the order, so the peak is known before the first one is taken.
-        let (out, cols): (Vec<f64>, u64) = (Vec.with_capacity(s.len()), s.cols())
+        let (out, cols): (Vec<f64>, u64) = (Vec.with_capacity(s.len() + 4), s.cols())
         let by_row = !weights.is_empty() && s.len() > 0 && groups.size % cols == 0
         for g in 0..count {
             let xs = s.data.view_of()[g * groups.size..(g + 1) * groups.size]

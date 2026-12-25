@@ -106,9 +106,11 @@ pub fn phasor(
     angles: librosa.Array, mag: Option<librosa.Array> = .None
 ) -> librosa.CArray fails { librosa.Error } {
     let out = Vec.filled<librosa.Complex>(angles.len(), librosa.COMPLEX_ZERO)
-    if mag is .Some(m) && m.shape == angles.shape {
-        librosa.simd.polar(m.data, angles.data, mut out)
-        return librosa.CArray.new(angles.shape.clone(), move out)
+    if mag is .Some(m) {
+        if m.shape == angles.shape {
+            librosa.simd.polar(m.data, angles.data, mut out)
+            return librosa.CArray.new(angles.shape.clone(), move out)
+        }
     }
     librosa.simd.polar(Vec.filled<f64>(angles.len(), 1.0), angles.data, mut out)
     if mag is .Some(m) {

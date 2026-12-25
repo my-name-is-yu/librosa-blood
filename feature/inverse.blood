@@ -10,7 +10,7 @@ priv fn inverse_solve(
 ) -> librosa.Array fails { librosa.Error } {
     if power == 0.0 { fail inverse_bad("power must not be zero") }
     let x = librosa.util.nnls(basis, target)?
-    if power != 1.0 { for v in mut x.data { v = v.pow(1.0 / power) } }
+    librosa.simd.pow(mut x.data, 1.0 / power)
     x
 }
 
