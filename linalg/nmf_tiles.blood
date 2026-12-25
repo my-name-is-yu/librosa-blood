@@ -10,7 +10,7 @@ priv const SWEEP_STRIPS: u64 = 8
 /// Parts of a strip that `rows_times` and `cols_times` combine with all components at a time, for the first-level cache.
 /// `rows_times` takes fewer when it reads ahead.
 priv const ROWS_PARTS: u64 = 11
-priv const AHEAD_PARTS: u64 = 5
+priv const AHEAD_PARTS: u64 = 7
 priv const COLS_PARTS: u64 = 3
 /// Elements of a part in one cache line, and the lines of a part.
 priv const LINE: u64 = 8
