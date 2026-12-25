@@ -1,0 +1,140 @@
+namespace librosa.tests
+
+test "logfrequency_spectrogram and pitch_spectrogram match librosa" {
+    provide { std.sys.Host } {
+        let (y, s) = (feature_fix("y")?, feature_fix("S")?)
+        let sr = FEATURE_SR
+        let r = librosa.feature.logfrequency_spectrogram(.Audio(y), .{ sr, n_fft: 256, hop_length: 300 })?
+        assert feature_diff(r, "logfreq")? == ""
+        r = librosa.feature.logfrequency_spectrogram(.Audio(y), .{
+            sr, n_fft: 201, hop_length: 350, win_length: .Some(150), window: .Hamming, center: false, power: 1.0
+            n_bins: .Some(30), bins_per_octave: 9, fmin: .Some(90.0), tuning: .None, filter_window: .Hann, norm: .None
+        })?
+        assert feature_diff(r, "logfreq_odd")? == ""
+        r = librosa.feature.logfrequency_spectrogram(.Spectrogram(s), .{
+            sr, tuning: .Some(0.3), n_bins: .Some(20), fmin: .Some(220.0)
+        })?
+        assert feature_diff(r, "logfreq_given")? == ""
+
+        r = librosa.feature.pitch_spectrogram(.Audio(y), .{ sr, n_fft: 256, hop_length: 300 })?
+        assert feature_diff(r, "pitch")? == ""
+        r = librosa.feature.pitch_spectrogram(.Audio(y), .{
+            sr, n_fft: 201, hop_length: 350, win_length: .Some(150), window: .Hamming, center: false, power: 1.0
+            n_pitches: 30, fmin: .Some(90.0), tuning: .None, filter_window: .Triangle, norm: .Slaney
+        })?
+        assert feature_diff(r, "pitch_odd")? == ""
+        r = librosa.feature.pitch_spectrogram(.Spectrogram(s), .{
+            sr, tuning: .None, n_pitches: 30, fmin: .Some(300.0), intervals: .Ji5, norm: .P(1.0)
+        })?
+        assert feature_diff(r, "pitch_just")? == ""
+    }
+}
+
+test "chroma_stft matches librosa" {
+    provide { std.sys.Host } {
+        let (y, s) = (feature_fix("y")?, feature_fix("S")?)
+        let sr = FEATURE_SR
+        let r = librosa.feature.chroma_stft(.Audio(y), .{ sr, n_fft: 256, hop_length: 300 })?
+        assert feature_diff(r, "chroma_stft")? == ""
+        r = librosa.feature.chroma_stft(.Audio(y), .{
+            sr, n_fft: 201, hop_length: 350, win_length: .Some(150), window: .Hamming, center: false, norm: .None
+            tuning: .Some(0.2), n_chroma: 24, ctroct: 4.0, octwidth: .None, base_c: false
+        })?
+        assert feature_diff(r, "chroma_stft_odd")? == ""
+        r = librosa.feature.chroma_stft(.Spectrogram(s), .{ sr, norm: .Some(.P(1.0)) })?
+        assert feature_diff(r, "chroma_stft_S")? == ""
+    }
+}
+
+test "chroma from given transforms matches librosa" {
+    provide { std.sys.Host } {
+        let c = feature_fix("C")?
+        let r = librosa.feature.chroma_cqt(.Spectrogram(c), .{ bins_per_octave: .Some(24) })?
+        assert feature_diff(r, "chroma_C")? == ""
+        r = librosa.feature.chroma_cqt(.Spectrogram(c), .{
+            bins_per_octave: .Some(20), n_chroma: 10, fmin: .Some(50.0), norm: .Some(.P(2.0)), threshold: .Some(2.5)
+            window: .Some(librosa.Array.from_vec([1.0, 2.0, 1.0]))
+        })?
+        assert feature_diff(r, "chroma_C_opt")? == ""
+        r = librosa.feature.chroma_cqt(.Spectrogram(c), .{ bins_per_octave: .None, norm: .None, threshold: .None })?
+        assert feature_diff(r, "chroma_C_none")? == ""
+
+        r = librosa.feature.chroma_cens(.Spectrogram(c), .{ bins_per_octave: .Some(12) })?
+        assert feature_diff(r, "cens_C")? == ""
+        r = librosa.feature.chroma_cens(.Spectrogram(c), .{
+            bins_per_octave: .Some(24), fmin: .Some(70.0), norm: .None, win_len_smooth: .Some(4), smoothing_window: .Hamming
+        })?
+        assert feature_diff(r, "cens_C_opt")? == ""
+        r = librosa.feature.chroma_cens(.Spectrogram(c), .{ bins_per_octave: .Some(24), win_len_smooth: .None })?
+        assert feature_diff(r, "cens_C_raw")? == ""
+
+        r = librosa.feature.chroma_vqt(.Spectrogram(c), .{ intervals: .Ji3, bins_per_octave: 10 })?
+        assert feature_diff(r, "chroma_V")? == ""
+        r = librosa.feature.chroma_vqt(.Spectrogram(c), .{
+            intervals: .Ratios([1.0, 1.25, 1.5, 1.8]), fmin: .Some(100.0), norm: .Some(.P(1.0)), threshold: .Some(9.0)
+        })?
+        assert feature_diff(r, "chroma_V_opt")? == ""
+
+        let chroma = librosa.util.fix_length(c, 12, .{ axis: 1 })?
+        r = librosa.feature.tonnetz(.Spectrogram(chroma))?
+        assert feature_diff(r, "tonnetz_C")? == ""
+        chroma = librosa.util.fix_length(c, 7, .{ axis: 1 })?
+        r = librosa.feature.tonnetz(.Spectrogram(chroma))?
+        assert feature_diff(r, "tonnetz_C7")? == ""
+    }
+}
+
+test "chroma from audio matches librosa" {
+    provide { std.sys.Host } {
+        let y = feature_fix("y")?
+        // Python rounds the wavelets to complex64.
+        let (rtol, atol) = (0.0f64, 2e-6f64)
+        let base = librosa.feature.ChromaCqtOptions {
+            sr: FEATURE_SR, fmin: .Some(130.0), hop_length: 501, n_octaves: 3
+        }
+        let r = librosa.feature.chroma_cqt(.Audio(y), .{ bins_per_octave: .Some(24), tuning: .Some(0.1), ..base.clone() })?
+        assert feature_diff(r, "chroma_cqt", rtol, atol)? == ""
+        r = librosa.feature.chroma_cqt(.Audio(y), .{ cqt_mode: .Hybrid, ..base.clone() })?
+        assert feature_diff(r, "chroma_hybrid", rtol, atol)? == ""
+        assert feature_diff(librosa.feature.tonnetz(.Audio(y), base)?, "tonnetz", rtol, atol)? == ""
+        r = librosa.feature.chroma_cens(.Audio(y), .{
+            sr: FEATURE_SR, fmin: .Some(130.0), hop_length: 501, n_octaves: 3, win_len_smooth: .Some(2), norm: .Some(.Inf)
+        })?
+        assert feature_diff(r, "cens", rtol, atol)? == ""
+        r = librosa.feature.chroma_vqt(.Audio(y), .{
+            sr: FEATURE_SR, fmin: .Some(130.0), hop_length: 501, n_octaves: 3, intervals: .Pythagorean, gamma: .Some(3.0)
+        })?
+        assert feature_diff(r, "chroma_vqt", rtol, atol)? == ""
+        r = librosa.feature.chroma_vqt(.Audio(y), .{
+            sr: FEATURE_SR, fmin: .Some(130.0), hop_length: 501, n_octaves: 3, intervals: .Ratios([1.0, 1.2, 1.5])
+        })?
+        assert feature_diff(r, "chroma_vqt_ratios", rtol, atol)? == ""
+        let left = librosa.Array.from_slice(y.row(0))
+        // The soxr resampler of Python is only approximated.
+        r = librosa.feature.chroma_cqt(.Audio(left), .{ sr: FEATURE_SR, n_octaves: 6 })?
+        assert feature_diff(r, "chroma_cqt_even", 0.0, 1e-3)? == ""
+    }
+}
+
+test "chroma features refuse bad arguments" {
+    let y = librosa.Array.filled([3000], 0.5)
+    let c = librosa.Array.filled([24, 3], 1.0)
+    assert is_parameter_error(try librosa.feature.chroma_stft(.Audio(y), .{ n_chroma: 0 }))
+    assert is_parameter_error(try librosa.feature.chroma_stft(.Spectrogram(y)))
+    assert is_parameter_error(try librosa.feature.chroma_cqt(.Spectrogram(y)))
+    assert is_parameter_error(try librosa.feature.tonnetz(.Spectrogram(y)))
+    assert is_parameter_error(try librosa.feature.tonnetz(.Spectrogram(librosa.Array.zeros([0, 3]))))
+    assert is_parameter_error(try librosa.feature.chroma_cqt(.Spectrogram(c), .{ n_chroma: 0 }))
+    assert is_parameter_error(try librosa.feature.chroma_cqt(.Spectrogram(c), .{ bins_per_octave: .Some(35) }))
+    assert is_parameter_error(try librosa.feature.chroma_cqt(.Audio(y), .{ n_octaves: std.u64.MAX }))
+    assert is_parameter_error(try librosa.feature.chroma_cqt(.Audio(y), .{ n_octaves: 0 }))
+    assert is_parameter_error(try librosa.feature.chroma_cens(.Spectrogram(c), .{ win_len_smooth: .Some(0) }))
+    assert is_parameter_error(try librosa.feature.chroma_cens(.Spectrogram(c), .{ win_len_smooth: .Some(std.u64.MAX) }))
+    assert is_parameter_error(try librosa.feature.chroma_vqt(.Spectrogram(c), .{ intervals: .Ratios([]) }))
+    assert is_parameter_error(try librosa.feature.chroma_vqt(.Spectrogram(y), .{ intervals: .Equal }))
+    assert is_parameter_error(try librosa.feature.logfrequency_spectrogram(.Audio(y), .{ fmin: .Some(-1.0) }))
+    assert is_parameter_error(try librosa.feature.logfrequency_spectrogram(.Audio(y), .{ bins_per_octave: 0 }))
+    assert is_parameter_error(try librosa.feature.logfrequency_spectrogram(.Audio(y), .{ bins_per_octave: 0, tuning: .None }))
+    assert is_parameter_error(try librosa.feature.pitch_spectrogram(.Audio(y), .{ n_pitches: 0 }))
+    assert is_parameter_error(try librosa.feature.pitch_spectrogram(.Audio(y), .{ bins_per_octave: 0 }))
+}

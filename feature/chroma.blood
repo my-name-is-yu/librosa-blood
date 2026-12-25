@@ -1,0 +1,219 @@
+namespace librosa.feature
+
+pub struct ChromaStftOptions {
+    pub sr: f64 = 22050.0
+    /// The norm each frame is scaled by.
+    pub norm: Option<librosa.util.Norm> = .Some(.Inf)
+    pub n_fft: u64 = 2048
+    pub hop_length: u64 = 512
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+    /// Deviation from A440 in fractions of a chroma bin, estimated from the spectrogram by default.
+    pub tuning: Option<f64> = .None
+    pub n_chroma: u64 = 12
+    /// This and the fields below are those of `librosa.filters.ChromaOptions`.
+    pub ctroct: f64 = 5.0
+    pub octwidth: Option<f64> = .Some(2.0)
+    pub base_c: bool = true
+}
+
+/// The energy of each pitch class, `(.., n_chroma, n_frames)`, in a signal or in a given power spectrogram.
+pub fn chroma_stft(
+    source: librosa.SpectrogramSource, options: ChromaStftOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let r = spectral_input(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode, 2.0)?
+    let tuning = match o.tuning {
+        .Some(t) => t
+        .None => spectral_tuning(r.s, o.sr, o.n_chroma)?
+    }
+    let basis = librosa.filters.chroma(o.sr, r.n_fft, .{
+        n_chroma: o.n_chroma, tuning, ctroct: o.ctroct, octwidth: o.octwidth, base_c: o.base_c
+    })?
+    chroma_scale(spectral_project(basis, r.s)?, o.norm)?
+}
+
+priv fn chroma_scale(
+    chroma: librosa.Array, norm: Option<librosa.util.Norm>
+) -> librosa.Array fails { librosa.Error } {
+    librosa.util.normalize(chroma, .{ norm, axis: .Some(-2) })?
+}
+
+/// Which transform `chroma_cqt` starts from.
+@derive(Copy, Eq, Show)
+pub enum CqtMode {
+    /// `librosa.cqt`.
+    Full
+    /// `librosa.hybrid_cqt`.
+    Hybrid
+}
+
+pub struct ChromaCqtOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// The lowest frequency in Hz; C1 by default.
+    pub fmin: Option<f64> = .None
+    /// The norm each frame is scaled by.
+    pub norm: Option<librosa.util.Norm> = .Some(.Inf)
+    /// Energies below this become zero before scaling.
+    pub threshold: Option<f64> = .Some(0.0)
+    /// Deviation from A440 in fractions of a transform bin, estimated from the signal by default.
+    pub tuning: Option<f64> = .None
+    pub n_chroma: u64 = 12
+    pub n_octaves: u64 = 7
+    /// Smooths the map from transform bins to pitch classes, as in `librosa.filters.PitchToChromaOptions`.
+    pub window: Option<librosa.Array> = .None
+    /// A multiple of `n_chroma`; `.None` means `n_chroma` itself.
+    pub bins_per_octave: Option<u64> = .Some(36)
+    pub cqt_mode: CqtMode = .Full
+}
+
+/// The energy of each pitch class, `(.., n_chroma, n_frames)`, in a signal or in given constant-Q magnitudes.
+pub fn chroma_cqt(
+    source: librosa.SpectrogramSource, options: ChromaCqtOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let bins_per_octave = o.bins_per_octave ?? o.n_chroma
+    if o.n_chroma == 0 || bins_per_octave % o.n_chroma != 0 {
+        fail spectral_bad("bins_per_octave=$bins_per_octave must be an integer multiple of n_chroma=${o.n_chroma}")
+    }
+    let c = match source {
+        .Spectrogram(c) => c.to_owned()
+        .Audio(y) => {
+            let cq = librosa.CqtOptions {
+                sr: o.sr, hop_length: o.hop_length, fmin: o.fmin, n_bins: .Some(chroma_bins(o.n_octaves, bins_per_octave)?)
+                bins_per_octave, tuning: o.tuning
+            }
+            (match o.cqt_mode { .Full => librosa.cqt(y, cq)?, .Hybrid => fail .Unsupported { message: "TODO" } }).abs()
+        }
+    }
+    let folding = librosa.filters.PitchToChromaOptions {
+        bins_per_octave, n_chroma: o.n_chroma, fmin: o.fmin, window: o.window.clone()
+    }
+    chroma_scale(chroma_fold(c, folding, o.threshold)?, o.norm)?
+}
+
+priv fn chroma_bins(n_octaves: u64, bins_per_octave: u64) -> u64 fails { librosa.Error } {
+    n_octaves.checked_mul(bins_per_octave) catch { _ => fail spectral_bad("n_octaves=$n_octaves is too large") }
+}
+
+/// Adds the bins of each pitch class of `c` up.
+priv fn chroma_fold(
+    c: librosa.Array, folding: librosa.filters.PitchToChromaOptions, threshold: Option<f64>
+) -> librosa.Array fails { librosa.Error } {
+    if c.ndim() < 2 { fail spectral_bad("a constant-Q transform must have at least two axes") }
+    let out = spectral_project(librosa.filters.pitch_to_chroma(c.rows(), folding)?, c)?
+    if threshold is .Some(low) { for x in mut out.data { if x < low { x = 0.0 } } }
+    out
+}
+
+pub struct ChromaCensOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// This and the fields below are as in `ChromaCqtOptions`.
+    pub fmin: Option<f64> = .None
+    pub tuning: Option<f64> = .None
+    pub n_chroma: u64 = 12
+    pub n_octaves: u64 = 7
+    pub bins_per_octave: Option<u64> = .Some(36)
+    pub cqt_mode: CqtMode = .Full
+    pub window: Option<librosa.Array> = .None
+    /// The norm each frame is scaled by in the end.
+    pub norm: Option<librosa.util.Norm> = .Some(.P(2.0))
+    /// How many frames to smooth over; `.None` does not smooth.
+    pub win_len_smooth: Option<u64> = .Some(41)
+    pub smoothing_window: librosa.signal.Window = .Hann
+}
+
+/// Chroma energy normalized statistics, `(.., n_chroma, n_frames)`: `chroma_cqt` with unit sums, quantized and
+/// smoothed in time. Takes a signal or constant-Q magnitudes.
+pub fn chroma_cens(
+    source: librosa.SpectrogramSource, options: ChromaCensOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    if o.win_len_smooth is .Some(n) && (n == 0 || n > SPECTRAL_MAX_FRAME) {
+        fail spectral_bad("win_len_smooth=$n must be a positive integer or None")
+    }
+    let chroma = chroma_cqt(source, .{
+        sr: o.sr, hop_length: o.hop_length, fmin: o.fmin, norm: .None, tuning: o.tuning, n_chroma: o.n_chroma
+        n_octaves: o.n_octaves, window: o.window.clone(), bins_per_octave: o.bins_per_octave, cqt_mode: o.cqt_mode
+    })?
+    let cens = chroma_scale(chroma, .Some(.P(1.0)))?
+    for x in mut cens.data { x = chroma_quantized(x) }
+    if o.win_len_smooth is .Some(n) {
+        let win = librosa.filters.get_window(o.smoothing_window, n + 2, false)?
+        let sum: f64 = 0.0
+        for w in win { sum += w }
+        for w in mut win { w /= sum }
+        cens = librosa.signal.convolve1d(cens, win, .{ mode: .Constant })?
+    }
+    chroma_scale(cens, o.norm)?
+}
+
+/// A quarter for each of the thresholds 0.4, 0.2, 0.1 and 0.05 that `x` exceeds.
+priv fn chroma_quantized(x: f64) -> f64 {
+    let n: f64 = 0.0
+    for step in [0.4f64, 0.2, 0.1, 0.05] { if x > step { n += 0.25 } }
+    n
+}
+
+pub struct ChromaVqtOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// The lowest frequency in Hz; C1 by default.
+    pub fmin: Option<f64> = .None
+    /// The tuning system. One pitch class is returned for each interval in an octave.
+    pub intervals: librosa.IntervalSet
+    /// The norm each frame is scaled by.
+    pub norm: Option<librosa.util.Norm> = .Some(.Inf)
+    /// Energies below this become zero before scaling.
+    pub threshold: Option<f64> = .Some(0.0)
+    pub n_octaves: u64 = 7
+    /// Ignored for `IntervalSet.Ratios`, which has as many bins as ratios.
+    pub bins_per_octave: u64 = 12
+    /// The bandwidth offset of `librosa.vqt`.
+    pub gamma: Option<f64> = .Some(0.0)
+}
+
+/// The energy of each pitch class of a tuning system, `(.., bins_per_octave, n_frames)`, in a signal or in given
+/// variable-Q magnitudes.
+pub fn chroma_vqt(source: librosa.SpectrogramSource, options: ChromaVqtOptions) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let bins_per_octave = if o.intervals is .Ratios(r) { r.len() } else { o.bins_per_octave }
+    let v = match source {
+        .Spectrogram(v) => v.to_owned()
+        .Audio(y) => librosa.vqt(y, .{
+            sr: o.sr, hop_length: o.hop_length, fmin: o.fmin, n_bins: .Some(chroma_bins(o.n_octaves, bins_per_octave)?)
+            intervals: o.intervals.clone(), gamma: o.gamma, bins_per_octave
+        })?.abs()
+    }
+    let folding = librosa.filters.PitchToChromaOptions { bins_per_octave, n_chroma: bins_per_octave, fmin: o.fmin }
+    chroma_scale(chroma_fold(v, folding, o.threshold)?, o.norm)?
+}
+
+/// Tonal centroids: the position of each frame, `(.., 6, n_frames)`, on the circles of fifths, of minor thirds and
+/// of major thirds, two coordinates each. Takes a signal, which goes through `chroma_cqt` with `options`, or a
+/// chromagram.
+pub fn tonnetz(
+    source: librosa.SpectrogramSource, options: ChromaCqtOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let chroma = match source {
+        .Spectrogram(c) => c.to_owned()
+        .Audio(_) => chroma_cqt(source, options)?
+    }
+    if chroma.ndim() < 2 || chroma.rows() == 0 { fail spectral_bad("a chromagram must have pitch classes and frames") }
+    let n = chroma.rows()
+    let phi = librosa.Array.zeros([6, n])
+    for r in 0..6 {
+        let step: f64 = match r / 2 { 0 => 7.0 / 6.0, 1 => 3.0 / 2.0, _ => 2.0 / 3.0 }
+        let radius: f64 = if r < 4 { 1.0 } else { 0.5 }
+        let shift: f64 = if r % 2 == 0 { 0.5 } else { 0.0 }
+        for k in 0..n {
+            let semitone = 12.0 * k.to_f64() / n.to_f64()
+            phi.set(r, k, radius * (std.f64.PI * (step * semitone - shift)).cos())
+        }
+    }
+    spectral_project(phi, chroma_scale(chroma, .Some(.P(1.0)))?)?
+}

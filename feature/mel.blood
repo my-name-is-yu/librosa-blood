@@ -105,3 +105,86 @@ pub fn mfcc(source: librosa.SpectrogramSource, options: MfccOptions = .{}) -> li
 priv fn mel_lifter(k: u64, lifter: f64) -> f64 {
     1.0 + lifter / 2.0 * (std.f64.PI * (k + 1).to_f64() / lifter).sin()
 }
+
+/// The tuning of a power spectrogram: `librosa.estimate_tuning` with otherwise default options.
+priv fn spectral_tuning(s: librosa.Array, sr: f64, bins_per_octave: u64) -> f64 fails { librosa.Error } {
+    librosa.estimate_tuning(.Spectrogram(s), .{ bins_per_octave, track: .{ sr } })?
+}
+
+pub struct LogfrequencySpectrogramOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+    pub hop_length: u64 = 512
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+    /// The exponent of the magnitudes of a signal's spectrogram.
+    pub power: f64 = 2.0
+    /// This and the fields below are those of `librosa.filters.LogfrequencyOptions`.
+    pub n_bins: Option<u64> = .None
+    pub bins_per_octave: u64 = 12
+    pub fmin: Option<f64> = .None
+    /// `.None` estimates the tuning from the spectrogram.
+    pub tuning: Option<f64> = .Some(0.0)
+    /// The `window` of the filters.
+    pub filter_window: librosa.filters.Shape = .Triangle
+    pub norm: librosa.filters.Norm = .Slaney
+}
+
+/// The spectrogram on a logarithmic frequency scale, `(.., n_bins, n_frames)`, of a signal or of a given power
+/// spectrogram.
+pub fn logfrequency_spectrogram(
+    source: librosa.SpectrogramSource, options: LogfrequencySpectrogramOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let r = spectral_input(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode, o.power)?
+    let tuning = match o.tuning {
+        .Some(t) => t
+        .None => spectral_tuning(r.s, o.sr, o.bins_per_octave)?
+    }
+    let basis = librosa.filters.logfrequency(.Fft { sr: o.sr, n_fft: r.n_fft }, .{
+        n_bins: o.n_bins, bins_per_octave: o.bins_per_octave, fmin: o.fmin, tuning, window: o.filter_window, norm: o.norm
+    })?
+    spectral_project(basis, r.s)?
+}
+
+pub struct PitchSpectrogramOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+    pub hop_length: u64 = 512
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+    /// The exponent of the magnitudes of a signal's spectrogram.
+    pub power: f64 = 2.0
+    /// `.None` estimates the tuning from the spectrogram if `intervals` is `.Equal`.
+    pub tuning: Option<f64> = .Some(0.0)
+    /// This and the fields below are those of `librosa.filters.PitchFilterbankOptions`.
+    pub n_pitches: u64 = 128
+    pub fmin: Option<f64> = .None
+    pub intervals: librosa.IntervalSet = .Equal
+    pub bins_per_octave: u64 = 12
+    /// The `window` of the filters.
+    pub filter_window: librosa.filters.Shape = .Boxcar
+    pub norm: librosa.filters.Norm = .None
+}
+
+/// The energy around each pitch of a tuning system, `(.., n_pitches, n_frames)`, in a signal or in a given power
+/// spectrogram.
+pub fn pitch_spectrogram(
+    source: librosa.SpectrogramSource, options: PitchSpectrogramOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let r = spectral_input(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode, o.power)?
+    let tuning = match o.tuning {
+        .Some(t) => t
+        .None => if o.intervals is .Equal { spectral_tuning(r.s, o.sr, o.bins_per_octave)? } else { 0.0 }
+    }
+    let basis = librosa.filters.pitch_filterbank(.Fft { sr: o.sr, n_fft: r.n_fft }, .{
+        n_pitches: o.n_pitches, fmin: o.fmin, intervals: o.intervals.clone(), bins_per_octave: o.bins_per_octave, tuning
+        window: o.filter_window, norm: o.norm
+    })?
+    spectral_project(basis, r.s)?
+}

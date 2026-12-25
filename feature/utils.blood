@@ -1,0 +1,70 @@
+namespace librosa.feature
+
+@derive(Copy)
+pub struct DeltaOptions {
+    /// How many frames the slope is estimated from: odd, at least 3.
+    pub width: u64 = 9
+    /// The order of the difference.
+    pub order: u64 = 1
+    pub axis: i64 = -1
+    /// What happens near the ends. `Interp` needs at least `width` frames.
+    pub mode: librosa.signal.SavgolMode = .Interp
+    /// The degree of the fitted polynomial; `order` by default. This and the fields below are those of
+    /// `librosa.signal.savgol_filter`.
+    pub polyorder: Option<u64> = .None
+    pub delta: f64 = 1.0
+    pub cval: f64 = 0.0
+}
+
+/// Local estimates of the derivative of `data` along an axis, by Savitzky-Golay filtering.
+pub fn delta(data: librosa.Array, options: DeltaOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let n = librosa.util.lanes(data.shape, o.axis)?.n
+    if o.mode == .Interp && o.width > n {
+        fail spectral_bad("when mode='interp', width=${o.width} cannot exceed data.shape[axis]=$n")
+    }
+    if o.width < 3 || o.width % 2 != 1 { fail spectral_bad("width must be an odd integer >= 3") }
+    if o.width > SPECTRAL_MAX_FRAME { fail spectral_bad("width=${o.width} is too large") }
+    if o.order == 0 { fail spectral_bad("order must be a positive integer") }
+    librosa.signal.savgol_filter(data, o.width, o.polyorder ?? o.order, .{
+        deriv: o.order, delta: o.delta, axis: o.axis, mode: o.mode, cval: o.cval
+    })?
+}
+
+@derive(Copy)
+pub struct StackMemoryOptions {
+    /// How many copies are stacked, the undelayed one included.
+    pub n_steps: u64 = 2
+    /// Each copy is this many frames later than the one above it, or earlier if negative.
+    pub delay: i64 = 1
+    /// What stands before the first frame, or after the last one for a negative delay.
+    pub mode: librosa.util.PadMode = .Constant
+    pub constant_value: f64 = 0.0
+}
+
+/// The features `data`, `(.., d, t)` or `(t)`, stacked with delayed copies of themselves: `(.., d * n_steps, t)`.
+pub fn stack_memory(
+    data: librosa.Array, options: StackMemoryOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let (steps, delay) = (options.n_steps, options.delay)
+    if steps < 1 { fail spectral_bad("n_steps must be a positive integer") }
+    if delay == 0 { fail spectral_bad("delay must be a non-zero integer") }
+    let (d, t) = (data.rows(), data.cols())
+    if data.ndim() == 0 || t < 1 { fail spectral_bad("Cannot stack memory when input data has no columns") }
+    let lag = if delay > 0 { delay.to_u64() } else { (0 - (delay + 1)).to_u64() + 1 }
+    if (steps - 1).to_f64() * lag.to_f64() > 1e12 { fail spectral_bad("n_steps=$steps with delay=$delay is too long") }
+    let reach = (steps - 1) * lag
+    let padding = librosa.util.PadOptions { mode: options.mode, constant_value: options.constant_value }
+    let long = librosa.util.pad(data, if delay > 0 { reach } else { 0 }, if delay > 0 { 0 } else { reach }, padding)?
+    let shape = data.shape.clone()
+    if shape.len() < 2 { shape = [1, t] }
+    shape[shape.len() - 2] = d * steps
+    let out: Vec<f64> = Vec.with_capacity(librosa.shape_size(shape))
+    for b in 0..data.batches() {
+        for step in 0..steps {
+            let from = if delay > 0 { reach - step * lag } else { step * lag }
+            for r in 0..d { for x in long.row(b * d + r)[from..from + t] { out.push(x) } }
+        }
+    }
+    librosa.Array.new(move shape, move out)
+}

@@ -1,0 +1,257 @@
+/// Approximate inverses of the spectral features. The functions that return audio guess the phases with
+/// `librosa.griffinlim`, starting from random ones that depend on `seed`.
+namespace librosa.feature.inverse
+
+priv fn inverse_bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// The non-negative magnitudes whose `power`-th powers `basis` maps closest to `target`.
+priv fn inverse_solve(
+    basis: librosa.Array, target: librosa.Array, power: f64
+) -> librosa.Array fails { librosa.Error } {
+    if power == 0.0 { fail inverse_bad("power must not be zero") }
+    let x = librosa.util.nnls(basis, target)?
+    if power != 1.0 { for v in mut x.data { v = v.pow(1.0 / power) } }
+    x
+}
+
+/// The number of bands of a feature, which must have at least two axes.
+priv fn inverse_bands(x: librosa.Array) -> u64 fails { librosa.Error } {
+    if x.ndim() < 2 { fail inverse_bad("the features must have at least two axes") }
+    x.rows()
+}
+
+pub struct MelToStftOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+    /// The exponent of the magnitudes in the mel spectrogram.
+    pub power: f64 = 2.0
+    /// This and the fields below are those of `librosa.filters.MelOptions`.
+    pub fmin: f64 = 0.0
+    pub fmax: Option<f64> = .None
+    pub htk: bool = false
+    pub norm: librosa.filters.Norm = .Slaney
+}
+
+/// The magnitude spectrogram, `(.., 1 + n_fft / 2, n_frames)`, that best explains the mel spectrogram `m`.
+pub fn mel_to_stft(m: librosa.Array, options: MelToStftOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let basis = librosa.filters.mel(o.sr, o.n_fft, .{
+        n_mels: inverse_bands(m)?, fmin: o.fmin, fmax: o.fmax, htk: o.htk, norm: o.norm
+    })?
+    inverse_solve(basis, m, o.power)?
+}
+
+pub struct MelToAudioOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+    pub hop_length: Option<u64> = .None
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+    pub power: f64 = 2.0
+    pub n_iter: u64 = 32
+    pub length: Option<u64> = .None
+    /// Seeds the random phases, which differ from NumPy's for the same seed.
+    pub seed: u64 = 0
+    /// This and the fields below are those of `librosa.filters.MelOptions`.
+    pub fmin: f64 = 0.0
+    pub fmax: Option<f64> = .None
+    pub htk: bool = false
+    pub norm: librosa.filters.Norm = .Slaney
+}
+
+/// A signal with about the mel spectrogram `m`.
+pub fn mel_to_audio(m: librosa.Array, options: MelToAudioOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let s = mel_to_stft(m, .{
+        sr: o.sr, n_fft: o.n_fft, power: o.power, fmin: o.fmin, fmax: o.fmax, htk: o.htk, norm: o.norm
+    })?
+    librosa.griffinlim(s, .{
+        n_iter: o.n_iter, hop_length: o.hop_length, win_length: o.win_length, n_fft: .Some(o.n_fft)
+        window: o.window.clone(), center: o.center, length: o.length, pad_mode: o.pad_mode, seed: o.seed
+    })?
+}
+
+@derive(Copy)
+pub struct MfccToMelOptions {
+    pub n_mels: u64 = 128
+    /// 1, 2, 3 or 4.
+    pub dct_type: u64 = 2
+    pub norm: librosa.signal.DctNorm = .Ortho
+    /// The power that 0 dB stood for.
+    pub ref: f64 = 1.0
+    /// The `lifter` that the coefficients were made with.
+    pub lifter: f64 = 0.0
+}
+
+/// The mel power spectrogram, `(.., n_mels, n_frames)`, that the cepstral coefficients `mfcc` describe. Unlike
+/// Python this gives no warning when `lifter` wiped a coefficient out.
+pub fn mfcc_to_mel(mfcc: librosa.Array, options: MfccToMelOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    if !(o.lifter >= 0.0) { fail inverse_bad("MFCC to mel lifter must be a non-negative number.") }
+    let n = inverse_bands(mfcc)?
+    let plain = mfcc.clone()
+    if o.lifter > 0.0 {
+        let cols = mfcc.cols()
+        let gains = [1.0 + o.lifter * 0.5 * (std.f64.PI * (k + 1).to_f64() / o.lifter).sin() for k in 0..n]
+        for i in 0..plain.len() { plain.data[i] /= gains[i / cols % n] + librosa.util.tiny() }
+    }
+    let levels = librosa.signal.idct(plain, .{ dct_type: o.dct_type, norm: o.norm, n: .Some(o.n_mels), axis: -2 })?
+    librosa.db_to_power(levels, o.ref)
+}
+
+pub struct MfccToAudioOptions {
+    pub n_mels: u64 = 128
+    pub dct_type: u64 = 2
+    pub norm: librosa.signal.DctNorm = .Ortho
+    pub ref: f64 = 1.0
+    pub lifter: f64 = 0.0
+    /// How the mel spectrogram becomes audio, including the sampling rate and the seed.
+    pub mel: MelToAudioOptions = .{}
+}
+
+/// A signal with about the cepstral coefficients `mfcc`.
+pub fn mfcc_to_audio(
+    mfcc: librosa.Array, options: MfccToAudioOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let m = mfcc_to_mel(mfcc, .{ n_mels: o.n_mels, dct_type: o.dct_type, norm: o.norm, ref: o.ref, lifter: o.lifter })?
+    mel_to_audio(m, o.mel)?
+}
+
+pub struct LogfrequencyToStftOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+    /// The exponent of the magnitudes in the input.
+    pub power: f64 = 2.0
+    /// Must be the number of bands of the input if given.
+    pub n_bins: Option<u64> = .None
+    /// This and the fields below are as in `librosa.feature.LogfrequencySpectrogramOptions`.
+    pub bins_per_octave: u64 = 12
+    pub fmin: Option<f64> = .None
+    pub tuning: f64 = 0.0
+    pub filter_window: librosa.filters.Shape = .Triangle
+    pub norm: librosa.filters.Norm = .Slaney
+}
+
+/// The magnitude spectrogram, `(.., 1 + n_fft / 2, n_frames)`, that best explains `l`, made by
+/// `librosa.feature.logfrequency_spectrogram`.
+pub fn logfrequency_to_stft(
+    l: librosa.Array, options: LogfrequencyToStftOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let bands = inverse_bands(l)?
+    if o.n_bins is .Some(n) && n != bands {
+        fail inverse_bad("Number of frequency bins in L ($bands) does not match n_bins ($n)")
+    }
+    let basis = librosa.filters.logfrequency(.Fft { sr: o.sr, n_fft: o.n_fft }, .{
+        n_bins: .Some(bands), bins_per_octave: o.bins_per_octave, fmin: o.fmin, tuning: o.tuning
+        window: o.filter_window, norm: o.norm
+    })?
+    inverse_solve(basis, l, o.power)?
+}
+
+pub struct LogfrequencyToAudioOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+    pub hop_length: Option<u64> = .None
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+    pub power: f64 = 2.0
+    pub n_iter: u64 = 32
+    pub length: Option<u64> = .None
+    /// Seeds the random phases, which differ from NumPy's for the same seed.
+    pub seed: u64 = 0
+    /// This and the fields below are as in `LogfrequencyToStftOptions`.
+    pub n_bins: Option<u64> = .None
+    pub bins_per_octave: u64 = 12
+    pub fmin: Option<f64> = .None
+    pub tuning: f64 = 0.0
+    pub filter_window: librosa.filters.Shape = .Triangle
+    pub norm: librosa.filters.Norm = .Slaney
+}
+
+/// A signal with about the log-frequency spectrogram `l`.
+pub fn logfrequency_to_audio(
+    l: librosa.Array, options: LogfrequencyToAudioOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let s = logfrequency_to_stft(l, .{
+        sr: o.sr, n_fft: o.n_fft, power: o.power, n_bins: o.n_bins, bins_per_octave: o.bins_per_octave, fmin: o.fmin
+        tuning: o.tuning, filter_window: o.filter_window, norm: o.norm
+    })?
+    librosa.griffinlim(s, .{
+        n_iter: o.n_iter, hop_length: o.hop_length, win_length: o.win_length, n_fft: .Some(o.n_fft)
+        window: o.window.clone(), center: o.center, length: o.length, pad_mode: o.pad_mode, seed: o.seed
+    })?
+}
+
+pub struct PitchToStftOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+    /// The exponent of the magnitudes in the input.
+    pub power: f64 = 2.0
+    /// Must be the number of bands of the input if given.
+    pub n_pitches: Option<u64> = .None
+    /// This and the fields below are as in `librosa.feature.PitchSpectrogramOptions`.
+    pub fmin: Option<f64> = .None
+    pub intervals: librosa.IntervalSet = .Equal
+    pub bins_per_octave: u64 = 12
+    pub tuning: f64 = 0.0
+    pub filter_window: librosa.filters.Shape = .Boxcar
+    pub norm: librosa.filters.Norm = .None
+}
+
+/// The magnitude spectrogram, `(.., 1 + n_fft / 2, n_frames)`, that best explains `p`, made by
+/// `librosa.feature.pitch_spectrogram`.
+pub fn pitch_to_stft(p: librosa.Array, options: PitchToStftOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let bands = inverse_bands(p)?
+    if o.n_pitches is .Some(n) && n != bands {
+        fail inverse_bad("Number of pitch bands in P ($bands) does not match n_pitches ($n)")
+    }
+    let basis = librosa.filters.pitch_filterbank(.Fft { sr: o.sr, n_fft: o.n_fft }, .{
+        n_pitches: bands, fmin: o.fmin, intervals: o.intervals.clone(), bins_per_octave: o.bins_per_octave
+        tuning: o.tuning, window: o.filter_window, norm: o.norm
+    })?
+    inverse_solve(basis, p, o.power)?
+}
+
+pub struct PitchToAudioOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+    pub hop_length: Option<u64> = .None
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+    pub power: f64 = 2.0
+    pub n_iter: u64 = 32
+    pub length: Option<u64> = .None
+    /// Seeds the random phases. Python has no such argument here.
+    pub seed: u64 = 0
+    /// This and the fields below are as in `PitchToStftOptions`.
+    pub n_pitches: Option<u64> = .None
+    pub fmin: Option<f64> = .None
+    pub intervals: librosa.IntervalSet = .Equal
+    pub bins_per_octave: u64 = 12
+    pub tuning: f64 = 0.0
+    pub filter_window: librosa.filters.Shape = .Boxcar
+    pub norm: librosa.filters.Norm = .None
+}
+
+/// A signal with about the pitch spectrogram `p`.
+pub fn pitch_to_audio(p: librosa.Array, options: PitchToAudioOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let o = options
+    let s = pitch_to_stft(p, .{
+        sr: o.sr, n_fft: o.n_fft, power: o.power, n_pitches: o.n_pitches, fmin: o.fmin, intervals: o.intervals.clone()
+        bins_per_octave: o.bins_per_octave, tuning: o.tuning, filter_window: o.filter_window, norm: o.norm
+    })?
+    librosa.griffinlim(s, .{
+        n_iter: o.n_iter, hop_length: o.hop_length, win_length: o.win_length, n_fft: .Some(o.n_fft)
+        window: o.window.clone(), center: o.center, length: o.length, pad_mode: o.pad_mode, seed: o.seed
+    })?
+}
