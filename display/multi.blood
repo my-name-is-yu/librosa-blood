@@ -1,0 +1,142 @@
+/// Several related signals or spectrograms in one figure.
+namespace librosa.display
+
+/// Which function `multiplot` calls for every panel, with its options. Labels and colours come from
+/// `MultiplotOptions`; those given here are ignored.
+pub enum PlotKind {
+    Waveshow(WaveshowOptions)
+    Wavebars(WavebarsOptions)
+    Specshow(SpecshowOptions)
+    Waveloop(WaveloopOptions)
+}
+
+/// How a single row or column of panels runs.
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    Vertical
+    Horizontal
+}
+
+/// Which panels take the same colour.
+pub enum ShareProperties {
+    Never
+    All
+    Row
+    Col
+    /// Panels with equal numbers, row by row.
+    Groups { ids: Vec<u64> }
+}
+
+pub struct MultiplotOptions {
+    pub orient: Orientation = .Vertical
+    pub share_properties: ShareProperties = .Never
+    /// Whether all panels show the same range; yes when `.None`, save for `waveloop`.
+    pub sharex: Option<bool> = .None
+    pub sharey: Option<bool> = .None
+    /// Whether only the panels at the left and bottom edge have labels; the same default.
+    pub label_outer: Option<bool> = .None
+    /// The name of each panel's plot in legends.
+    pub labels: Vec<Option<str>> = []
+    /// The heading of each panel.
+    pub titles: Vec<Option<str>> = []
+    /// The colours to go through; `C0` to `C9` when empty.
+    pub prop_cycle: Vec<Color> = []
+    /// Size in inches, and pixels per inch.
+    pub width: f64 = 6.4
+    pub height: f64 = 4.8
+    pub dpi: f64 = 100.0
+}
+
+/// A figure with one panel per input. `data` is a list of signals or spectrograms, or a single array whose
+/// leading one or two axes run over the panels; two leading axes become rows and columns. Signals must be
+/// real.
+///
+/// Unlike Python, it always makes its own figure.
+pub fn multiplot(kind: PlotKind, data: [SpecData], options: MultiplotOptions = .{}) -> Figure fails { librosa.Error } {
+    let o = options
+    let dims: u64 = if kind is .Specshow(_) { 2 } else { 1 }
+    if data.is_empty() { fail text_bad("multiplot requires at least one data array to plot") }
+    let panels: Vec<SpecData> = []
+    let shape: Vec<u64> = [data.len()]
+    if data.len() == 1 && multi_shape(data[0]).len() > dims {
+        let full = multi_shape(data[0])
+        shape = full[0..full.len() - dims].to_vec()
+        for i in 0..librosa.shape_size(shape) { panels.push(multi_part(data[0], i, full[shape.len()..].to_vec())) }
+    } else {
+        for d in data { panels.push(d.clone()) }
+    }
+    if shape.len() > 2 { fail text_bad("Invalid axes shape=$shape") }
+    let rows = if shape.len() == 2 || o.orient is .Vertical { shape[0] } else { 1 }
+    let cols = panels.len() / std.num.max(rows, 1)
+
+    let cartesian = !(kind is .Waveloop(_))
+    let fig = Figure.new(.{
+        rows, cols, width: o.width, height: o.height, dpi: o.dpi
+        sharex: o.sharex ?? cartesian, sharey: o.sharey ?? cartesian
+    })?
+    if !o.labels.is_empty() && o.labels.len() != panels.len() { fail text_bad("${o.labels.len()} labels for ${panels.len()} panels") }
+    if !o.titles.is_empty() && o.titles.len() != panels.len() { fail text_bad("${o.titles.len()} titles for ${panels.len()} panels") }
+    let groups = multi_groups(o.share_properties, rows, cols)?
+    let seen: Vec<u64> = []
+    for i in 0..panels.len() {
+        let at = seen.len()
+        for k in 0..seen.len() { if seen[k] == groups[i] { at = k } }
+        if at == seen.len() { seen.push(groups[i]) }
+        let color = if o.prop_cycle.is_empty() { Color.cycle(at) } else { o.prop_cycle[at % o.prop_cycle.len()] }
+        let label = if o.labels.is_empty() { Option<str>.None } else { o.labels[i].clone() }
+        multi_draw(mut fig.axes[i], kind, panels[i], .Some(color), move label)?
+        if !o.titles.is_empty() { if o.titles[i] is .Some(title) { fig.axes[i].title = title.clone() } }
+    }
+    if o.label_outer ?? cartesian { fig.label_outer() }
+    fig
+}
+
+priv fn multi_shape(d: SpecData) -> Vec<u64> {
+    match d {
+        .Real(a) | .Boolean(a) => a.shape.clone()
+        .Complex(a) => a.shape.clone()
+    }
+}
+
+/// Part number `i` of a stack of arrays of shape `part`.
+priv fn multi_part(d: SpecData, i: u64, part: Vec<u64>) -> SpecData {
+    let n = librosa.shape_size(part)
+    let from = i * n
+    match d {
+        .Real(a) => .Real(librosa.Array.new(part.clone(), a.data[from..from + n].to_vec()))
+        .Boolean(a) => .Boolean(librosa.Array.new(part.clone(), a.data[from..from + n].to_vec()))
+        .Complex(a) => .Complex(librosa.CArray.new(part.clone(), a.data[from..from + n].to_vec()))
+    }
+}
+
+/// The colour group of every panel.
+priv fn multi_groups(share: ShareProperties, rows: u64, cols: u64) -> Vec<u64> fails { librosa.Error } {
+    let n = rows * cols
+    match share {
+        .Never => [i for i in 0..n]
+        .All => [1 for i in 0..n]
+        .Row => [i / cols for i in 0..n]
+        .Col => [i % cols for i in 0..n]
+        .Groups(ids) => {
+            if ids.len() != n { fail text_bad("Shape mismatch between axes=($rows, $cols) and share_properties=(${ids.len()},)") }
+            ids.clone()
+        }
+    }
+}
+
+priv fn multi_draw(mut ax: Axes, kind: PlotKind, data: SpecData, color: Option<Color>, move label: Option<str>) fails { librosa.Error } {
+    if kind is .Specshow(plot) { return specshow(mut ax, data, plot)? }
+    let .Real(y) = data else { fail text_bad("waveforms must be real") }
+    match kind {
+        .Waveshow(plot) => waveshow(mut ax, y, WaveshowOptions { color, label: move label, ..plot.clone() })?
+        .Wavebars(plot) => wavebars(mut ax, y, WavebarsOptions { color, label: move label, ..plot.clone() })?
+        .Waveloop(plot) => {
+            let method: WaveMethod = match plot.method {
+                .Waveshow(m) => .Waveshow(WaveshowOptions { color, label: move label, ..m.clone() })
+                .Wavebars(m) => .Wavebars(WavebarsOptions { color, label: move label, ..m.clone() })
+            }
+            waveloop(mut ax, y, WaveloopOptions { method: move method, ..plot.clone() })?
+        }
+        .Specshow(_) => {}
+    }
+}

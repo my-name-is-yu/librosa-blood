@@ -1,0 +1,96 @@
+/// Draws the pictures in docs/images. Usage: `blood run . -- DIRECTORY`.
+namespace gallery
+
+const SR: f64 = 22050.0
+const SECONDS: f64 = 6.0
+/// The melody in MIDI numbers, one note per half second.
+const MELODY: [f64; 12] = [60.0, 64.0, 67.0, 72.0, 71.0, 67.0, 65.0, 69.0, 72.0, 76.0, 74.0, 72.0]
+
+/// The pitch at time `t` in Hz: the melody with some vibrato.
+priv fn pitch(t: f64) -> f64 {
+    let note = MELODY[std.num.min((2.0 * t).to_u64(), 11)]
+    librosa.midi_to_hz(note + 0.25 * (std.f64.TAU * 5.5 * t).sin())
+}
+
+/// A plucked, slightly noisy tone that follows the melody.
+priv fn melody() -> Vec<f64> {
+    let phase: f64 = 0.0
+    let noise: u64 = 1
+    let out: Vec<f64> = []
+    for i in 0..(SECONDS * SR).to_u64() {
+        let t = i.to_f64() / SR
+        let age = (2.0 * t) % 1.0 / 2.0
+        phase = (phase + pitch(t) / SR) % 1.0
+        let x: f64 = 0.0
+        for k in 1..9 {
+            let h = k.to_f64()
+            x += (std.f64.TAU * h * phase).sin() * (-age * (2.0 + 1.5 * h)).exp() / h
+        }
+        noise = (noise * 1103515245 + 12345) % 2147483648
+        let hiss = noise.to_f64() / 1073741824.0 - 1.0
+        out.push(0.4 * x * std.f64.min(1.0, age * 200.0) + 0.5 * hiss * (-age * 60.0).exp() + 0.001 * hiss)
+    }
+    out
+}
+
+/// A spectrogram in decibels on a logarithmic frequency axis.
+priv fn spectrogram(y: librosa.Array) -> librosa.display.Figure fails { librosa.Error } {
+    let fig = librosa.display.Figure.new(.{ width: 7.0, height: 3.8, dpi: 72.0 })?
+    librosa.display.specshow(mut fig.axes[0], .Complex(librosa.stft(y)?), .{
+        x_axis: .Time, y_axis: .Log, vscale: .Some(librosa.display.DBFS)
+    })?
+    librosa.display.colorbar_db(mut fig.axes[0], "dBFS")?
+    fig.axes[0].title = "Log-frequency power spectrogram"
+    fig
+}
+
+/// The parts of a signal, one above the other.
+priv fn waveforms(y: librosa.Array) -> librosa.display.Figure fails { librosa.Error } {
+    let (harmonic, percussive) = librosa.effects.hpss(y)?
+    let names = ["Original", "Harmonic", "Percussive"]
+    let fig = librosa.display.multiplot(.Waveshow(.{ sr: SR }), [.Real(y.clone()), .Real(move harmonic), .Real(move percussive)], .{
+        labels: [.Some(name.clone()) for name in names], width: 7.0, height: 4.2
+    })?
+    librosa.display.legend_for_axes(mut fig)?
+    fig
+}
+
+/// A constant-Q transform with the pitch drawn over it.
+priv fn notes(y: librosa.Array) -> librosa.display.Figure fails { librosa.Error } {
+    let fmin = librosa.midi_to_hz(48.0)
+    let c = librosa.cqt(y, .{ sr: SR, fmin: .Some(fmin), n_bins: .Some(60) })?
+    let fig = librosa.display.Figure.new(.{ width: 7.0, height: 3.8, dpi: 72.0 })?
+    librosa.display.specshow(mut fig.axes[0], .Complex(move c), .{
+        x_axis: .Time, y_axis: .CqtNote, vscale: .Some(librosa.display.DBFS), axis: .{ fmin: .Some(fmin) }
+    })?
+    let outline = librosa.display.highlight(fig.axes[0], .{ linewidth: 4.0 })
+    let times = [i.to_f64() * SECONDS / 600.0 for i in 0..600]
+    fig.axes[0].plot(times, [pitch(t) for t in times], .{ label: .Some("Pitch"), highlight: .Some(outline), linewidth: 2.0 })?
+    librosa.display.colorbar_db(mut fig.axes[0], "dBFS")?
+    fig.axes[0].legend = .Some(.UpperLeft)
+    fig.axes[0].title = "Constant-Q transform"
+    fig
+}
+
+priv fn write(path: str, fig: librosa.display.Figure) needs { std.sys.Fs } fails { librosa.Error } {
+    let text = fig.to_svg()?
+    std.sys.write_text(path, text) catch { e => fail librosa.Error.Io { message: "$path: $e" } }
+}
+
+priv fn draw(directory: str) needs { std.sys.Fs } fails { librosa.Error } {
+    let y = librosa.Array.from_slice(melody())
+    write("$directory/spectrogram.svg", spectrogram(y)?)?
+    write("$directory/waveforms.svg", waveforms(y)?)?
+    write("$directory/notes.svg", notes(y)?)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    draw(if args.is_empty() { "." } else { args[0].clone() }) catch {
+        e => {
+            std.sys.Stdio.eprintln("gallery: $e")
+            return 1
+        }
+    }
+    0
+}

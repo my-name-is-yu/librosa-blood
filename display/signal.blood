@@ -1,0 +1,260 @@
+/// Waveform plots.
+namespace librosa.display
+
+/// Where the level of a sample holds, relative to its time.
+@derive(Copy, Eq, Show)
+pub enum StepWhere {
+    /// Up to the sample.
+    Pre
+    /// From the sample on.
+    Post
+    /// Half way to its neighbours.
+    Mid
+}
+
+pub struct WaveshowOptions {
+    pub sr: f64 = 22050.0
+    /// Samples are drawn one by one when at most this many are visible, and an envelope otherwise.
+    pub max_points: u64 = 11025
+    pub axis: AxisType = .Time
+    /// The time of the first sample in seconds.
+    pub offset: f64 = 0.0
+    pub where: StepWhere = .Post
+    /// The name in legends.
+    pub label: Option<str> = .None
+    /// Time runs upwards instead of to the right.
+    pub transpose: bool = false
+    /// The next colour of the cycle when `.None`. Its `a` field sets the opacity.
+    pub color: Option<Color> = .None
+    /// Colour the background and leave the wave blank.
+    pub invert: bool = false
+    /// The colour of an inverted wave; the background's former colour by default.
+    pub invert_color: Option<Color> = .None
+    pub highlight: Option<Highlight> = .None
+    /// Which samples the envelope covers, one flag per sample. As in Python, samples drawn one by one all show.
+    pub mask: Option<Vec<bool>> = .None
+}
+
+/// Plots a signal of shape `(n,)`, or `(channels, n)` with the first channel above zero and the last below.
+/// The choice between samples and envelope is made when the figure is drawn, from the axes' limits. Drawn as
+/// samples, only the first channel shows.
+pub fn waveshow(mut ax: Axes, y: librosa.Array, options: WaveshowOptions = .{}) fails { librosa.Error } {
+    let style = signal_time_style(options.axis)?
+    signal_wave(mut ax, y, options, .Plain, signal_mask(options, y)?)?
+    if options.transpose { ax.y.style = move style } else { ax.x.style = move style }
+}
+
+/// The flags of the first sample of every envelope frame.
+priv fn signal_mask(o: WaveshowOptions, y: librosa.Array) -> Option<Vec<bool>> fails { librosa.Error } {
+    let .Some(mask) = o.mask else { return .None }
+    librosa.util.valid_audio(y)?
+    if mask.len() != y.cols() { fail text_bad("mask has ${mask.len()} values for ${y.cols()} samples") }
+    let hop = std.num.max(1, y.cols() / std.num.max(1, o.max_points))
+    .Some([mask[i * hop] for i in 0..y.cols() / hop])
+}
+
+priv fn signal_time_style(kind: AxisType) -> AxisStyle fails { librosa.Error } { axis_style(kind)? }
+
+priv fn signal_wave(mut ax: Axes, y: librosa.Array, o: WaveshowOptions, move map: WaveMap, move mask: Option<Vec<bool>>) fails { librosa.Error } {
+    let options = EnvelopeOptions { sr: o.sr, max_points: o.max_points, offset: o.offset }
+    let envelope = wave_envelope(y, options)?
+    let (color, key) = signal_invert(mut ax, o.color, o.invert, o.invert_color, false)
+    let look = Look { color, key, linewidth: 1.5, label: o.label.clone(), highlight: o.highlight }
+    ax.artists.push(.Wave(Wave {
+        samples: y.row(0).to_vec(), envelope: move envelope, options, mask: move mask, step: o.where
+        transpose: o.transpose, map: move map, look: move look
+    }))
+}
+
+/// The colour to draw with, and the plot's own colour. When inverting, the latter becomes the background.
+priv fn signal_invert(mut ax: Axes, color: Option<Color>, invert: bool, invert_color: Option<Color>, area: bool) -> (Color, Color) {
+    let own = figure_color(mut ax, color, area)
+    if !invert { return (own, own) }
+    let blank = invert_color ?? ax.facecolor
+    ax.facecolor = own
+    (blank, own)
+}
+
+pub struct WavebarsOptions {
+    pub sr: f64 = 22050.0
+    pub n_bars: u64 = 100
+    /// The part of a bar's room left free.
+    pub gap_ratio: f64 = 0.4
+    /// Corner radius as a part of the bar width; 0 gives rectangles.
+    pub rounding_ratio: f64 = 0.5
+    pub axis: AxisType = .Time
+    pub offset: f64 = 0.0
+    pub invert: bool = false
+    pub invert_color: Option<Color> = .None
+    pub transpose: bool = false
+    pub label: Option<str> = .None
+    pub color: Option<Color> = .None
+}
+
+/// Plots a signal of shape `(n,)` or `(channels, n)` as bars, a simpler picture than `waveshow` for small
+/// figures.
+pub fn wavebars(mut ax: Axes, y: librosa.Array, options: WavebarsOptions = .{}) fails { librosa.Error } {
+    let style = signal_time_style(options.axis)?
+    signal_bars(mut ax, y, options, .Plain)?
+    if options.transpose { ax.y.style = move style } else { ax.x.style = move style }
+}
+
+priv fn signal_bars(mut ax: Axes, y: librosa.Array, o: WavebarsOptions, move map: WaveMap) fails { librosa.Error } {
+    let bars = wave_bars(y, .{
+        sr: o.sr, n_bars: o.n_bars, gap_ratio: o.gap_ratio, rounding_ratio: o.rounding_ratio, offset: o.offset
+    })?
+    let (color, key) = signal_invert(mut ax, o.color, o.invert, o.invert_color, true)
+    let look = Look { color, key, linewidth: 0.0, label: o.label.clone(), highlight: .None }
+    ax.artists.push(.Bars(BarPlot { bars: move bars, transpose: o.transpose, map: move map, look: move look }))
+}
+
+/// Which plot `wavef0` and `waveloop` bend. The time offset, sampling rate, axis and direction come from
+/// the outer options; those given here are ignored.
+pub enum WaveMethod {
+    Waveshow(WaveshowOptions)
+    Wavebars(WavebarsOptions)
+}
+
+pub struct Wavef0Options {
+    pub sr: f64 = 22050.0
+    /// Samples between estimates of `f0`.
+    pub hop_length: u64 = 512
+    /// The loudest sample moves the wave `1 / bins_per_octave` octaves away from `f0`.
+    pub bins_per_octave: u64 = 12
+    pub time_axis: AxisType = .Time
+    pub freq_axis: AxisType = .CqtNote
+    pub offset: f64 = 0.0
+    /// The key, Sa, mela and spelling of the frequency axis.
+    pub axis: AxisOptions = AxisOptions {}
+    pub method: WaveMethod = .Waveshow(WaveshowOptions {})
+    /// Time runs upwards and frequency to the right.
+    pub transpose: bool = false
+}
+
+/// Plots a waveform around its fundamental frequency. `f0` holds one estimate in Hz per frame, NaN where
+/// unvoiced. As in Python the axis keeps its scale: use it over a `specshow` for a logarithmic one, or set
+/// `ax.y.scale`.
+pub fn wavef0(mut ax: Axes, y: librosa.Array, f0: [f64], options: Wavef0Options = .{}) fails { librosa.Error } {
+    let o = options
+    librosa.util.valid_audio(y)?
+    let norm = librosa.util.tiny()
+    if !y.data.is_empty() { norm += std.f64.max(y.max(), -y.min()) }
+    let map = TransformF0.new(f0, .{
+        sr: o.sr, hop_length: o.hop_length, bins_per_octave: o.bins_per_octave, norm, offset: o.offset
+    })?
+    let time = axis_style(o.time_axis)?
+    let freq = axis_style(o.freq_axis, 0, o.axis)?
+    match o.method {
+        .Waveshow(plot) => {
+            let hop = std.num.max(1, y.cols() / std.num.max(1, plot.max_points))
+            let frames = y.cols() / hop
+            let at = map.f0_at([o.offset + (i * hop).to_f64() / o.sr for i in 0..frames])?
+            let mask = [f.is_finite() for f in at]
+            if signal_mask(plot, y)? is .Some(kept) { for i in 0..mask.len() { mask[i] = mask[i] && kept[i] } }
+            let bent = WaveshowOptions { sr: o.sr, offset: o.offset, transpose: o.transpose, ..plot.clone() }
+            signal_wave(mut ax, y, bent, .F0(move map), .Some(move mask))?
+        }
+        .Wavebars(plot) => {
+            let bent = WavebarsOptions { sr: o.sr, offset: o.offset, transpose: o.transpose, ..plot.clone() }
+            signal_bars(mut ax, y, bent, .F0(move map))?
+        }
+    }
+    if o.transpose {
+        ax.x.style = move freq
+        ax.y.style = move time
+    } else {
+        ax.x.style = move time
+        ax.y.style = move freq
+    }
+}
+
+/// The times marked around a `waveloop`.
+pub enum LoopAxis {
+    Off
+    /// About eight times, in the given unit or a suitable one.
+    Time(Option<TimeUnit>)
+    /// This many equal parts.
+    Divisions(u64)
+    /// These times in seconds.
+    At(Vec<f64>)
+}
+
+pub struct WaveloopOptions {
+    pub sr: f64 = 22050.0
+    /// The time of one turn in seconds; the length of the signal by default, and never less.
+    pub duration: Option<f64> = .None
+    /// The radii of amplitudes -1 and 1.
+    pub r_range: (f64, f64) = signal_radii()
+    pub method: WaveMethod = .Waveshow(WaveshowOptions {})
+    /// When in the loop the signal starts, in seconds.
+    pub offset: f64 = 0.0
+    /// Scale the signal to a peak of 1.
+    pub peak_norm: bool = true
+    pub time_axis: LoopAxis = .Time(.None)
+    /// Where time 0 points, counter-clockwise from the right, in radians; the top by default.
+    pub theta_offset: f64 = 1.5707963267948966
+    pub clockwise: bool = true
+    /// Set up the axes. Turn it off to add a second, concentric loop.
+    pub decorate: bool = true
+}
+
+priv fn signal_radii() -> (f64, f64) { (0.5, 1.0) }
+
+/// Plots a waveform around a circle. Axes that already hold a Cartesian plot are refused.
+pub fn waveloop(mut ax: Axes, y: librosa.Array, options: WaveloopOptions = .{}) fails { librosa.Error } {
+    let o = options
+    librosa.util.valid_audio(y)?
+    if y.data.is_empty() { fail text_bad("Cannot plot an empty audio array in waveloop.") }
+    let length = y.cols().to_f64() / o.sr
+    let duration = o.duration ?? length
+    if !(duration.is_finite() && duration > 0.0) { fail text_bad("duration must be finite and strictly positive, got $duration") }
+    if length > duration + 1e-6 + 1e-5 * duration {
+        fail text_bad("Signal duration (${format_fixed(length, 3)}s) exceeds duration (${format_fixed(duration, 3)}s). Multiple cycles are not supported.")
+    }
+    if !o.offset.is_finite() { fail text_bad("offset must be finite, got ${o.offset}") }
+    if !o.theta_offset.is_finite() { fail text_bad("theta_offset must be finite, got ${o.theta_offset}") }
+    let (r_min, r_max) = o.r_range
+    if !(r_max.is_finite() && r_min >= 0.0 && r_min < r_max) { fail text_bad("Invalid r_range: ($r_min, $r_max). Must satisfy 0 <= r_min < r_max.") }
+    match o.method {
+        .Waveshow(plot) => if plot.transpose { fail text_bad("transpose is not supported in waveloop") }
+        .Wavebars(plot) => if plot.transpose { fail text_bad("transpose is not supported in waveloop") }
+    }
+    if ax.polar.is_none() && !ax.artists.is_empty() { fail text_bad("Cannot convert a non-empty axes to polar projection.") }
+    let peak: f64 = 0.0
+    for x in y.data { peak = std.f64.max(peak, x.abs()) }
+    let scaled = if o.peak_norm && peak > 0.0 { y.map { x => x / peak } } else { y.clone() }
+    let style = signal_loop_style(o.time_axis, duration)?
+
+    let map: WaveMap = .Loop { turn: std.f64.TAU / duration, r0: (r_min + r_max) / 2.0, k: (r_max - r_min) / 2.0 }
+    match o.method {
+        .Waveshow(plot) => {
+            let bent = WaveshowOptions { sr: o.sr, offset: o.offset, ..plot.clone() }
+            signal_wave(mut ax, scaled, bent, move map, signal_mask(bent, y)?)?
+        }
+        .Wavebars(plot) => {
+            let bent = WavebarsOptions { sr: o.sr, offset: o.offset, ..plot.clone() }
+            signal_bars(mut ax, scaled, bent, move map)?
+        }
+    }
+    if ax.polar.is_none() || o.decorate {
+        ax.polar = .Some(Polar { theta_offset: o.theta_offset, clockwise: o.clockwise, duration })
+        ax.x.style = if o.decorate { move style } else { AxisStyle { locator: .Null, formatter: .Null } }
+    }
+}
+
+priv fn signal_loop_style(axis: LoopAxis, period: f64) -> AxisStyle fails { librosa.Error } {
+    let unit: Option<TimeUnit> = .None
+    let divisions: LoopDivisions = match axis {
+        .Off => return AxisStyle { locator: .Null, formatter: .Null }
+        .Time(u) => {
+            unit = u
+            .Near(8)
+        }
+        .Divisions(n) => .Equal(n)
+        .At(times) => .At(times.clone())
+    }
+    AxisStyle {
+        locator: .Loop(LoopLocator.new(period, divisions)?)
+        formatter: .PeriodicTime { time: TimeFormatter { unit }, period }
+    }
+}

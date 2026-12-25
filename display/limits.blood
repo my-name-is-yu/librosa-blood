@@ -1,0 +1,169 @@
+/// The visible range of axes, and the ticks in it.
+namespace librosa.display
+
+/// The range of some data along one axis.
+@derive(Copy)
+priv struct Extent {
+    lo: f64 = std.f64.INFINITY
+    hi: f64 = std.f64.NEG_INFINITY
+    /// The smallest positive value.
+    minpos: f64 = std.f64.INFINITY
+}
+
+priv fn limits_add(mut e: Extent, x: f64) {
+    if !x.is_finite() { return }
+    e.lo = std.f64.min(e.lo, x)
+    e.hi = std.f64.max(e.hi, x)
+    if x > 0.0 { e.minpos = std.f64.min(e.minpos, x) }
+}
+
+/// Adds one artist's data along x or y. Only images fill the plot to the edge: their range also goes into
+/// `sticky`, which margins do not cross.
+priv fn limits_artist(a: Artist, along_x: bool, mut e: Extent, mut sticky: Extent) {
+    match a {
+        .Mesh(m) => {
+            for x in if along_x { m.x_edges.clone() } else { m.y_edges.clone() } {
+                limits_add(mut e, x)
+                limits_add(mut sticky, x)
+            }
+        }
+        .Line(l) => {
+            for i in 0..l.xs.len() {
+                if l.xs[i].is_finite() && l.ys[i].is_finite() { limits_add(mut e, if along_x { l.xs[i] } else { l.ys[i] }) }
+            }
+        }
+        .Wave(w) => {
+            let ts: Vec<f64> = []
+            let vs: Vec<f64> = []
+            for i in 0..w.envelope.times.len() {
+                if w.mask is .Some(mask) { if !mask[i] { continue } }
+                for v in [w.envelope.top[i], w.envelope.bottom[i]] {
+                    ts.push(w.envelope.times[i])
+                    vs.push(v)
+                }
+            }
+            for i in 0..std.num.min(w.options.max_points, w.samples.len()) {
+                ts.push(w.options.offset + i.to_f64() / w.options.sr)
+                vs.push(w.samples[i])
+            }
+            limits_points(w.map, ts, vs, along_x != w.transpose, mut e)
+        }
+        .Bars(b) => {
+            let ts: Vec<f64> = []
+            let vs: Vec<f64> = []
+            for bar in b.bars.bars {
+                for t in [bar.t, bar.t + b.bars.width] {
+                    for v in [bar.base, bar.top] {
+                        ts.push(t)
+                        vs.push(v)
+                    }
+                }
+            }
+            limits_points(b.map, ts, vs, along_x != b.transpose, mut e)
+        }
+    }
+}
+
+priv fn limits_points(map: WaveMap, ts: [f64], vs: [f64], times: bool, mut e: Extent) {
+    let points = wave_map(map, ts, vs)
+    for p in points { if p.0.is_finite() && p.1.is_finite() { limits_add(mut e, if times { p.0 } else { p.1 }) } }
+}
+
+/// Where times and amplitudes land on the axes: time or angle, then level, frequency or radius.
+priv fn wave_map(map: WaveMap, ts: [f64], vs: [f64]) -> Vec<(f64, f64)> {
+    match map {
+        .Plain => [(ts[i], vs[i]) for i in 0..ts.len()]
+        .Loop { turn, r0, k } => [(ts[i] * turn, r0 + k * vs[i]) for i in 0..ts.len()]
+        .F0(f) => {
+            let at = f.apply(ts, vs) ?? []
+            [(ts[i], at[i]) for i in 0..at.len()]
+        }
+    }
+}
+
+/// The share of the plot left free beside data other than images.
+priv const LIMITS_MARGIN: f64 = 0.05
+
+/// The visible range of one direction for the axes numbered `group`, which share it, by matplotlib's
+/// autoscaling. Limits set by hand win.
+priv fn limits_shared(axes: [Axes], group: [u64], along_x: bool, tick_space: u64) -> AxisView {
+    let e = Extent {}
+    let sticky = Extent {}
+    let fixed: Option<(f64, f64)> = .None
+    for i in group {
+        for a in axes[i].artists { limits_artist(a, along_x, mut e, mut sticky) }
+        if fixed.is_none() { fixed = if along_x { axes[i].x.limits } else { axes[i].y.limits } }
+    }
+    let scale = if along_x { axes[group[0]].x.scale } else { axes[group[0]].y.scale }
+    let (vmin, vmax) = fixed ?? limits_auto(e, sticky, scale)
+    AxisView { vmin, vmax, dmax: if e.lo > e.hi { 1.0 } else { e.hi }, minpos: e.minpos, tick_space }
+}
+
+priv fn limits_auto(e: Extent, sticky: Extent, axis: Scale) -> (f64, f64) {
+    if e.lo > e.hi { return if axis is .Log(_) { (1.0, 10.0) } else { (0.0, 1.0) } }
+    let (lo, hi) = (e.lo, e.hi)
+    if axis is .Log(base) {
+        if hi <= 0.0 { return (1.0, 10.0) }
+        if lo <= 0.0 { lo = e.minpos }
+        if lo == hi {
+            lo = lo / base
+            hi = hi * base
+        }
+    } else {
+        let wide = ticks_nonsingular(lo, hi, 0.05, 1e-15)
+        lo = wide.0
+        hi = wide.1
+    }
+    let tol = 1e-5 * (hi - lo)
+    let pad = (axis.transform(hi) - axis.transform(lo)) * LIMITS_MARGIN
+    let low = axis.inverse(axis.transform(lo) - pad)
+    let high = axis.inverse(axis.transform(hi) + pad)
+    if sticky.lo <= lo + tol && low < sticky.lo { low = std.f64.max(low, if axis is .Log(_) && sticky.lo <= 0.0 { lo } else { sticky.lo }) }
+    if sticky.hi >= hi - tol && high > sticky.hi { high = sticky.hi }
+    (low, high)
+}
+
+/// The horizontal range that `ax` shows on its own when `tick_space` tick labels fit along it.
+pub fn Axes.x_view(ax: Axes, tick_space: u64 = 9) -> AxisView { limits_shared([ax.clone()], [0], true, tick_space) }
+pub fn Axes.y_view(ax: Axes, tick_space: u64 = 9) -> AxisView { limits_shared([ax.clone()], [0], false, tick_space) }
+
+/// A tick at the data value `at`.
+pub struct Tick { pub at: f64, pub label: str }
+
+pub struct AxisTicks {
+    pub major: Vec<Tick>
+    /// Smaller ticks, without those that coincide with a major one.
+    pub minor: Vec<Tick>
+    /// The factor and offset that plain numeric labels leave out.
+    pub offset: str
+}
+
+/// The ticks of an axis that lie inside `view`, with their labels.
+pub fn axis_ticks(style: AxisStyle, scale: Scale, view: AxisView) -> AxisTicks fails { librosa.Error } {
+    let a = scale.transform(view.vmin)
+    let b = scale.transform(view.vmax)
+    let (lo, hi) = (std.f64.min(a, b), std.f64.max(a, b))
+    let slack = 1e-10 * (hi - lo)
+    let major = style.locator.tick_values(view)?
+    let minor: Vec<f64> = []
+    for t in style.minor_locator.tick_values(view)? {
+        let near = false
+        for m in major { if (scale.transform(m) - scale.transform(t)).abs() <= 1e-5 * (hi - lo) { near = true } }
+        if !near { minor.push(t) }
+    }
+    let offset = if style.formatter is .Scalar { scalar_labels(major, view).offset.clone() } else { "" }
+    AxisTicks {
+        major: limits_inside(major, style.formatter.labels(major, view)?, scale, lo - slack, hi + slack)
+        minor: limits_inside(minor, style.minor_formatter.labels(minor, view)?, scale, lo - slack, hi + slack)
+        offset: move offset
+    }
+}
+
+priv fn limits_inside(at: [f64], labels: [str], scale: Scale, lo: f64, hi: f64) -> Vec<Tick> {
+    let out: Vec<Tick> = []
+    for i in 0..at.len() {
+        let u = scale.transform(at[i])
+        if u >= lo && u <= hi { out.push(Tick { at: at[i], label: labels[i].clone() }) }
+    }
+    out
+}

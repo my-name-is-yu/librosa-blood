@@ -8,5 +8,5 @@ Package {
         Batch { name: "librosa", include: ["*.blood"], exclude: ["tests/*.blood", "examples"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["tests/*.blood"] }
     ]
-    deps: [Dep { name: "flac", source: .Blood }]
+    deps: [Dep { name: "flac", source: .Blood }, Dep { name: "image", source: .Blood }]
 }

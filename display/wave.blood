@@ -1,0 +1,172 @@
+/// The shapes behind waveform plots: amplitude envelopes, bars, and the visible window of samples.
+namespace librosa.display
+
+@derive(Copy)
+pub struct EnvelopeOptions {
+    pub sr: f64 = 22050.0
+    /// Frames are `n / max_points` samples long, rounded down. At most this many samples are drawn one by one.
+    pub max_points: u64 = 11025
+    /// The time of the first sample in seconds.
+    pub offset: f64 = 0.0
+}
+
+/// The peak magnitude of consecutive frames of a signal.
+pub struct Envelope {
+    /// When each frame starts, in seconds.
+    pub times: Vec<f64>
+    /// Peaks of the first channel.
+    pub top: Vec<f64>
+    /// Negated peaks of the last channel.
+    pub bottom: Vec<f64>
+    /// The length of a frame in samples.
+    pub hop_length: u64
+}
+
+/// The envelope of a signal of shape `(n,)` or `(channels, n)`. Samples after the last whole frame are left out.
+pub fn wave_envelope(y: librosa.Array, options: EnvelopeOptions = .{}) -> Envelope fails { librosa.Error } {
+    librosa.util.valid_audio(y)?
+    if options.max_points == 0 { fail text_bad("max_points=0 must be strictly positive") }
+    let hop = std.num.max(1, y.cols() / options.max_points)
+    let (top, last) = wave_peaks(y, hop)?
+    Envelope {
+        times: [options.offset + (i * hop).to_f64() / options.sr for i in 0..top.len()]
+        top: move top, bottom: [-x for x in last], hop_length: hop
+    }
+}
+
+/// The frame peaks of the first and the last channel.
+priv fn wave_peaks(y: librosa.Array, hop: u64) -> (Vec<f64>, Vec<f64>) fails { librosa.Error } {
+    if y.ndim() == 0 || y.ndim() > 2 || y.data.is_empty() { fail text_bad("expected a non-empty signal of shape (n,) or (channels, n)") }
+    let frames = y.cols() / hop
+    (wave_row_peaks(y.row(0), hop, frames), wave_row_peaks(y.row(y.rows() - 1), hop, frames))
+}
+priv fn wave_row_peaks(y: [f64], hop: u64, frames: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let peak: f64 = 0.0
+        for x in y[i * hop..(i + 1) * hop] { peak = std.f64.max(peak, x.abs()) }
+        out.push(peak)
+    }
+    out
+}
+
+/// The samples to draw one by one when `view` (in seconds) is on screen: a window of at most `max_points`
+/// around its middle, as indices `[start, end)`. `.None` when more than `max_points` are visible, which
+/// calls for an envelope. A view with no overlap counts as a view of everything.
+pub fn wave_window(n: u64, view: (f64, f64), options: EnvelopeOptions = .{}) -> Option<(u64, u64)> {
+    if n == 0 { return .None }
+    let first = options.offset
+    let last = options.offset + (n - 1).to_f64() / options.sr
+    let (lo, hi) = view
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi || hi < first || lo > last {
+        lo = first
+        hi = last
+    }
+    let size = options.max_points
+    if (hi - lo) * options.sr > size.to_f64() { return .None }
+    let shown = std.num.min(size, n)
+    if lo > first && hi < options.offset + (shown - 1).to_f64() / options.sr { return .Some((0, shown)) }
+    let from = (lo + hi) / 2.0 - 0.5 * size.to_f64() / options.sr
+    let start = std.num.min(((from - options.offset) * options.sr).ceil().to_u64(), n)
+    // Division can round to either side of a sample's time.
+    while start > 0 && options.offset + (start - 1).to_f64() / options.sr >= from { start -= 1 }
+    while start < n && options.offset + start.to_f64() / options.sr < from { start += 1 }
+    start = std.num.min(start, if n > size { n - size } else { 0 })
+    .Some((start, std.num.min(start + size, n)))
+}
+
+/// One bar of `wave_bars`: it starts at time `t` and reaches from `base` to `top`.
+@derive(Copy, Eq)
+pub struct WaveBar { pub t: f64, pub base: f64, pub top: f64 }
+
+@derive(Copy)
+pub struct WaveBarsOptions {
+    pub sr: f64 = 22050.0
+    /// How many frames the signal is cut into. A remainder can add a few bars.
+    pub n_bars: u64 = 100
+    /// The part of a frame left free between bars.
+    pub gap_ratio: f64 = 0.4
+    /// Corner radius as a part of the bar width; bars are at least two radii tall.
+    pub rounding_ratio: f64 = 0.5
+    pub offset: f64 = 0.0
+}
+
+pub struct WaveBars {
+    pub bars: Vec<WaveBar>
+    /// The width of each bar in seconds.
+    pub width: f64
+    /// The corner radius, along both axes in data units.
+    pub rounding: f64
+}
+
+/// The bars of a signal of shape `(n,)` or `(channels, n)`: the first channel above zero, the last below.
+pub fn wave_bars(y: librosa.Array, options: WaveBarsOptions = .{}) -> WaveBars fails { librosa.Error } {
+    librosa.util.valid_audio(y)?
+    if options.n_bars == 0 { fail text_bad("n_bars=0 must be strictly positive") }
+    let hop = std.num.max(1, y.cols() / options.n_bars)
+    let (top, bottom) = wave_peaks(y, hop)?
+    let frame = hop.to_f64() / options.sr
+    let width = frame * (1.0 - options.gap_ratio)
+    let rounding = width * options.rounding_ratio
+    WaveBars {
+        bars: [WaveBar {
+            t: options.offset + (i * hop).to_f64() / options.sr
+            base: std.f64.min(-rounding, -bottom[i]), top: std.f64.max(rounding, top[i])
+        } for i in 0..top.len()]
+        width, rounding
+    }
+}
+
+@derive(Copy)
+pub struct TransformF0Options {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// An amplitude of `norm` moves this fraction of an octave: `1 / bins_per_octave`.
+    pub bins_per_octave: u64 = 12
+    pub norm: f64 = 1.0
+    /// The time of the first frame in seconds.
+    pub offset: f64 = 0.0
+}
+
+/// Moves a waveform onto its fundamental frequency.
+pub struct TransformF0 {
+    priv times: Vec<f64>
+    priv f0: librosa.Array
+    priv octave: f64
+}
+
+/// `f0` holds one positive frequency per frame, NaN where unvoiced.
+pub fn TransformF0.new(f0: [f64], options: TransformF0Options = .{}) -> TransformF0 fails { librosa.Error } {
+    let voiced = false
+    for f in f0 {
+        if f <= 0.0 { fail text_bad("f0 must be strictly positive (or NaN)") }
+        if f.is_finite() { voiced = true }
+    }
+    if !voiced { fail text_bad("f0 must contain at least one finite value") }
+    let times = librosa.times_like(f0.len(), .{ sr: options.sr, hop_length: options.hop_length })
+    TransformF0 {
+        times: [options.offset + t for t in times], f0: librosa.Array.from_slice(f0)
+        octave: options.norm * options.bins_per_octave.to_f64()
+    }
+}
+
+/// The frequency of the frame each time falls in; NaN before the first frame and after the start of the last.
+pub fn TransformF0.f0_at(t: TransformF0, times: [f64]) -> Vec<f64> fails { librosa.Error } {
+    let at = librosa.Array.from_slice(times)
+    let options = librosa.util.InterpOptions { kind: .Previous, bounds_error: .Some(false), assume_sorted: true }
+    librosa.util.interp1d(t.times, t.f0, at, options)?.data.clone()
+}
+
+/// The frequency in Hz that shows amplitude `samples[i]` at `times[i]`.
+pub fn TransformF0.apply(t: TransformF0, times: [f64], samples: [f64]) -> Vec<f64> fails { librosa.Error } {
+    let f0 = t.f0_at(times)?
+    if samples.len() != times.len() { fail text_bad("times and samples differ in length") }
+    [(samples[i] / t.octave).exp2() * f0[i] for i in 0..f0.len()]
+}
+
+/// The amplitude shown at frequency `freqs[i]` and `times[i]`; undoes `apply`.
+pub fn TransformF0.invert(t: TransformF0, times: [f64], freqs: [f64]) -> Vec<f64> fails { librosa.Error } {
+    let f0 = t.f0_at(times)?
+    if freqs.len() != times.len() { fail text_bad("times and frequencies differ in length") }
+    [(freqs[i].log2() - f0[i].log2()) * t.octave for i in 0..f0.len()]
+}

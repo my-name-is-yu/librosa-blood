@@ -1,0 +1,171 @@
+/// The value scales of `specshow`: decibels, phases and phase differences.
+namespace librosa.display
+
+/// A matrix to show.
+pub enum SpecData {
+    Real(librosa.Array)
+    Complex(librosa.CArray)
+    /// Zero is false and anything else true.
+    Boolean(librosa.Array)
+}
+
+/// The number of rows and columns; fails unless there are two axes.
+priv fn values_shape(d: SpecData) -> (u64, u64) fails { librosa.Error } {
+    let shape = match d {
+        .Real(a) | .Boolean(a) => a.shape.clone()
+        .Complex(a) => a.shape.clone()
+    }
+    if shape.len() != 2 { fail text_bad("expected a matrix, got ${shape.len()} axes") }
+    (shape[0], shape[1])
+}
+
+/// The level that decibels are relative to.
+@derive(Copy, Eq, Show)
+pub enum DbReference {
+    /// The largest magnitude in the data: `dBFS`.
+    Max
+    Value(f64)
+}
+
+/// How `specshow` turns data into colours.
+@derive(Copy, Eq, Show)
+pub enum Vscale {
+    /// Decibels. `power` says that the data is power rather than amplitude.
+    Db { power: bool, ref: DbReference }
+    /// Phase in radians.
+    Phase
+    /// How much further the phase advanced from one column to the next than a steady tone would, wrapped to
+    /// [-π, π).
+    PhaseDifference
+    /// The same from one row to the next, for spectrograms with time on the vertical axis.
+    PhaseDifferenceT
+}
+
+/// Decibels below the largest magnitude.
+pub const DBFS: Vscale = .Db { power: false, ref: .Max }
+
+/// Reads Python's notation: `dB`, `dB[0.1]`, `dB[power]`, `dB[power,0.1]`, `dBFS`, `dBFS[power]`, `phase`,
+/// `dphase` or `dphase_t`.
+pub fn Vscale.parse(text: str) -> Vscale fails { librosa.Error } {
+    if text == "phase" { return .Phase }
+    if text == "dphase" { return .PhaseDifference }
+    if text == "dphase_t" { return .PhaseDifferenceT }
+    let full = text.starts_with("dBFS")
+    let rest = if full { text[4..].clone() } else if text.starts_with("dB") { text[2..].clone() } else { "?" }
+    let power = false
+    let ref: Option<f64> = .None
+    if !rest.is_empty() {
+        if rest.len() < 3 || !rest.starts_with("[") || !rest.ends_with("]") { fail values_bad(text) }
+        let level = rest[1..rest.len() - 1].clone()
+        if level == "power" || level.starts_with("power,") {
+            power = true
+            level = if level.len() > 6 { level[6..].clone() } else if level == "power" { "" } else { "?" }
+        }
+        if !level.is_empty() {
+            if !values_is_number(level) { fail values_bad(text) }
+            ref = .Some(std.num.parse_f64(level) catch { _ => fail values_bad(text) })
+        }
+    }
+    if full {
+        if ref.is_some() { fail text_bad("dBFS vscale cannot have an explicit reference value") }
+        return .Db { power, ref: .Max }
+    }
+    .Db { power, ref: .Value(ref ?? 1.0) }
+}
+
+priv fn values_bad(text: str) -> librosa.Error { text_bad("Invalid vscale specification: $text") }
+
+/// Whether `s` is a decimal number: digits with at most one point, and an optional sign and exponent.
+priv fn values_is_number(s: str) -> bool {
+    let i: u64 = 0
+    if s.len() > 0 && (s.byte(0) == '+' || s.byte(0) == '-') { i = 1 }
+    let whole = values_digits(s, i)
+    i += whole
+    if i < s.len() && s.byte(i) == '.' {
+        let part = values_digits(s, i + 1)
+        if whole + part == 0 { return false }
+        i += 1 + part
+    } else if whole == 0 {
+        return false
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let power = values_digits(s, i)
+        if power == 0 { return false }
+        i += power
+    }
+    i == s.len()
+}
+
+priv fn values_digits(s: str, from: u64) -> u64 {
+    let n: u64 = 0
+    while from + n < s.len() && s.byte(from + n) >= '0' && s.byte(from + n) <= '9' { n += 1 }
+    n
+}
+
+/// The data on the value scale. The coordinates, in seconds and Hz, matter only for phase differences;
+/// `top_db` only for decibels.
+pub fn scale_data(
+    data: SpecData, vscale: Vscale, x_coords: [f64], y_coords: [f64], top_db: Option<f64> = .Some(80.0)
+) -> librosa.Array fails { librosa.Error } {
+    let (rows, cols) = values_shape(data)?
+    if rows == 0 || cols == 0 { fail text_bad("cannot scale an empty matrix") }
+    match vscale {
+        .Db { power, ref } => {
+            let level = values_magnitude(data)
+            let reference = match ref { .Max => librosa.Reference.Value(level.max()), .Value(v) => librosa.Reference.Value(v) }
+            if power { librosa.power_to_db(level, .{ ref: reference, top_db })? } else {
+                librosa.amplitude_to_db(level, .{ ref: reference, top_db })?
+            }
+        }
+        .Phase => values_phase(data)
+        .PhaseDifference => {
+            values_check_grid(rows, cols, x_coords, y_coords)?
+            values_phase_steps(values_phase(data), x_coords, y_coords)
+        }
+        .PhaseDifferenceT => {
+            values_check_grid(rows, cols, x_coords, y_coords)?
+            values_phase_steps(values_phase(data).transpose(), y_coords, x_coords).transpose()
+        }
+    }
+}
+
+priv fn values_check_grid(rows: u64, cols: u64, x_coords: [f64], y_coords: [f64]) fails { librosa.Error } {
+    if x_coords.len() != cols || y_coords.len() != rows {
+        fail text_bad("phase differences need one coordinate per row and column")
+    }
+}
+
+priv fn values_magnitude(d: SpecData) -> librosa.Array {
+    match d {
+        .Real(a) => a.map { x => x.abs() }
+        .Complex(a) => a.abs()
+        .Boolean(a) => values_truth(a)
+    }
+}
+priv fn values_truth(a: librosa.Array) -> librosa.Array { a.map { x => if x != 0.0 { 1.0 } else { 0.0 } } }
+priv fn values_phase(d: SpecData) -> librosa.Array {
+    match d {
+        .Real(a) => a.map { x => 0.0f64.atan2(x) }
+        .Complex(a) => a.angle()
+        .Boolean(a) => librosa.Array.zeros(a.shape.clone())
+    }
+}
+
+/// Phase advance per column, less that of a steady tone at the row's frequency. The first column counts
+/// from phase 0 at time 0.
+priv fn values_phase_steps(phase: librosa.Array, times: [f64], freqs: [f64]) -> librosa.Array {
+    let (rows, cols) = (phase.rows(), phase.cols())
+    let out = librosa.Array.zeros([rows, cols])
+    for r in 0..rows {
+        let row = phase.row(r)
+        // Unwrapping only adds whole turns, which the last step takes away again.
+        for c in 0..cols {
+            let (before, since) = if c == 0 { (0.0f64, times[0]) } else { (row[c - 1], times[c] - times[c - 1]) }
+            let step = row[c] - before - std.f64.TAU * freqs[r] * since
+            out.data[r * cols + c] = text_mod(step + std.f64.PI, std.f64.TAU) - std.f64.PI
+        }
+    }
+    out
+}

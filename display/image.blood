@@ -1,0 +1,135 @@
+/// Spectrograms and other matrices as images.
+namespace librosa.display
+
+pub struct SpecshowOptions {
+    /// The position of every column, or of its edges with one more value; from `x_axis` when `.None`.
+    pub x_coords: Option<Vec<f64>> = .None
+    pub y_coords: Option<Vec<f64>> = .None
+    pub x_axis: AxisType = .Off
+    pub y_axis: AxisType = .Off
+    pub vscale: Option<Vscale> = .None
+    /// The analysis parameters behind the data.
+    pub axis: AxisOptions = AxisOptions {}
+    /// Draw a square when both axes measure the same thing over the same range.
+    pub auto_aspect: bool = true
+    /// Clips decibels this far below the peak.
+    pub top_db: Option<f64> = .Some(80.0)
+    /// Skips the choice between the next four.
+    pub cmap: Option<Colormap> = .None
+    pub cmap_seq: Colormap = .Magma
+    pub cmap_bool: Colormap = .GrayR
+    pub cmap_div: Colormap = .Coolwarm
+    pub cmap_cyclic: Colormap = .TwilightShifted
+    /// The centre of the diverging map.
+    pub div_thresh: f64 = 0.0
+    /// The values at the ends of the colormap; those of the data by default, and ±π for phases.
+    pub vmin: Option<f64> = .None
+    pub vmax: Option<f64> = .None
+}
+
+/// Shows a matrix with one row per frequency, bottom up, and one column per frame. Complex data shows its
+/// magnitude unless a `vscale` says otherwise. Values that are not finite stay blank.
+///
+/// Unlike Python, one axis may be given by edges and the other by centres.
+pub fn specshow(mut ax: Axes, data: SpecData, options: SpecshowOptions = .{}) fails { librosa.Error } {
+    let o = options
+    let (rows, cols) = values_shape(data)?
+    if rows == 0 || cols == 0 { fail text_bad("cannot show an empty matrix") }
+    if ax.polar.is_some() { fail text_bad("specshow needs Cartesian axes") }
+    if o.y_axis is .ChromaFifths && rows != 12 { fail text_bad("y_axis='chroma_fifths' requires 12 rows, got $rows") }
+    if o.x_axis is .ChromaFifths && cols != 12 { fail text_bad("x_axis='chroma_fifths' requires 12 columns, got $cols") }
+    let y_coords = image_coords(o.y_axis, o.y_coords, rows, o.axis)?
+    let x_coords = image_coords(o.x_axis, o.x_coords, cols, o.axis)?
+
+    let values = match o.vscale {
+        .Some(vscale) => scale_data(data, vscale, x_coords, y_coords, o.top_db)?
+        .None => values_plain(data)
+    }
+    let (cmap, norm) = image_colors(data, values, o)?
+    if o.y_axis is .ChromaFifths { values = librosa.util.take(values, chroma_fifths_order(o.axis.fifths_base)?, 0)? }
+    if o.x_axis is .ChromaFifths { values = librosa.util.take(values, chroma_fifths_order(o.axis.fifths_base)?, 1)? }
+
+    let x_style = axis_style(o.x_axis, x_coords.len(), o.axis)?
+    let y_style = axis_style(o.y_axis, y_coords.len(), o.axis)?
+    if cmap is .Table(colors) && colors.is_empty() { fail text_bad("a colormap needs at least one colour") }
+    let mesh = Mesh { x_edges: image_edges(x_coords, cols)?, y_edges: image_edges(y_coords, rows)?, values: move values, norm, cmap: move cmap }
+    ax.artists.push(.Mesh(move mesh))
+    image_scale(mut ax.x, o.x_axis, o.axis)
+    image_scale(mut ax.y, o.y_axis, o.axis)
+    ax.x.style = move x_style
+    ax.y.style = move y_style
+    let (x, y) = (ax.x_view(), ax.y_view())
+    if o.auto_aspect && same_axes(o.x_axis, o.y_axis, (x.vmin, x.vmax), (y.vmin, y.vmax)) { ax.square = true }
+}
+
+priv fn image_coords(kind: AxisType, given: Option<Vec<f64>>, n: u64, o: AxisOptions) -> Vec<f64> fails { librosa.Error } {
+    let coords = match given {
+        .Some(list) => list.clone()
+        .None => axis_coords(kind, n, o)?
+    }
+    if coords.len() != n && coords.len() != n + 1 { fail text_bad("Coordinate shape mismatch: ${coords.len()}!=$n or $n+1") }
+    coords
+}
+
+priv fn image_scale(mut axis: Axis, kind: AxisType, o: AxisOptions) {
+    let scale = axis_scale(kind)
+    if scale != .Linear { axis.scale = scale }
+    if kind is .Tempo | .FourierTempo { axis.limits = .Some((o.tempo_min, o.tempo_max)) }
+}
+
+/// Magnitudes of complex data, 0 and 1 for boolean data, and real data as it is.
+priv fn values_plain(d: SpecData) -> librosa.Array {
+    match d {
+        .Real(a) => a.clone()
+        .Complex(a) => a.abs()
+        .Boolean(a) => values_truth(a)
+    }
+}
+
+/// The edges between cells: `coords` itself when it has one more value than there are cells, else the
+/// midpoints between neighbours, with half a step added at both ends.
+priv fn image_edges(coords: [f64], n: u64) -> Vec<f64> fails { librosa.Error } {
+    let (up, down) = (true, true)
+    for i in 0..coords.len() {
+        if !coords[i].is_finite() { fail text_bad("coordinates must be finite") }
+        if i > 0 && coords[i] < coords[i - 1] { up = false }
+        if i > 0 && coords[i] > coords[i - 1] { down = false }
+    }
+    if !up && !down { fail text_bad("coordinates must be monotonically increasing or decreasing") }
+    if coords.len() == n + 1 { return coords.to_vec() }
+    if n == 1 { return [coords[0], coords[0]] }
+    let half = [0.5 * (coords[i + 1] - coords[i]) for i in 0..n - 1]
+    let edges: Vec<f64> = [coords[0] - half[0]]
+    for i in 0..n - 1 { edges.push(coords[i] + half[i]) }
+    edges.push(coords[n - 1] + half[n - 2])
+    edges
+}
+
+priv fn image_colors(data: SpecData, values: librosa.Array, o: SpecshowOptions) -> (Colormap, Norm) fails { librosa.Error } {
+    let (lo, hi) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for x in values.data {
+        if x.is_finite() {
+            lo = std.f64.min(lo, x)
+            hi = std.f64.max(hi, x)
+        }
+    }
+    if lo > hi {
+        lo = 0.0
+        hi = 1.0
+    }
+    let linear = Norm.Linear { vmin: o.vmin ?? lo, vmax: o.vmax ?? hi }
+    if o.vscale is .Some(vscale) {
+        if vscale is .Db { .. } { return (match o.cmap { .Some(m) => m.clone(), .None => o.cmap_seq.clone() }, linear) }
+        let turn = Norm.Linear { vmin: o.vmin ?? -std.f64.PI, vmax: o.vmax ?? std.f64.PI }
+        return (match o.cmap { .Some(m) => m.clone(), .None => o.cmap_cyclic.clone() }, turn)
+    }
+    if o.cmap is .Some(m) { return (m.clone(), linear) }
+    if data is .Boolean(_) { return (o.cmap_bool.clone(), .Boolean) }
+    let cmap = infer_cmap(.Real(values.clone()), .{ cmap_seq: o.cmap_seq.clone(), cmap_div: o.cmap_div.clone(), div_thresh: o.div_thresh })?
+    if cmap != o.cmap_div { return (move cmap, linear) }
+    let centre = o.div_thresh
+    if (o.vmin ?? lo) >= centre && o.vmin.is_some() || (o.vmax ?? hi) <= centre && o.vmax.is_some() {
+        fail text_bad("vmin, div_thresh and vmax must be in ascending order")
+    }
+    (move cmap, .TwoSlope { vmin: o.vmin ?? lo, vcenter: centre, vmax: o.vmax ?? hi })
+}

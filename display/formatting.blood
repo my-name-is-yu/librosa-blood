@@ -1,0 +1,436 @@
+/// Tick labels for time, frequency, pitch and chroma axes.
+namespace librosa.display
+
+/// The unit of a time axis's labels.
+@derive(Copy, Eq, Show)
+pub enum TimeUnit {
+    /// `H:MM:SS`.
+    Hours
+    /// `M:SS`.
+    Minutes
+    Seconds
+    Milliseconds
+}
+
+/// Labels times in seconds.
+@derive(Copy)
+pub struct TimeFormatter {
+    /// Times past the middle of the data are negative lags.
+    pub lag: bool = false
+    /// `.None` picks one from the visible range: hours above 3600 s, minutes above 60 s, else seconds.
+    pub unit: Option<TimeUnit> = .None
+}
+
+pub fn TimeFormatter.format(f: TimeFormatter, x: f64, view: AxisView) -> str {
+    let value = x
+    let sign = ""
+    if f.lag && x >= view.dmax * 0.5 {
+        if x > view.dmax { return "" }
+        value = (x - view.dmax).abs()
+        sign = "-"
+    }
+    let span = view.vmax - view.vmin
+    let adaptive = f.unit.is_none()
+    let seconds = text_mod(value, 60.0).to_i64()
+    if f.unit is .Some(.Hours) || (adaptive && span > 3600.0) {
+        let minutes = text_mod(value / 60.0, 60.0).to_i64()
+        return "$sign${(value / 3600.0).to_i64()}:${text_pad2(minutes)}:${text_pad2(seconds)}"
+    }
+    if f.unit is .Some(.Minutes) || (adaptive && span > 60.0) {
+        return "$sign${(value / 60.0).to_i64()}:${text_pad2(seconds)}"
+    }
+    let s = match f.unit {
+        .Some(.Milliseconds) => format_general(value * 1000.0, 3)
+        .Some(_) => format_general(value, 3)
+        .None => if span >= 1.0 { format_general(value, 2) } else { format_fixed(value, 3) }
+    }
+    "$sign$s"
+}
+
+/// Whether a frequency axis leaves `x` unlabelled: always at or below zero, and for minor ticks when more
+/// than two octaves show.
+priv fn formatting_hidden(x: f64, major: bool, view: AxisView) -> bool {
+    let (vmin, vmax) = ticks_sorted(view)
+    x <= 0.0 || (!major && vmax > 4.0 * std.f64.max(1.0, vmin))
+}
+
+/// Labels frequencies in Hz with note names.
+pub struct NoteFormatter {
+    pub octave: bool = true
+    /// `false` for minor ticks, which are only labelled when at most two octaves show.
+    pub major: bool = true
+    pub key: str = "C:maj"
+    pub unicode: bool = true
+}
+
+/// Shows cents when at most one octave is visible.
+pub fn NoteFormatter.format(f: NoteFormatter, x: f64, view: AxisView) -> str fails { librosa.Error } {
+    if formatting_hidden(x, f.major, view) { return "" }
+    let (vmin, vmax) = ticks_sorted(view)
+    let cents = vmax <= 2.0 * std.f64.max(1.0, vmin)
+    librosa.hz_to_note(x, .{ octave: f.octave, cents, key: f.key.clone(), unicode: f.unicode })?
+}
+
+/// Labels frequencies in Hz with svara names.
+pub struct SvaraFormatter {
+    /// The frequency of Sa in Hz.
+    pub Sa: f64
+    pub octave: bool = true
+    pub major: bool = true
+    pub abbr: bool = false
+    /// The melakarta raga; Hindustani names when `.None`.
+    pub mela: Option<librosa.Mela> = .None
+    pub unicode: bool = true
+}
+
+pub fn SvaraFormatter.format(f: SvaraFormatter, x: f64, view: AxisView) -> str fails { librosa.Error } {
+    if formatting_hidden(x, f.major, view) { return "" }
+    let options = librosa.SvaraOptions { abbr: f.abbr, octave: f.octave, unicode: f.unicode }
+    match f.mela {
+        .Some(mela) => librosa.hz_to_svara_c(x, f.Sa, mela, options)?
+        .None => librosa.hz_to_svara_h(x, f.Sa, options)
+    }
+}
+
+pub struct FjsFormatterOptions {
+    /// The frequency of the unison in Hz.
+    pub fmin: f64
+    pub n_bins: u64
+    pub bins_per_octave: u64
+    pub intervals: librosa.IntervalSet
+    pub major: bool = true
+    /// The note name of the unison; the one nearest to `fmin` when `.None`.
+    pub unison: Option<str> = .None
+    pub unicode: bool = true
+}
+
+/// Labels frequencies in Hz with the Functional Just System name of the nearest bin.
+pub struct FjsFormatter {
+    priv options: FjsFormatterOptions
+    priv frequencies: Vec<f64>
+}
+
+pub fn FjsFormatter.new(move options: FjsFormatterOptions) -> FjsFormatter fails { librosa.Error } {
+    let frequencies = librosa.interval_frequencies(
+        options.n_bins, options.fmin, options.intervals, .{ bins_per_octave: options.bins_per_octave })?
+    FjsFormatter { options: move options, frequencies: move frequencies }
+}
+
+pub fn FjsFormatter.format(f: FjsFormatter, x: f64, view: AxisView) -> str fails { librosa.Error } {
+    if formatting_hidden(x, f.options.major, view) { return "" }
+    let at = librosa.util.match_events([x], f.frequencies)?
+    let options = librosa.HzToFjsOptions {
+        fmin: .Some(f.options.fmin), unison: f.options.unison.clone(), unicode: f.options.unicode
+    }
+    librosa.hz_to_fjs(f.frequencies[at[0]], options)?
+}
+
+/// Labels frequencies with plain numbers.
+@derive(Copy)
+pub struct LogHzFormatter { pub major: bool = true }
+
+pub fn LogHzFormatter.format(f: LogHzFormatter, x: f64, view: AxisView) -> str {
+    if formatting_hidden(x, f.major, view) { "" } else { format_general(x) }
+}
+
+/// Labels frequencies with SI prefixes, such as `2 kHz`.
+pub struct AdaptiveEngFormatter {
+    pub major: bool = true
+    pub unit: str = ""
+}
+
+priv const FORMATTING_PREFIXES: [str; 21] = [
+    "q", "r", "y", "z", "a", "f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P", "E", "Z", "Y", "R", "Q",
+]
+
+pub fn AdaptiveEngFormatter.format(f: AdaptiveEngFormatter, x: f64, view: AxisView) -> str {
+    if formatting_hidden(x, f.major, view) { return "" }
+    let power = std.f64.clamp((x.log10() / 3.0).floor(), -10.0, 10.0)
+    let mantissa = x / 10.0f64.pow(power * 3.0)
+    let digits = format_general(mantissa)
+    if (std.num.parse_f64(digits) ?? 0.0) >= 1000.0 && power < 10.0 {
+        power += 1.0
+        digits = format_general(mantissa / 1000.0)
+    }
+    let suffix = "${FORMATTING_PREFIXES[(power + 10.0).to_u64()]}${f.unit}"
+    text_minus(if suffix.is_empty() { digits } else { "$digits $suffix" })
+}
+
+priv fn formatting_pitch_class(pitch: f64, key: str, unicode: bool) -> str fails { librosa.Error } {
+    librosa.midi_to_note(pitch, .{ octave: false, key: key.clone(), unicode })?
+}
+
+/// Labels chroma bins with pitch classes.
+pub struct ChromaFormatter {
+    pub key: str = "C:maj"
+    pub unicode: bool = true
+}
+
+pub fn ChromaFormatter.format(f: ChromaFormatter, x: f64) -> str fails { librosa.Error } {
+    formatting_pitch_class(x.trunc(), f.key, f.unicode)?
+}
+
+/// The twelve pitch classes in ascending fifths from `fifths_base`, a note name.
+pub fn chroma_fifths_order(fifths_base: str = "C") -> Vec<u64> fails { librosa.Error } {
+    if fifths_base.is_empty() { fail text_bad("fifths_base cannot be an empty string") }
+    let base = text_mod(librosa.note_to_midi(fifths_base)?, 12.0).to_u64()
+    [(base + 7 * i) % 12 for i in 0..12]
+}
+
+/// Labels chroma bins that follow the circle of fifths.
+pub struct ChromaFifthsFormatter {
+    priv key: str
+    priv unicode: bool
+    priv order: Vec<u64>
+}
+
+/// Python also takes `fifths_base` as a note number; use its name here.
+pub fn ChromaFifthsFormatter.new(key: str = "C:maj", unicode: bool = true, fifths_base: str = "C") -> ChromaFifthsFormatter fails { librosa.Error } {
+    ChromaFifthsFormatter { key: key.clone(), unicode, order: chroma_fifths_order(fifths_base)? }
+}
+
+pub fn ChromaFifthsFormatter.format(f: ChromaFifthsFormatter, x: f64) -> str fails { librosa.Error } {
+    if !x.is_finite() { return "" }
+    let pitch = f.order[text_mod(x.round_ties_even(), 12.0).to_u64()]
+    formatting_pitch_class(pitch.to_f64(), f.key, f.unicode)?
+}
+
+/// Labels chroma bins with svara names.
+pub struct ChromaSvaraFormatter {
+    /// The MIDI number of Sa.
+    pub Sa: f64 = 0.0
+    /// The melakarta raga; Hindustani names when `.None`.
+    pub mela: Option<librosa.Mela> = .None
+    pub abbr: bool = true
+    pub unicode: bool = true
+}
+
+pub fn ChromaSvaraFormatter.format(f: ChromaSvaraFormatter, x: f64) -> str fails { librosa.Error } {
+    let options = librosa.SvaraOptions { abbr: f.abbr, octave: false, unicode: f.unicode }
+    match f.mela {
+        .Some(mela) => librosa.midi_to_svara_c(x.trunc(), f.Sa, mela, options)?
+        .None => librosa.midi_to_svara_h(x.trunc(), f.Sa, options)
+    }
+}
+
+/// Labels chroma bins with Functional Just System names.
+pub struct ChromaFjsFormatter {
+    priv unison: str
+    priv unicode: bool
+    priv intervals: Vec<f64>
+}
+
+/// `bins_per_octave` is ignored for explicit ratios, and required otherwise.
+pub fn ChromaFjsFormatter.new(intervals: librosa.IntervalSet, bins_per_octave: Option<u64> = .None, unison: str = "C", unicode: bool = true) -> ChromaFjsFormatter fails { librosa.Error } {
+    let bins = formatting_interval_count(intervals, bins_per_octave)?
+    ChromaFjsFormatter {
+        unison: unison.clone(), unicode
+        intervals: librosa.interval_frequencies(bins, 1.0, intervals, .{ bins_per_octave: bins })?
+    }
+}
+
+priv fn formatting_interval_count(intervals: librosa.IntervalSet, bins_per_octave: Option<u64>) -> u64 fails { librosa.Error } {
+    if intervals is .Ratios(ratios) {
+        if ratios.is_empty() { fail text_bad("intervals must not be empty") }
+        return ratios.len()
+    }
+    let .Some(bins) = bins_per_octave else { fail text_bad("bins_per_octave must be given for named intervals") }
+    if bins == 0 { fail text_bad("bins_per_octave must be positive") }
+    bins
+}
+
+pub fn ChromaFjsFormatter.format(f: ChromaFjsFormatter, x: f64) -> str fails { librosa.Error } {
+    let at = text_mod(x.trunc(), f.intervals.len().to_f64()).to_u64()
+    librosa.interval_to_fjs(f.intervals[at], .{ unison: f.unison.clone(), unicode: f.unicode })?
+}
+
+priv const FORMATTING_TONNETZ: [str; 6] = ["5$$_y$$", "5$$_x$$", "m3$$_y$$", "m3$$_x$$", "M3$$_y$$", "M3$$_x$$"]
+
+/// The name of a tonnetz dimension, 0 to 5. The part between `$$_` and `$$` is a subscript. Like Python,
+/// -6 to -1 count from the end.
+pub fn format_tonnetz(x: f64) -> str fails { librosa.Error } {
+    let i = x.trunc()
+    if !(i >= -6.0 && i < 6.0) { fail text_bad("tonnetz has no dimension $x") }
+    FORMATTING_TONNETZ[text_mod(i, 6.0).to_u64()].clone()
+}
+
+/// An angle in radians as a multiple of π with a denominator of at most 16.
+pub fn format_radians(x: f64) -> str {
+    let m = (x / std.f64.PI).abs()
+    let num: u64 = 0
+    let den: u64 = 1
+    let best = std.f64.INFINITY
+    for d in 1..17 {
+        let n = (m * d.to_f64()).round_ties_even()
+        let miss = (m - n / d.to_f64()).abs()
+        // A tenth of an ulp-sized slack keeps 1/2 from turning into 2/4.
+        if miss < best - 1e-15 {
+            best = miss
+            num = n.to_u64()
+            den = d
+        }
+    }
+    if num == 0 { return " 0" }
+    let sign = if x < 0.0 { "-" } else { " " }
+    let coefficient = if num == 1 { "" } else { "$num" }
+    if den == 1 { "$sign${coefficient}π" } else { "$sign${coefficient}π/$den" }
+}
+
+/// A whole number of decibels padded to three characters, as Python's `"% -3.f"`.
+pub fn format_db(x: f64) -> str {
+    let s = format_fixed(x, 0)
+    if !s.starts_with("-") { s = " $s" }
+    while s.len() < 3 { s.push(" ") }
+    s
+}
+
+/// Turns tick positions into labels.
+pub enum Formatter {
+    /// Plain numbers with just enough digits; see `scalar_labels`.
+    Scalar
+    Time(TimeFormatter)
+    /// Times that repeat every `period` seconds.
+    PeriodicTime { time: TimeFormatter, period: f64 }
+    Note(NoteFormatter)
+    Svara(SvaraFormatter)
+    Fjs(FjsFormatter)
+    LogHz(LogHzFormatter)
+    Eng(AdaptiveEngFormatter)
+    Chroma(ChromaFormatter)
+    ChromaFifths(ChromaFifthsFormatter)
+    ChromaSvara(ChromaSvaraFormatter)
+    ChromaFjs(ChromaFjsFormatter)
+    Tonnetz
+    Radians
+    Db
+    Null
+}
+
+/// A label for each tick. `Scalar` looks at all of them to choose the number of digits.
+pub fn Formatter.labels(f: Formatter, ticks: [f64], view: AxisView) -> Vec<str> fails { librosa.Error } {
+    if f is .Scalar { return scalar_labels(ticks, view).labels.clone() }
+    let out: Vec<str> = Vec.with_capacity(ticks.len())
+    for x in ticks { out.push(formatting_one(f, x, view)?) }
+    out
+}
+
+priv fn formatting_one(f: Formatter, x: f64, view: AxisView) -> str fails { librosa.Error } {
+    match f {
+        .Time(g) => g.format(x, view)
+        .PeriodicTime { time, period } => time.format(formatting_wrap(x, period), view)
+        .Note(g) => g.format(x, view)?
+        .Svara(g) => g.format(x, view)?
+        .Fjs(g) => g.format(x, view)?
+        .LogHz(g) => g.format(x, view)
+        .Eng(g) => g.format(x, view)
+        .Chroma(g) => g.format(x)?
+        .ChromaFifths(g) => g.format(x)?
+        .ChromaSvara(g) => g.format(x)?
+        .ChromaFjs(g) => g.format(x)?
+        .Tonnetz => format_tonnetz(x)?
+        .Radians => format_radians(x)
+        .Db => format_db(x)
+        .Scalar | .Null => ""
+    }
+}
+
+/// `x` reduced to `[0, period)`; values within a billionth of the end become 0.
+priv fn formatting_wrap(x: f64, period: f64) -> f64 {
+    let w = text_mod(x, period)
+    if (w - period).abs() <= 1e-9 * period + 1e-5 * period { 0.0 } else { w }
+}
+
+/// Labels of a plain numeric axis, and the factor and offset they leave out.
+pub struct ScalarLabels {
+    pub labels: Vec<str>
+    /// Such as `1e6` or `+1.5e3`; `""` when the labels are complete.
+    pub offset: str
+}
+
+/// matplotlib's `ScalarFormatter`: the fewest decimals that tell the ticks apart, a power of ten taken out
+/// for values below 1e-5 or from 1e6, and an offset taken out when it saves four digits.
+pub fn scalar_labels(ticks: [f64], view: AxisView) -> ScalarLabels {
+    if ticks.is_empty() { return ScalarLabels { labels: [], offset: "" } }
+    let (vmin, vmax) = ticks_sorted(view)
+    let shown = [t for t in ticks if t >= vmin && t <= vmax]
+    let offset = scalar_offset(shown)
+    let power = scalar_power(shown, offset, vmax - vmin)
+    let unit = 10.0f64.pow(power)
+    let locs = [(t - offset) / unit for t in ticks]
+    let all = locs.clone()
+    if ticks.len() < 2 {
+        all.push((view.vmin - offset) / unit)
+        all.push((view.vmax - offset) / unit)
+    }
+    let decimals = scalar_decimals(locs, all)
+    let labels = [text_minus(format_fixed(if x.abs() < 1e-8 { 0.0 } else { x }, decimals)) for x in locs]
+    let note = if power != 0.0 { "1e${power.to_i64()}" } else { "" }
+    if offset != 0.0 { note.push(scalar_signed(offset)) }
+    ScalarLabels { labels: move labels, offset: text_minus(note) }
+}
+
+/// `x` with its sign and as few digits as say it exactly.
+priv fn scalar_signed(x: f64) -> str {
+    let power = x.abs().log10().floor()
+    let s = format_general((x / 10.0f64.pow(power) * 1e10).round_ties_even() / 1e10, 10)
+    let sign = if x > 0.0 { "+" } else { "" }
+    if power == 0.0 { "$sign$s" } else { "$sign${s}e${power.to_i64()}" }
+}
+
+priv fn scalar_offset(shown: [f64]) -> f64 {
+    if shown.is_empty() { return 0.0 }
+    let (lo, hi) = (shown[0], shown[0])
+    for t in shown {
+        lo = std.f64.min(lo, t)
+        hi = std.f64.max(hi, t)
+    }
+    if lo == hi || (lo <= 0.0 && hi >= 0.0) { return 0.0 }
+    let small = std.f64.min(lo.abs(), hi.abs())
+    let large = std.f64.max(lo.abs(), hi.abs())
+    // The smallest power of ten down to which both ends agree.
+    let top = large.log10().ceil()
+    let power = top
+    while scalar_floor(small, power) == scalar_floor(large, power) { power -= 1.0 }
+    power += 1.0
+    if (large - small) / 10.0f64.pow(power) <= 1e-2 {
+        power = top
+        while scalar_floor(large, power) - scalar_floor(small, power) <= 1.0 { power -= 1.0 }
+        power += 1.0
+    }
+    let head = scalar_floor(large, power)
+    if head < 1000.0 { return 0.0 }
+    let size = head * 10.0f64.pow(power)
+    if lo < 0.0 { -size } else { size }
+}
+
+priv fn scalar_floor(x: f64, power: f64) -> f64 { text_divmod(x, 10.0f64.pow(power)).0 }
+
+priv fn scalar_power(shown: [f64], offset: f64, span: f64) -> f64 {
+    if shown.is_empty() { return 0.0 }
+    let largest: f64 = 0.0
+    for t in shown { largest = std.f64.max(largest, t.abs()) }
+    let size = if offset != 0.0 { span } else { largest }
+    let power = if size == 0.0 { 0.0 } else { size.log10().floor() }
+    if power <= -5.0 || power >= 6.0 { power } else { 0.0 }
+}
+
+priv fn scalar_decimals(locs: [f64], all: [f64]) -> u64 {
+    let (lo, hi, size) = (all[0], all[0], 0.0f64)
+    for x in all {
+        lo = std.f64.min(lo, x)
+        hi = std.f64.max(hi, x)
+        size = std.f64.max(size, x.abs())
+    }
+    let range = if hi > lo { hi - lo } else if size > 0.0 { size } else { 1.0 }
+    let power = range.log10().floor()
+    let thresh = 1e-3 * 10.0f64.pow(power)
+    let digits = if power > 3.0 { 0 } else { (3.0 - power).to_i64() }
+    while digits >= 0 {
+        let unit = 10.0f64.pow(digits.to_f64())
+        let worst: f64 = 0.0
+        for x in locs { worst = std.f64.max(worst, (x - (x * unit).round_ties_even() / unit).abs()) }
+        if worst >= thresh { break }
+        digits -= 1
+    }
+    (digits + 1).to_u64()
+}

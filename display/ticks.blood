@@ -1,0 +1,372 @@
+/// Axis scales, and where matplotlib's locators put ticks on them.
+namespace librosa.display
+
+/// How positions along an axis grow with the data.
+@derive(Copy, Eq, Show)
+pub enum Scale {
+    Linear
+    Log { base: f64 }
+    /// Linear up to `linthresh`, logarithmic beyond. `linscale` is how many powers of `base` the linear
+    /// part from 0 to `linthresh` takes.
+    SymLog { base: f64, linthresh: f64, linscale: f64 }
+}
+
+/// The position of `x`, up to an affine map. Values a log scale cannot show land far below the axis.
+pub fn Scale.transform(s: Scale, x: f64) -> f64 {
+    match s {
+        .Linear => x
+        .Log(base) => if x <= 0.0 { -1000.0 } else { ticks_log(x, base) }
+        .SymLog { base, linthresh, linscale } => {
+            let adjusted = linscale / (1.0 - 1.0 / base)
+            let a = x.abs()
+            if a <= linthresh { return x * adjusted }
+            let y = linthresh * (adjusted - linthresh.ln() / base.ln() + a.ln() / base.ln())
+            if x < 0.0 { -y } else { y }
+        }
+    }
+}
+
+/// The value at position `y`.
+pub fn Scale.inverse(s: Scale, y: f64) -> f64 {
+    match s {
+        .Linear => y
+        .Log(base) => base.pow(y)
+        .SymLog { base, linthresh, linscale } => {
+            let adjusted = linscale / (1.0 - 1.0 / base)
+            let a = y.abs()
+            if a <= linthresh * adjusted { return y / adjusted }
+            let x = linthresh * ((a / linthresh - adjusted) * base.ln()).exp()
+            if y < 0.0 { -x } else { x }
+        }
+    }
+}
+
+priv fn ticks_log(x: f64, base: f64) -> f64 {
+    if base == 10.0 { x.log10() } else if base == 2.0 { x.log2() } else { x.ln() / base.ln() }
+}
+
+/// What locators and formatters know about the axis they serve.
+@derive(Copy)
+pub struct AxisView {
+    pub vmin: f64 = 0.0
+    pub vmax: f64 = 1.0
+    /// The largest data value on the axis; lag axes fold around half of it.
+    pub dmax: f64 = 1.0
+    /// The smallest positive data value; log ticks start there when `vmin` is not positive.
+    pub minpos: f64 = std.f64.INFINITY
+    /// How many tick labels fit along the axis.
+    pub tick_space: u64 = 9
+}
+
+priv fn ticks_sorted(v: AxisView) -> (f64, f64) {
+    if v.vmin <= v.vmax { (v.vmin, v.vmax) } else { (v.vmax, v.vmin) }
+}
+
+/// Chooses tick positions.
+pub enum Locator {
+    /// Round numbers, as many as fit.
+    Auto
+    /// At most `nbins` intervals of a round size. `steps` are the sizes allowed between 1 and 10, both
+    /// included.
+    MaxN { nbins: u64, steps: Vec<f64> }
+    /// `sub * base^k` for whole `k`.
+    Log { base: f64, subs: Vec<f64> }
+    /// Zero, and `sub * base^k` beyond `linthresh`.
+    SymLog { base: f64, linthresh: f64, subs: Vec<f64> }
+    /// Evenly spaced, ends included.
+    Even { numticks: u64 }
+    Fixed { at: Vec<f64> }
+    /// Divisions of a repeating period.
+    Loop(LoopLocator)
+    Null
+}
+
+/// The steps of matplotlib's `AutoLocator`.
+priv const TICKS_AUTO_STEPS: [f64; 5] = [1.0, 2.0, 2.5, 5.0, 10.0]
+
+/// The tick positions for `view`. As in matplotlib some may fall outside it; `Axis.ticks` drops those.
+pub fn Locator.tick_values(l: Locator, view: AxisView) -> Vec<f64> fails { librosa.Error } {
+    if !view.vmin.is_finite() || !view.vmax.is_finite() { fail text_bad("limits must be finite, got ${view.vmin} and ${view.vmax}") }
+    match l {
+        .Auto => ticks_auto(view.vmin, view.vmax, view.tick_space)
+        .MaxN { nbins, steps } => {
+            if nbins == 0 || steps.len() < 2 { fail text_bad("a MaxN locator needs a positive nbins and at least two steps") }
+            ticks_max_n(view.vmin, view.vmax, nbins, steps)
+        }
+        .Log { base, subs } => {
+            ticks_check_log(base, 1.0)?
+            ticks_log_values(view, base, subs)?
+        }
+        .SymLog { base, linthresh, subs } => {
+            ticks_check_log(base, linthresh)?
+            ticks_symlog_values(view, base, linthresh, subs)
+        }
+        .Even(numticks) => {
+            let (lo, hi) = ticks_nonsingular(view.vmin, view.vmax, 0.05, 1e-15)
+            ticks_linspace(lo, hi, numticks)
+        }
+        .Fixed(at) => at.clone()
+        .Loop(looped) => looped.tick_values(view.vmin, view.vmax)
+        .Null => []
+    }
+}
+
+priv fn ticks_check_log(base: f64, linthresh: f64) fails { librosa.Error } {
+    if !(base > 1.0 && base.is_finite()) { fail text_bad("the base of a log axis must be above 1, got $base") }
+    if !(linthresh > 0.0 && linthresh.is_finite()) { fail text_bad("linthresh must be positive, got $linthresh") }
+}
+
+/// `n` evenly spaced values from `lo` to `hi`, ends included.
+priv fn ticks_linspace(lo: f64, hi: f64, n: u64) -> Vec<f64> {
+    if n == 1 { return [lo] }
+    [if i + 1 == n { hi } else { i.to_f64() * ((hi - lo) / (n - 1).to_f64()) + lo } for i in 0..n]
+}
+
+/// The interval in ascending order, widened when it is too short to divide.
+priv fn ticks_nonsingular(vmin: f64, vmax: f64, expander: f64, tiny: f64) -> (f64, f64) {
+    if !vmin.is_finite() || !vmax.is_finite() { return (-expander, expander) }
+    let lo = std.f64.min(vmin, vmax)
+    let hi = std.f64.max(vmin, vmax)
+    let largest = std.f64.max(lo.abs(), hi.abs())
+    if largest < 1e6 / tiny * librosa.util.tiny() { return (-expander, expander) }
+    if hi - lo > largest * tiny { return (lo, hi) }
+    (lo - expander * lo.abs(), hi + expander * hi.abs())
+}
+
+priv fn ticks_auto(vmin: f64, vmax: f64, space: u64) -> Vec<f64> {
+    ticks_max_n(vmin, vmax, std.num.clamp(space, 1, 9), TICKS_AUTO_STEPS)
+}
+
+priv fn ticks_close(ms: f64, edge: f64, step: f64, offset: f64) -> bool {
+    let tol: f64 = 1e-10
+    if offset > 0.0 {
+        let digits = (offset / step).log10()
+        tol = std.f64.min(0.4999, std.f64.max(1e-10, 10.0f64.pow(digits - 12.0)))
+    }
+    (ms - edge).abs() < tol
+}
+
+priv fn ticks_max_n(first: f64, last: f64, nbins: u64, steps: [f64]) -> Vec<f64> {
+    let (vmin, vmax) = ticks_nonsingular(first, last, 1e-13, 1e-14)
+    let bins = nbins.to_f64()
+    let span = (vmax - vmin).abs()
+    let mean = (vmax + vmin) / 2.0
+    let offset = if mean.abs() / span < 100.0 { 0.0 } else {
+        std.f64.copysign(10.0f64.pow(mean.abs().log10().floor()), mean)
+    }
+    let scale = 10.0f64.pow((span / bins).log10().floor())
+    let lo = vmin - offset
+    let hi = vmax - offset
+    let sizes: Vec<f64> = []
+    for i in 0..steps.len() - 1 { sizes.push(0.1 * steps[i] * scale) }
+    for s in steps { sizes.push(s * scale) }
+    sizes.push(10.0 * steps[1] * scale)
+    let raw = (hi - lo) / bins
+    let at = sizes.len() - 1
+    for i in 0..sizes.len() {
+        if sizes[i] >= raw {
+            at = i
+            break
+        }
+    }
+    let ticks: Vec<f64> = []
+    // The smallest size that is large enough, or the next smaller one that shows two ticks.
+    for back in 0..at + 1 {
+        let step = sizes[at - back]
+        let base = text_divmod(lo, step).0 * step
+        let (d0, m0) = text_divmod(lo - base, step)
+        let (d1, m1) = text_divmod(hi - base, step)
+        let low = if ticks_close(m0 / step, 1.0, step, offset.abs()) { d0 + 1.0 } else { d0 }
+        let high = if ticks_close(m1 / step, 0.0, step, offset.abs()) { d1 } else { d1 + 1.0 }
+        // Limits near the largest float overflow.
+        if !(high - low < 1e6) { return [] }
+        let count = (high - low).to_u64() + 1
+        ticks = [(low + i.to_f64()) * step + base for i in 0..count]
+        let shown: u64 = 0
+        for t in ticks { if t >= lo && t <= hi { shown += 1 } }
+        if shown >= 2 { break }
+    }
+    [t + offset for t in ticks]
+}
+
+priv fn ticks_log_values(view: AxisView, base: f64, subs: [f64]) -> Vec<f64> fails { librosa.Error } {
+    let request = std.num.clamp(view.tick_space, 2, 9).to_i64()
+    let first = if view.vmin <= 0.0 { view.minpos } else { view.vmin }
+    if !(first > 0.0 && first.is_finite()) { fail text_bad("data cannot be log-scaled because all values are <= 0") }
+    let lo = std.f64.min(first, view.vmax)
+    let hi = std.f64.max(first, view.vmax)
+    let efmin = ticks_log(lo, base)
+    let efmax = ticks_log(hi, base)
+    let emin = efmin.ceil().to_i64()
+    let emax = efmax.floor().to_i64()
+    let avail = emax - emin + 1
+    let stride = ticks_floor_div(avail, request + 1) + 1
+    let wanted = ticks_ceil_div(avail, stride)
+    if wanted > request { wanted = request }
+    let decades: Vec<i64> = []
+    if wanted == 0 {
+        decades = [emin - 1, emax + 1]
+        stride = emax - emin + 2
+    } else if wanted == 1 {
+        let mid = ((efmin + efmax) / 2.0).round_ties_even().to_i64()
+        stride = std.num.max(mid - (emin - 1), emax + 1 - mid)
+        decades = [mid - stride, mid, mid + stride]
+    } else {
+        stride = ticks_floor_div(avail - 1, wanted - 1)
+        if stride.to_f64() < avail.to_f64() / wanted.to_f64() { stride = ticks_floor_div(avail, wanted) }
+        let least = std.num.max(avail - stride * wanted, 0)
+        let most = std.num.min(avail - stride * (wanted - 1), stride)
+        let shift = -emin - ticks_floor_div(-emin, stride) * stride
+        if !(least <= shift && shift < most) { shift = least }
+        let d = emin + shift - stride
+        while d <= emax + stride {
+            decades.push(d)
+            d += stride
+        }
+    }
+    if subs.len() == 1 && subs[0] == 1.0 { return [base.pow(d.to_f64()) for d in decades] }
+    let out: Vec<f64> = []
+    if stride == 1 || avail <= 1 {
+        for d in emin - 1..emax + 1 {
+            for s in subs { out.push(s * base.pow(d.to_f64())) }
+        }
+    }
+    if subs.len() > 1 && stride == 1 {
+        let shown = decades.len().to_i64() - 2
+        for t in out { if t >= lo && t <= hi { shown += 1 } }
+        // Less than an octave or so: whole powers say nothing, so fall back to round numbers.
+        if shown <= 1 { return ticks_auto(lo, hi, 9) }
+    }
+    out
+}
+
+priv fn ticks_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+priv fn ticks_ceil_div(a: i64, b: i64) -> i64 { -ticks_floor_div(-a, b) }
+
+/// matplotlib's limit on the ticks of a symlog axis.
+priv const TICKS_SYMLOG_MAX: f64 = 15.0
+
+priv fn ticks_symlog_values(view: AxisView, base: f64, linthresh: f64, subs: [f64]) -> Vec<f64> {
+    let (vmin, vmax) = ticks_sorted(view)
+    if -linthresh <= vmin && vmin < vmax && vmax <= linthresh {
+        if vmin > 0.0 { return [0.0, vmin, vmax] }
+        if vmin == 0.0 || vmax == 0.0 { return [vmin, vmax] }
+        if vmax < 0.0 { return [vmin, vmax, 0.0] }
+        return [vmin, 0.0, vmax]
+    }
+    let below = vmin < -linthresh
+    let above = vmax > linthresh
+    let near = (below && vmax > -linthresh) || (above && vmin < linthresh)
+    let (a_lo, a_hi) = if below {
+        ticks_powers(std.f64.min(-linthresh, vmax).abs(), vmin.abs() + 1.0, base)
+    } else { (0.0f64, 0.0f64) }
+    let (c_lo, c_hi) = if above { ticks_powers(std.f64.max(linthresh, vmin), vmax + 1.0, base) } else { (0.0f64, 0.0f64) }
+    let total = (a_hi - a_lo) + (c_hi - c_lo)
+    if near { total += 1.0 }
+    let stride = std.f64.max((total / (TICKS_SYMLOG_MAX - 1.0)).floor(), 1.0)
+    let decades: Vec<f64> = []
+    let k = a_lo
+    while k < a_hi {
+        decades.push(-base.pow(k))
+        k += stride
+    }
+    decades.reverse()
+    if near { decades.push(0.0) }
+    k = c_lo
+    while k < c_hi {
+        decades.push(base.pow(k))
+        k += stride
+    }
+    let out: Vec<f64> = []
+    for d in decades {
+        if d == 0.0 { out.push(d) } else { for s in subs { out.push(s * d) } }
+    }
+    out
+}
+
+/// The exponents of `base` that reach from at or below `lo` to at or above `hi`.
+priv fn ticks_powers(lo: f64, hi: f64, base: f64) -> (f64, f64) {
+    ((lo.ln() / base.ln()).floor(), (hi.ln() / base.ln()).ceil())
+}
+
+/// Where a repeating axis is divided.
+pub enum LoopDivisions {
+    /// The count nearest to `nbins` among 2, 3, 4, 6, 8, 12, 16, 24, 32, 48 and 64.
+    Near { nbins: u64 }
+    Equal { count: u64 }
+    /// Times in seconds.
+    At { times: Vec<f64> }
+}
+
+/// Ticks at the same places of every repetition of a period. A view that spans whole periods shows the seam
+/// once.
+pub struct LoopLocator {
+    priv period: f64
+    priv base: Vec<f64>
+}
+
+priv const TICKS_LOOP_COUNTS: [u64; 11] = [2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64]
+
+pub fn LoopLocator.new(period: f64, divisions: LoopDivisions = .Near(8)) -> LoopLocator fails { librosa.Error } {
+    ticks_check_period(period)?
+    let base: Vec<f64> = match divisions {
+        .Near(nbins) => {
+            if nbins == 0 { fail text_bad("nbins must be a positive integer, got 0") }
+            let best = TICKS_LOOP_COUNTS[0]
+            for c in TICKS_LOOP_COUNTS {
+                if ticks_distance(c, nbins) < ticks_distance(best, nbins) { best = c }
+            }
+            ticks_divide(period, best)
+        }
+        .Equal(count) => {
+            if count == 0 { fail text_bad("divisions must be positive, got 0") }
+            ticks_divide(period, count)
+        }
+        .At(times) => {
+            for t in times { if !t.is_finite() { fail text_bad("divisions must be finite, got $t") } }
+            times.clone()
+        }
+    }
+    LoopLocator { period, base: move base }
+}
+
+priv fn ticks_check_period(period: f64) fails { librosa.Error } {
+    if !(period.is_finite() && period > 0.0) {
+        fail text_bad("period must be finite and strictly positive, got $period")
+    }
+}
+priv fn ticks_distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+priv fn ticks_divide(period: f64, n: u64) -> Vec<f64> { [i.to_f64() * (period / n.to_f64()) for i in 0..n] }
+
+/// The tick times within `[vmin, vmax]`, in either order; none when an end is not finite.
+pub fn LoopLocator.tick_values(l: LoopLocator, vmin: f64, vmax: f64) -> Vec<f64> {
+    if !vmin.is_finite() || !vmax.is_finite() || l.base.is_empty() { return [] }
+    let tol = 1e-6 * l.period
+    let lo = std.f64.min(vmin, vmax)
+    let hi = std.f64.max(vmin, vmax)
+    let (least, most) = (l.base[0], l.base[0])
+    for t in l.base {
+        least = std.f64.min(least, t)
+        most = std.f64.max(most, t)
+    }
+    let k = ((lo - tol - most) / l.period).floor()
+    let end = ((hi + tol - least) / l.period).ceil()
+    let span = hi - lo
+    let rem = text_mod(span, l.period)
+    let seam = span >= l.period - tol && (rem <= tol || l.period - rem <= tol)
+    let found: Vec<f64> = []
+    while k <= end {
+        for b in l.base {
+            let t = b + k * l.period
+            if t >= lo - tol && (if seam { t < hi - tol } else { t <= hi + tol }) { found.push(t) }
+        }
+        k += 1.0
+    }
+    std.slice.sort_f64(mut found)
+    let out: Vec<f64> = []
+    for i in 0..found.len() { if i == 0 || found[i] - found[i - 1] > tol { out.push(found[i]) } }
+    out
+}

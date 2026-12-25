@@ -1,0 +1,646 @@
+namespace librosa.tests
+
+/// The lines of `fixtures/display/<name>.txt`, split at tabs.
+priv fn display_table(name: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("fixtures/display/$name.txt")?
+    let out: Vec<Vec<str>> = []
+    for line in text.split("\n") { if !line.is_empty() { out.push(line.split("\t")) } }
+    out
+}
+
+/// A field that holds a number, `nan`, `inf`, or `-` for a missing one.
+priv fn display_num(s: str) -> f64 {
+    match s {
+        "nan" | "-" => std.f64.NAN
+        "inf" => std.f64.INFINITY
+        "-inf" => std.f64.NEG_INFINITY
+        _ => std.num.parse_f64(s) ?? std.f64.NAN
+    }
+}
+priv fn display_nums(s: str) -> Vec<f64> { if s.is_empty() { [] } else { [display_num(x) for x in s.split("|")] } }
+priv fn display_strs(s: str) -> Vec<str> { if s.is_empty() { [] } else { s.split("|") } }
+priv fn display_opt(s: str) -> Option<str> { if s == "-" { .None } else { .Some(s.clone()) } }
+priv fn display_mela(s: str) -> Option<librosa.Mela> {
+    if s == "-" { return .None }
+    let n = std.num.parse_i64(s) ?? 0
+    if n == 0 { .Some(.Name(s.clone())) } else { .Some(.Number(n)) }
+}
+priv fn display_intervals(s: str) -> librosa.IntervalSet {
+    match s { "ji3" => .Ji3, "ji5" => .Ji5, "pythagorean" => .Pythagorean, _ => .Equal }
+}
+
+/// `""` when `ok`, else `what`, which the failing assertion then shows.
+priv fn display_check(ok: bool, what: str) -> str { if ok { "" } else { what.clone() } }
+
+/// `""` when the lists agree to `tol` times the largest number wanted.
+priv fn display_close(got: [f64], want: [f64], tol: f64 = 1e-10) -> str {
+    if got.len() != want.len() { return "${got.len()} values, want ${want.len()}" }
+    let size: f64 = 0.0
+    for x in want { if x.is_finite() { size = std.f64.max(size, x.abs()) } }
+    for i in 0..got.len() {
+        if got[i].is_nan() && want[i].is_nan() { continue }
+        if !((got[i] - want[i]).abs() <= tol * size) { return "value $i is ${got[i]}, want ${want[i]}" }
+    }
+    ""
+}
+
+test "general number format" {
+    provide { std.sys.Host } {
+        for row in display_table("general")? {
+            assert display_check(librosa.display.format_general(display_num(row[0]), display_num(row[1]).to_u64()) == row[2], "${row[0]}") == ""
+        }
+    }
+}
+
+/// The formatter for a line of `format.txt`.
+priv fn display_formatter(kind: str, o: [str]) -> librosa.display.Formatter fails { librosa.Error } {
+    let major = !o.is_empty() && o[0] == "1"
+    match kind {
+        "time" => {
+            let unit: Option<librosa.display.TimeUnit> = match o[0] {
+                "h" => .Some(.Hours), "m" => .Some(.Minutes), "s" => .Some(.Seconds), "ms" => .Some(.Milliseconds), _ => .None
+            }
+            .Time(.{ unit, lag: o[1] == "1" })
+        }
+        "note" => .Note(.{ major, key: o[1].clone(), unicode: o[2] == "1", octave: o[3] == "1" })
+        "svara" => .Svara(.{ major, Sa: display_num(o[1]), mela: display_mela(o[2]), abbr: o[3] == "1", unicode: o[4] == "1" })
+        "fjs" => .Fjs(librosa.display.FjsFormatter.new(.{
+            major, fmin: 65.4, n_bins: 60, bins_per_octave: 12, intervals: display_intervals(o[1]), unison: display_opt(o[2]), unicode: o[3] == "1"
+        })?)
+        "loghz" => .LogHz(.{ major })
+        "eng" => .Eng(.{ major, unit: "Hz" })
+        "engmajor" => .Eng(.{})
+        "chroma" => .Chroma(.{ key: o[0].clone(), unicode: o[1] == "1" })
+        "fifths" => .ChromaFifths(librosa.display.ChromaFifthsFormatter.new(o[0], o[1] == "1", o[2])?)
+        "chromasvara" => .ChromaSvara(.{
+            Sa: if o[0] == "-" { 0.0 } else { display_num(o[0]) }, mela: display_mela(o[1]), abbr: o[2] == "1", unicode: o[3] == "1"
+        })
+        "chromafjs" => .ChromaFjs(librosa.display.ChromaFjsFormatter.new(
+            display_intervals(o[0]), .Some(display_num(o[1]).to_u64()), o[2], o[3] == "1")?)
+        "tonnetz" => .Tonnetz
+        "radians" => .Radians
+        "db" => .Db
+        _ => .Null
+    }
+}
+
+test "tick labels" {
+    provide { std.sys.Host } {
+        for row in display_table("format")? {
+            let options = display_strs(row[1])
+            let view = librosa.display.AxisView { vmin: display_num(row[2]), vmax: display_num(row[3]), dmax: display_num(row[4]) }
+            let got = display_formatter(row[0], options)?.labels([display_num(row[5])], view) ?? ["!"]
+            assert display_check(got[0] == row[6], "${row[0]} ${row[1]} in ${row[2]}..${row[3]} at ${row[5]}: ${got[0]}, want ${row[6]}") == ""
+        }
+    }
+}
+
+test "plain numeric labels" {
+    provide { std.sys.Host } {
+        for row in display_table("scalar")? {
+            let ticks = display_nums(row[2])
+            let got = librosa.display.scalar_labels(ticks, .{ vmin: display_num(row[0]), vmax: display_num(row[1]) })
+            assert display_check(std.text.join(got.labels, "|") == row[3], "${row[2]}: ${got.labels}, want ${row[3]}") == ""
+            assert display_check(got.offset == row[4], "${row[2]}") == ""
+        }
+        assert librosa.display.scalar_labels([], .{}).labels.is_empty()
+    }
+}
+
+priv fn display_semitones() -> Vec<f64> { [(i.to_f64() / 12.0).exp2() for i in 1..12] }
+
+test "locators" {
+    provide { std.sys.Host } {
+        for row in display_table("locate")? {
+            let (lo, hi) = (display_num(row[1]), display_num(row[2]))
+            let view = librosa.display.AxisView { vmin: lo, vmax: hi, minpos: lo, tick_space: display_num(row[3]).to_u64() }
+            let locator: librosa.display.Locator = match row[0] {
+                "auto" => .Auto
+                "time" => .MaxN { nbins: 10, steps: [1.0, 1.5, 5.0, 6.0, 10.0] }
+                "log1" => .Log { base: 2.0, subs: [1.0] }
+                "logoffset" => .Log { base: 2.0, subs: [1.03] }
+                "logminor" => .Log { base: 2.0, subs: display_semitones() }
+                "symlog1" => .SymLog { base: 2.0, linthresh: 64.0, subs: [1.0] }
+                _ => .SymLog { base: 2.0, linthresh: 64.0, subs: display_semitones() }
+            }
+            let bad = display_close(locator.tick_values(view)?, display_nums(row[4]))
+            assert display_check(bad == "", "${row[0]} in ${row[1]}..${row[2]}, space ${row[3]}: $bad") == ""
+        }
+        let bad = try librosa.display.Locator.Log { base: 2.0, subs: [1.0] }.tick_values(.{ vmin: -2.0, vmax: -1.0 })
+        assert bad is .Err(librosa.Error.Parameter { .. })
+    }
+}
+
+test "loop locator" {
+    provide { std.sys.Host } {
+        for row in display_table("loop")? {
+            let divisions: librosa.display.LoopDivisions = if row[1] == "list" { .At(display_nums(row[2])) } else if row[1] == "-" {
+                .Near(display_num(row[2]).to_u64())
+            } else { .Equal(display_num(row[1]).to_u64()) }
+            let made = try librosa.display.LoopLocator.new(display_num(row[0]), divisions)
+            if row[5] == "!" {
+                assert made is .Err(librosa.Error.Parameter { .. })
+                continue
+            }
+            let .Ok(locator) = made else {
+                assert row[5] == "should build"
+                continue
+            }
+            let bad = display_close(locator.tick_values(display_num(row[3]), display_num(row[4])), display_nums(row[5]))
+            assert display_check(bad == "", "$row: $bad") == ""
+        }
+        assert (try librosa.display.LoopLocator.new(0.0)) is .Err(librosa.Error.Parameter { .. })
+    }
+}
+
+/// The option sets of tools/fixtures_display.py.
+priv fn display_options(name: str) -> librosa.display.AxisOptions {
+    match name {
+        "key" => .{ key: "Eb:maj" }
+        "plain" => .{ key: "F#:min", unicode: false }
+        "fmin" => .{ fmin: .Some(librosa.midi_to_hz(40.0)) }
+        "ji" => .{ intervals: .Some(.Ji5), fmin: .Some(librosa.midi_to_hz(36.0)), unison: .Some("C") }
+        "py" => .{ intervals: .Some(.Pythagorean), fmin: .Some(librosa.midi_to_hz(33.0)), bins_per_octave: 24 }
+        "ratios" => {
+            let ratios: Vec<f64> = [1.0f64, 9.0 / 8.0, 5.0 / 4.0, 4.0 / 3.0, 3.0 / 2.0, 5.0 / 3.0, 15.0 / 8.0]
+            .{ intervals: .Some(.Ratios(move ratios)), fmin: .Some(55.0), bins_per_octave: 7 }
+        }
+        "equal" => .{ intervals: .Some(.Equal), fmin: .Some(librosa.midi_to_hz(36.0)), tuning: 0.25, bins_per_octave: 24 }
+        "sa" => .{ Sa: .Some(librosa.midi_to_hz(62.0)) }
+        "mela" => .{ Sa: .Some(librosa.midi_to_hz(55.0)), mela: .Some(.Number(22)) }
+        "chromasa" => .{ Sa: .Some(5.0), thaat: .Some("bhairav") }
+        "chromamela" => .{ Sa: .Some(2.0), mela: .Some(.Name("kanakangi")) }
+        "base" => .{ fifths_base: "F" }
+        "rate" => .{ sr: 8000.0, hop_length: 100 }
+        "windows" => .{ n_fft: .Some(255), win_length: .Some(200) }
+        "mel" => .{ fmin: .Some(30.0), fmax: .Some(8000.0), htk: true }
+        "tempo" => .{ tempo_min: 30.0, tempo_max: 200.0 }
+        _ => .{}
+    }
+}
+
+priv fn display_compare_ticks(got: [librosa.display.Tick], at: str, labels: str) -> str {
+    let bad = display_close([t.at for t in got], display_nums(at), 1e-9)
+    if bad != "" { return bad }
+    let text = std.text.join([t.label.clone() for t in got], "|")
+    if text != labels { "labels $text, want $labels" } else { "" }
+}
+
+/// Shows zeros on an axis like Python's `specshow`, and compares limits and ticks.
+priv fn display_axis_case(row: [str]) -> str fails { librosa.Error } {
+    let n = display_num(row[2]).to_u64()
+    let upright = row[3] == "y"
+    let kind = librosa.display.AxisType.parse(row[0])?
+    let ax = librosa.display.Axes.new()
+    let options = librosa.display.SpecshowOptions { axis: display_options(row[1]) }
+    if upright { options.y_axis = kind } else { options.x_axis = kind }
+    let shape: Vec<u64> = if upright { [n, 3] } else { [3, n] }
+    librosa.display.specshow(mut ax, .Real(librosa.Array.zeros(move shape)), options)?
+    let space = display_num(row[4]).to_u64()
+    let view = if upright { ax.y_view(space) } else { ax.x_view(space) }
+    let bad = display_close([view.vmin, view.vmax], [display_num(row[5]), display_num(row[6])])
+    if bad != "" { return "limits: $bad" }
+    let style = if upright { ax.y.style.clone() } else { ax.x.style.clone() }
+    if style.label != row[7] { return "name ${style.label}, want ${row[7]}" }
+    let ticks = librosa.display.axis_ticks(style, if upright { ax.y.scale } else { ax.x.scale }, view)?
+    let major = display_compare_ticks(ticks.major, row[8], row[9])
+    if major != "" { return "major ticks: $major" }
+    let minor = display_compare_ticks(ticks.minor, row[10], row[11])
+    if minor != "" { "minor ticks: $minor" } else { "" }
+}
+
+test "axes of specshow" {
+    provide { std.sys.Host } {
+        for row in display_table("axes")? {
+            let got = try display_axis_case(row)
+            if row[4] == "!" {
+                assert display_check(got is .Err(librosa.Error.Parameter { .. }), "$row") == ""
+                continue
+            }
+            assert display_check(got is .Ok(""), "${row[0]} ${row[1]} ${row[2]} ${row[3]}: $got") == ""
+            let name = "coords_${row[0]}_${row[1]}_${row[2]}"
+            let n = display_num(row[2]).to_u64()
+            if n <= 200 && row[3] == "x" {
+                let coords = librosa.display.axis_coords(librosa.display.AxisType.parse(row[0])?, n, display_options(row[1]))?
+                let want = librosa.testkit.real("display/$name")?
+                assert display_check(librosa.testkit.diff(librosa.Array.from_slice(coords), want, 1e-12, 1e-12) == "", name) == ""
+            }
+        }
+        assert (try librosa.display.AxisType.parse("nope")) is .Err(librosa.Error.Parameter { .. })
+        assert librosa.display.AxisType.parse("none")? == .Off
+    }
+}
+
+test "square plots" {
+    let range = (0.0f64, 5.0f64)
+    assert librosa.display.same_axes(.Time, .S, range, range)
+    assert librosa.display.same_axes(.CqtHz, .CqtNote, range, range)
+    assert !librosa.display.same_axes(.Time, .Lag, range, range)
+    assert !librosa.display.same_axes(.Time, .Time, range, (0.0, 4.0))
+    assert !librosa.display.same_axes(.Off, .Off, range, range)
+}
+
+priv fn display_cmap(name: str) -> librosa.display.Colormap {
+    match name { "magma" => .Magma, "coolwarm" => .Coolwarm, "gray" => .Gray, "gray_r" => .GrayR, _ => .TwilightShifted }
+}
+
+test "colormaps" {
+    provide { std.sys.Host } {
+        for name in ["magma", "coolwarm", "twilight_shifted", "gray", "gray_r"] {
+            let want = librosa.testkit.real("display/cmap_$name")?
+            let flat: Vec<f64> = []
+            for c in display_cmap(name).colors() { for v in [c.r, c.g, c.b] { flat.push(v.to_f64()) } }
+            // matplotlib truncates greys instead of rounding them.
+            let atol = if name.starts_with("gray") { 1.0 } else { 0.0 }
+            assert display_check(librosa.testkit.diff(librosa.Array.new([flat.len() / 3, 3], flat), want, 0.0, atol) == "", name) == ""
+        }
+        let c = librosa.display.Color.parse("#a0b1c2")?
+        assert c.hex() == "#a0b1c2"
+        assert librosa.display.Color.parse("#fff")? == librosa.display.WHITE
+        assert librosa.display.Color.parse("C3")?.hex() == "#d62728"
+        for bad in ["", "red", "#12", "#12345g", "C", "Cx", "a0b1c2"] {
+            assert display_check((try librosa.display.Color.parse(bad)) is .Err(librosa.Error.Parameter { .. }), bad) == ""
+        }
+    }
+}
+
+priv fn display_data(name: str) -> librosa.display.SpecData needs { std.sys.Fs } fails { librosa.Error } {
+    if name == "spectrum" { return .Complex(librosa.testkit.complex("display/data_spectrum")?) }
+    let a = librosa.testkit.real("display/data_$name")?
+    if name == "flags" { .Boolean(move a) } else { .Real(move a) }
+}
+
+test "colormap inference" {
+    provide { std.sys.Host } {
+        for row in display_table("infer")? {
+            let options = librosa.display.InferCmapOptions { robust: row[1] == "1", div_thresh: display_num(row[2]) }
+            let got = try librosa.display.infer_cmap(display_data(row[0])?, options)
+            if row[3] == "!" { assert got is .Err(librosa.Error.Parameter { .. }) } else {
+                assert display_check(got is .Ok(cmap) && cmap == display_cmap(row[3]), "$row") == ""
+            }
+        }
+    }
+}
+
+test "value scale names" {
+    provide { std.sys.Host } {
+        for row in display_table("vscale")? {
+            let got = try librosa.display.Vscale.parse(row[0])
+            if row[1] == "!" {
+                assert display_check(got is .Err(librosa.Error.Parameter { .. }), row[0]) == ""
+            } else if row[1] == "ok" {
+                assert display_check(got is .Ok(.Phase | .PhaseDifference | .PhaseDifferenceT), row[0]) == ""
+            } else {
+                let parts = row[1].split("|")
+                let ref: librosa.display.DbReference = if parts[2] == "max" { .Max } else if parts[2] == "-" { .Value(1.0) } else {
+                    .Value(display_num(parts[2]))
+                }
+                assert display_check(got is .Ok(vscale) && vscale == .Db { power: parts[1] == "power", ref }, row[0]) == ""
+            }
+        }
+    }
+}
+
+/// The `specshow` calls of tools/fixtures_display.py.
+priv fn display_show(name: str) -> librosa.display.SpecshowOptions fails { librosa.Error } {
+    match name {
+        "limits" => .{ vmin: .Some(-1.0), vmax: .Some(2.0) }
+        "thresh" => .{ div_thresh: 0.5 }
+        "db" => .{ vscale: .Some(librosa.display.Vscale.parse("dB")?) }
+        "dbfs" => .{ vscale: .Some(librosa.display.DBFS), top_db: .Some(20.0) }
+        "dbpower" => .{ vscale: .Some(librosa.display.Vscale.parse("dB[power,0.5]")?) }
+        "phase" => .{ vscale: .Some(.Phase) }
+        "dphase" => .{ vscale: .Some(.PhaseDifference), x_axis: .Time, y_axis: .Fft, axis: .{ n_fft: .Some(8) } }
+        "dphase_t" => .{ vscale: .Some(.PhaseDifferenceT), x_axis: .Chroma, y_axis: .Time }
+        "fifths" => .{ y_axis: .ChromaFifths, axis: .{ fifths_base: "G" } }
+        _ => .{}
+    }
+}
+
+/// The first picture embedded in an SVG document.
+priv fn display_picture(svg: str) -> image.Image fails { std.NotFound, std.Malformed, image.Error } {
+    let from = svg.find("base64,")? + 7
+    let rest = svg[from..].clone()
+    let data = rest[0..rest.find("\"")?].clone()
+    image.decode(std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)?, .{})?
+}
+
+test "image colours" {
+    provide { std.sys.Host } {
+        let cases = ["positive_plain", "both_plain", "negative_plain", "outlier_plain", "flags_plain", "constant_plain", "holes_plain", "spectrum_plain"
+            "both_limits", "both_thresh", "positive_db", "spectrum_db", "spectrum_dbfs", "spectrum_dbpower", "spectrum_phase", "spectrum_dphase"
+            "spectrum_dphase_t", "both_phase", "twelve_fifths"]
+        for name in cases {
+            let at = name.find("_")?
+            let data = display_data(name[0..at])?
+            let options = display_show(name[at + 1..])?
+            let want = librosa.testkit.real("display/rgba_$name")?
+            let (rows, cols) = (want.shape[0], want.shape[1])
+            if options.vscale is .Some(vscale) {
+                let x = librosa.display.axis_coords(options.x_axis, cols, options.axis)?
+                let y = librosa.display.axis_coords(options.y_axis, rows, options.axis)?
+                let got = librosa.display.scale_data(data, vscale, x, y, options.top_db)?
+                // Phase differences subtract advances of up to 1e3 radians.
+                assert display_check(librosa.testkit.diff(got, librosa.testkit.real("display/values_$name")?, 1e-12, 1e-11) == "", name) == ""
+            }
+            let fig = librosa.display.Figure.new(.{ dpi: 50.0 })?
+            librosa.display.specshow(mut fig.axes[0], data, options)?
+            let picture = display_picture(fig.to_svg()?)?
+            let (w, h) = (picture.w.to_u64(), picture.h.to_u64())
+            for r in 0..rows {
+                for c in 0..cols {
+                    let px = (2 * c + 1) * w / (2 * cols)
+                    let py = h - 1 - (2 * r + 1) * h / (2 * rows)
+                    let got = [picture.pixels[4 * (py * w + px) + k].to_f64() for k in 0..4]
+                    let cell = [want.data[4 * (r * cols + c) + k] for k in 0..4]
+                    let same = if cell[3] == 0.0 { got[3] == 0.0 } else { got == cell }
+                    assert display_check(same, "$name row $r column $c: $got, want $cell") == ""
+                }
+            }
+        }
+    }
+}
+
+test "envelopes and sample windows" {
+    provide { std.sys.Host } {
+        let y = librosa.testkit.real("display/wave")?
+        for points in [100u64, 300, 5000] {
+            let e = librosa.display.wave_envelope(y, .{ sr: 1000.0, max_points: points, offset: 2.0 })?
+            let want = librosa.testkit.real("display/envelope_$points")?
+            assert display_close(e.top, want.row(0)) == ""
+            assert display_close([-x for x in e.bottom], want.row(1)) == ""
+            assert e.times[1] == 2.0 + e.hop_length.to_f64() / 1000.0
+        }
+        for row in display_table("window")? {
+            let options = librosa.display.EnvelopeOptions { sr: 1000.0, max_points: display_num(row[0]).to_u64(), offset: display_num(row[1]) }
+            let got = match librosa.display.wave_window(y.cols(), (display_num(row[2]), display_num(row[3])), options) {
+                .Some(range) => "${range.0}|${range.1}"
+                .None => "envelope"
+            }
+            assert display_check(got == row[4], "$row: $got") == ""
+        }
+        assert (try librosa.display.wave_envelope(y, .{ max_points: 0 })) is .Err(librosa.Error.Parameter { .. })
+        assert (try librosa.display.wave_envelope(librosa.Array.zeros([0]), .{})) is .Err(librosa.Error.Parameter { .. })
+    }
+}
+
+test "bars" {
+    provide { std.sys.Host } {
+        let y = librosa.testkit.real("display/wave")?
+        let cases = [librosa.display.WavebarsOptions {}, .{ n_bars: 30, gap_ratio: 0.1, rounding_ratio: 0.2, offset: 2.0 }, .{ n_bars: 2000, rounding_ratio: 0.0 }]
+        for i in 0..3 {
+            let o = cases[i].clone()
+            o.sr = 1000.0
+            let got = librosa.display.wave_bars(y, .{
+                sr: o.sr, n_bars: o.n_bars, gap_ratio: o.gap_ratio, rounding_ratio: o.rounding_ratio, offset: o.offset
+            })?
+            let flat: Vec<f64> = []
+            for b in got.bars { for v in [b.t, b.base, b.top, got.width, got.rounding] { flat.push(v) } }
+            let want = librosa.testkit.real("display/bars_$i")?
+            assert librosa.testkit.diff(librosa.Array.new([got.bars.len(), 5], flat), want, 1e-12, 1e-12) == ""
+            let ax = librosa.display.Axes.new()
+            librosa.display.wavebars(mut ax, y, o)?
+            let limits = [ax.x_view().vmin, ax.x_view().vmax, ax.y_view().vmin, ax.y_view().vmax]
+            assert display_close(limits, librosa.testkit.real("display/bars_limits_$i")?.data) == ""
+        }
+        assert (try librosa.display.wave_bars(y, .{ n_bars: 0 })) is .Err(librosa.Error.Parameter { .. })
+    }
+}
+
+test "waves around a pitch" {
+    provide { std.sys.Host } {
+        let f0 = librosa.testkit.real("display/f0")?
+        let options = librosa.display.TransformF0Options { sr: 1000.0, hop_length: 50, bins_per_octave: 24, norm: 0.5, offset: 0.5 }
+        let map = librosa.display.TransformF0.new(f0.data, options)?
+        let times = librosa.testkit.real("display/f0_times")?
+        let samples = librosa.testkit.real("display/f0_samples")?
+        assert display_close(map.apply(times.data, samples.data)?, librosa.testkit.real("display/f0_applied")?.data) == ""
+        let freqs = [200.0 + 100.0 * a for a in samples.data]
+        assert display_close(map.invert(times.data, freqs)?, librosa.testkit.real("display/f0_inverted")?.data) == ""
+        assert (try librosa.display.TransformF0.new([0.0, 100.0])) is .Err(librosa.Error.Parameter { .. })
+        assert (try librosa.display.TransformF0.new([std.f64.NAN])) is .Err(librosa.Error.Parameter { .. })
+    }
+}
+
+priv fn display_drawing(name: str) -> librosa.display.Axes needs { std.sys.Fs } fails { librosa.Error } {
+    let ax = librosa.display.Axes.new()
+    let y = librosa.testkit.real("display/wave")?
+    let mono = librosa.Array.from_slice(y.row(0))
+    let f0 = librosa.testkit.real("display/f0")?.data.clone()
+    let gap = std.f64.NAN
+    match name {
+        "wave" => librosa.display.waveshow(mut ax, mono, .{ sr: 1000.0 })?
+        "wavesparse" => librosa.display.waveshow(mut ax, y, .{ sr: 1000.0, max_points: 100, offset: 1.0 })?
+        "wavetransposed" => librosa.display.waveshow(mut ax, mono, .{ sr: 1000.0, transpose: true })?
+        "wavef0" => librosa.display.wavef0(mut ax, mono, f0, .{ sr: 1000.0, hop_length: 50, method: .Waveshow(.{ max_points: 100 }) })?
+        "wavef0bars" => librosa.display.wavef0(mut ax, mono, f0, .{ sr: 1000.0, hop_length: 50, transpose: true, method: .Wavebars(.{}) })?
+        "line" => ax.plot([1.0, 3.0, 2.0], [5.0, gap, 7.0])?
+        "flat" => ax.plot([1.0, 3.0], [5.0, 5.0])?
+        "linelog" => {
+            ax.y.scale = .Log(2.0)
+            ax.plot([1.0, 3.0, 2.0], [5.0, 80.0, 0.0])?
+        }
+        "overlay" => {
+            librosa.display.specshow(mut ax, .Real(librosa.Array.zeros([84, 40])), .{ y_axis: .CqtNote, x_axis: .Time })?
+            ax.plot([0.1, 0.5], [40.0, 9000.0])?
+        }
+        _ => {}
+    }
+    ax
+}
+
+test "limits" {
+    provide { std.sys.Host } {
+        for row in display_table("limits")? {
+            let ax = display_drawing(row[0])?
+            let bad = display_close([ax.x_view().vmin, ax.x_view().vmax], [display_num(row[1]), display_num(row[2])])
+            assert display_check(bad == "", "${row[0]} x: $bad") == ""
+            bad = display_close([ax.y_view().vmin, ax.y_view().vmax], [display_num(row[3]), display_num(row[4])])
+            assert display_check(bad == "", "${row[0]} y: $bad") == ""
+        }
+    }
+}
+
+test "colour of outlines" {
+    provide { std.sys.Host } {
+        for row in display_table("highlight")? {
+            let ax = librosa.display.Axes.new()
+            if row[0] == "dark" { ax.facecolor = librosa.display.Color.parse("#303030")? } else if row[0] != "none" {
+                librosa.display.specshow(mut ax, display_data(row[0])?)?
+            }
+            let want = if row[1] == "1" { librosa.display.WHITE } else { librosa.display.BLACK }
+            assert display_check(librosa.display.highlight(ax).color == want, row[0]) == ""
+        }
+    }
+}
+
+test "multiplot colours" {
+    provide { std.sys.Host } {
+        let y = librosa.testkit.real("display/wave")?
+        let data: Vec<f64> = []
+        for i in 0..6 { data.append_copy(y.data[0..20].to_vec()) }
+        let stack = [librosa.display.SpecData.Real(librosa.Array.new([2, 3, 20], move data))]
+        for row in display_table("groups")? {
+            let share: librosa.display.ShareProperties = match row[0] {
+                "never" => .Never, "all" => .All, "row" => .Row, "col" => .Col, "groups" => .Groups([3, 1, 3, 2, 1, 1]), _ => .Groups([1, 2])
+            }
+            let made = try librosa.display.multiplot(.Wavebars(.{ n_bars: 4 }), stack, .{ share_properties: move share })
+            if row[1] == "!" {
+                assert made is .Err(librosa.Error.Parameter { .. })
+                continue
+            }
+            let .Ok(fig) = made else {
+                assert row[1] == "should draw"
+                continue
+            }
+            assert fig.rows() == 2 && fig.cols() == 3
+            let parts = fig.to_svg()?.split("Z\" fill=\"")
+            assert display_check(std.text.join([p[0..7].clone() for p in parts[1..]], "|") == row[1], row[0]) == ""
+        }
+    }
+}
+
+test "figure text" {
+    let fig = librosa.display.Figure.new(.{ cols: 2, sharey: true })?
+    for i in 0..2 {
+        fig.axes[i].plot([0.0, 1.0, 2.0], [0.0, 3.0, 1.0], .{ label: .Some("a < b & \"c\"") })?
+        fig.axes[i].title = "Part $i"
+        fig.axes[i].legend = .Some(.LowerRight)
+        fig.axes[i].y.style.label = "Height"
+    }
+    fig.label_outer()
+    librosa.display.legend_for_axes(mut fig, .Some([1]))?
+    let svg = fig.to_svg()?
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"460.8pt\" height=\"345.6pt\" viewBox=\"0 0 460.8 345.6\"")
+    assert svg.ends_with("</svg>\n")
+    assert std.text.count(svg, ">Part 0</text>") == 1
+    assert display_check(std.text.count(svg, ">Height</text>") == 1, "only the left plot names its axis") == ""
+    assert std.text.count(svg, "a &lt; b &amp; &quot;c&quot;") == 3
+    assert std.text.count(svg, "NaN") == 0 && std.text.count(svg, "inf") == 0
+    assert (try librosa.display.legend_for_axes(mut fig, .Some([2]))) is .Err(librosa.Error.Parameter { .. })
+    assert (try librosa.display.legend_for_axes(mut fig, .Some([]))) is .Err(librosa.Error.Parameter { .. })
+    assert (try librosa.display.Figure.new(.{ rows: 0 })) is .Err(librosa.Error.Parameter { .. })
+    assert (try librosa.display.colorbar_db(mut fig.axes[0])) is .Err(librosa.Error.Parameter { .. })
+}
+
+test "masked waves" {
+    let y = librosa.Array.from_slice([1.0f64; 100])
+    let fig = librosa.display.Figure.new(.{ rows: 2 })?
+    librosa.display.waveshow(mut fig.axes[0], y, .{ max_points: 20 })?
+    librosa.display.waveshow(mut fig.axes[1], y, .{ max_points: 20, mask: .Some([i < 30 || i >= 60 for i in 0..100]) })?
+    let areas: Vec<u64> = []
+    for part in fig.to_svg()?.split("<path d=\"") { if std.text.count(part, "Z\" fill=") == 1 { areas.push(std.text.count(part, "Z")) } }
+    assert areas == [1, 2]
+    let short = librosa.display.WaveshowOptions { mask: .Some([true]) }
+    assert (try librosa.display.waveshow(mut fig.axes[0], y, short)) is .Err(librosa.Error.Parameter { .. })
+}
+
+test "loops" {
+    provide { std.sys.Host } {
+        let y = librosa.testkit.real("display/wave")?
+        let mono = librosa.Array.from_slice(y.row(0))
+        let fig = librosa.display.Figure.new()?
+        librosa.display.waveloop(mut fig.axes[0], mono, .{ sr: 1000.0, duration: .Some(4.0) })?
+        librosa.display.waveloop(mut fig.axes[0], mono, .{ sr: 1000.0, duration: .Some(4.0), r_range: (0.2, 0.4), decorate: false, method: .Wavebars(.{}) })?
+        let svg = fig.to_svg()?
+        assert std.text.count(svg, "<path") == 3
+        for label in ["0", "0.5", "1", "1.5", "2", "2.5", "3", "3.5"] { assert display_check(std.text.count(svg, ">$label</text>") == 1, label) == "" }
+        let bad: Vec<librosa.display.WaveloopOptions> = [
+            .{ sr: 1000.0, duration: .Some(1.0) }, .{ duration: .Some(0.0) }, .{ offset: std.f64.NAN }, .{ r_range: (1.0, 0.5) }, .{ r_range: (-1.0, 0.5) }
+            .{ time_axis: .Divisions(0) }, .{ method: .Waveshow(.{ transpose: true }) }
+        ]
+        for options in bad {
+            let ax = librosa.display.Axes.new()
+            assert (try librosa.display.waveloop(mut ax, mono, options)) is .Err(librosa.Error.Parameter { .. })
+            assert ax.artist_count() == 0
+        }
+        let ax = librosa.display.Axes.new()
+        ax.plot([0.0, 1.0], [0.0, 1.0])?
+        assert (try librosa.display.waveloop(mut ax, mono)) is .Err(librosa.Error.Parameter { .. })
+    }
+}
+
+test "bad images" {
+    let ax = librosa.display.Axes.new()
+    let show = librosa.Array.zeros([4, 3])
+    let bad: Vec<librosa.display.SpecshowOptions> = [
+        .{ y_axis: .ChromaFifths }, .{ x_coords: .Some([0.0, 1.0]) }, .{ x_coords: .Some([0.0, 2.0, 1.0]) }, .{ x_coords: .Some([0.0, std.f64.NAN, 1.0]) }
+        .{ y_axis: .VqtNote }, .{ y_axis: .CqtSvara }
+    ]
+    for options in bad { assert (try librosa.display.specshow(mut ax, .Real(show.clone()), options)) is .Err(librosa.Error.Parameter { .. }) }
+    assert (try librosa.display.specshow(mut ax, .Real(librosa.Array.zeros([4])))) is .Err(librosa.Error.Parameter { .. })
+    assert (try librosa.display.specshow(mut ax, .Real(librosa.Array.zeros([0, 3])))) is .Err(librosa.Error.Parameter { .. })
+    assert ax.artist_count() == 0
+    librosa.display.specshow(mut ax, .Real(show.clone()), .{ x_coords: .Some([3.0, 2.0, 1.0, 0.0]) })?
+    assert ax.artist_count() == 1
+
+    // As in Python, an unknown key only shows when the labels are written.
+    let fig = librosa.display.Figure.new()?
+    librosa.display.specshow(mut fig.axes[0], .Real(move show), .{ y_axis: .CqtNote, axis: .{ key: "H:maj" } })?
+    assert (try fig.to_svg()) is .Err(librosa.Error.Parameter { .. })
+}
+
+/// Every name of an axis.
+priv const DISPLAY_AXES: [str; 47] = [
+    "off", "linear", "fft", "hz", "fft_note", "fft_svara", "log", "oct3", "log_oct3", "mel", "mel_oct3", "cqt_hz", "cqt_note", "cqt_svara"
+    "cqt_oct3", "vqt_hz", "vqt_note", "vqt_fjs", "vqt_oct3", "logfreq_hz", "logfreq_note", "logfreq_svara", "logfreq_oct3", "pitch_hz"
+    "pitch_note", "pitch_svara", "pitch_oct3", "pitch_fjs", "chroma", "chroma_fifths", "chroma_h", "chroma_c", "chroma_fjs", "tonnetz"
+    "frames", "time", "h", "m", "s", "ms", "lag", "lag_h", "lag_m", "lag_s", "lag_ms", "tempo", "fourier_tempo"
+]
+
+test "any axis at any size draws or is refused" {
+    let drawn: u64 = 0
+    for name in DISPLAY_AXES {
+        let kind = librosa.display.AxisType.parse(name)?
+        for n in [1u64, 2, 12] {
+            for set in ["ji", "chromamela", "tempo", "ratios"] {
+                let axis = display_options(set)
+                if axis.intervals.is_none() { axis.intervals = .Some(.Pythagorean) }
+                let fig = librosa.display.Figure.new(.{ width: 0.5 * n.to_f64(), height: 3.0, dpi: 20.0 })?
+                let data = librosa.Array.new([n, 3], [(i % 5).to_f64() - 2.0 for i in 0..3 * n])
+                let ok = try {
+                    librosa.display.specshow(mut fig.axes[0], .Real(move data), .{ y_axis: kind, x_axis: .Time, axis: move axis })?
+                    fig.axes[0].add_colorbar()?
+                    fig.to_svg()?
+                }
+                if ok is .Ok(svg) {
+                    drawn += 1
+                    assert std.text.count(svg, "NaN") == 0
+                }
+            }
+        }
+    }
+    assert drawn > 400
+}
+
+test "odd figures are refused" {
+    let fig = librosa.display.Figure.new()?
+    fig.axes[0].plot([1.0, 2.0], [1.0, 1.0e307])?
+    fig.axes[0].plot([1.0, 2.0], [1.0, -1.0e307])?
+    fig.to_svg()?
+    fig.axes[0].x.limits = .Some((0.0, std.f64.NAN))
+    assert (try fig.to_svg()) is .Err(librosa.Error.Parameter { .. })
+    fig.axes[0].x.limits = .Some((3.0, 0.0))
+    fig.to_svg()?
+    fig.axes[0].x.limits = .Some((1.0, 1.0))
+    fig.to_svg()?
+    for locator in [librosa.display.Locator.MaxN { nbins: 0, steps: [1.0, 10.0] }, .MaxN { nbins: 3, steps: [] }, .Log { base: 1.0, subs: [1.0] }, .SymLog { base: 2.0, linthresh: 0.0, subs: [] }] {
+        fig.axes[0].x.style.locator = locator.clone()
+        assert (try fig.to_svg()) is .Err(librosa.Error.Parameter { .. })
+    }
+    fig.axes = []
+    assert (try fig.to_svg()) is .Err(librosa.Error.Parameter { .. })
+    let empty = librosa.display.Colormap.Table { colors: [] }
+    let ax = librosa.display.Axes.new()
+    assert (try librosa.display.specshow(mut ax, .Real(librosa.Array.zeros([2, 2])), .{ cmap: .Some(move empty) })) is .Err(librosa.Error.Parameter { .. })
+    assert (try librosa.display.specshow(mut ax, .Real(librosa.Array.zeros([2, 2])), .{ y_axis: .CqtNote, axis: .{ bins_per_octave: 0 } })) is .Err(librosa.Error.Parameter { .. })
+    let silence = librosa.Array.zeros([100])
+    librosa.display.waveshow(mut ax, silence, .{ sr: 0.0 })?
+    librosa.display.waveshow(mut ax, silence, .{ offset: 1.0e300 })?
+    librosa.display.wavebars(mut ax, silence, .{ gap_ratio: std.f64.NAN })?
+    let loops = librosa.display.Figure.new()?
+    librosa.display.waveloop(mut loops.axes[0], silence, .{ offset: 1.0e300 })?
+    loops.to_svg()?
+    assert librosa.display.TimeFormatter {}.format(std.f64.NAN, .{}).len() > 0
+    assert librosa.display.TimeFormatter { unit: .Some(.Hours) }.format(std.f64.INFINITY, .{}).len() > 0
+}
