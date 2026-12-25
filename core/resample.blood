@@ -1,0 +1,340 @@
+namespace librosa
+
+/// How [[librosa.resample]] interpolates. The Python names `sinc_*` and `kaiser_*` belong to
+/// optional third-party libraries and are not ported.
+@derive(Copy, Eq, Show)
+pub enum ResampleType {
+    /// Windowed sinc, 168 dB stopband, passband to 91% of the lower Nyquist frequency.
+    SoxrVhq
+    /// Windowed sinc, 126 dB stopband, passband to 91%.
+    SoxrHq
+    /// Windowed sinc, 100 dB stopband, passband to 91%.
+    SoxrMq
+    /// Windowed sinc, 100 dB stopband, passband to 68%.
+    SoxrLq
+    /// Four-point cubic interpolation, without an anti-aliasing filter.
+    SoxrQq
+    /// `scipy.signal.resample`: the signal is treated as periodic. Python also calls it `scipy`.
+    Fft
+    /// `scipy.signal.resample_poly` with its default Kaiser window; both rates must be integers.
+    Polyphase
+    /// libsamplerate's linear converter, including its delay of one input sample.
+    Linear
+    /// libsamplerate's zero-order hold, including its delay of one input sample.
+    ZeroOrderHold
+}
+
+@derive(Copy)
+pub struct ResampleOptions {
+    pub orig_sr: f64
+    pub target_sr: f64
+    pub res_type: ResampleType = .SoxrHq
+    /// Trim or zero-pad the result to exactly `ceil(n * target_sr / orig_sr)` samples.
+    pub fix: bool = true
+    /// Divide by `sqrt(target_sr / orig_sr)`, which keeps the total energy about equal.
+    pub scale: bool = false
+}
+
+/// `y` resampled along its last axis.
+///
+/// The `Soxr*` modes use one linear-phase Kaiser-windowed sinc with the band edges of the soxr
+/// recipe of that name. They are not bit-identical to soxr: signals below the passband edge agree to
+/// the filter's rejection, while content in the transition band just below Nyquist is
+/// attenuated along a slightly different curve.
+pub fn resample(y: Array, options: ResampleOptions) -> Array fails { Error } {
+    audio_validate(y)?
+    let (from, to) = (options.orig_sr, options.target_sr)
+    resample_check_rate("orig_sr", from)?
+    resample_check_rate("target_sr", to)?
+    if from == to { return y.clone() }
+    let n = y.cols()
+    let ratio = to / from
+    if options.res_type is .Linear | .ZeroOrderHold && (ratio < 1.0 / 256.0 || ratio > 256.0) {
+        fail .Parameter { message: "the ratio $ratio of target_sr to orig_sr must be in [1/256, 256] for ${options.res_type}" }
+    }
+    let fixed = audio_count((n.to_f64() * ratio).ceil())?
+    let gain = if options.scale { 1.0 / ratio.sqrt() } else { 1.0 }
+    let rows = audio_rows(y)
+    let width = if options.fix { fixed } else { resample_natural_len(options, n)? }
+    let data: Vec<f64> = Vec.with_capacity(rows * width)
+    if n > 0 {
+        match options.res_type {
+            .Fft => {
+                let forward = librosa.fft.Plan.new(n)
+                let backward = librosa.fft.Plan.new(fixed)
+                for r in 0..rows { resample_append(mut data, resample_fft(y.row(r), forward, backward), width, gain) }
+            }
+            .Linear | .ZeroOrderHold => {
+                let linear = options.res_type == .Linear
+                for r in 0..rows { resample_append(mut data, resample_hold(y.row(r), ratio, fixed, linear), width, gain) }
+            }
+            _ => {
+                let k = if options.res_type == .Polyphase { resample_scipy_kernel(from, to)? } else { resample_soxr_kernel(options.res_type, from, to)? }
+                let count = if options.res_type == .Polyphase { fixed } else { resample_soxr_len(n, from, to) }
+                for r in 0..rows {
+                    let x = y.row(r)
+                    let out = [resample_at(k, x, 0, i) for i in 0..count]
+                    resample_append(mut data, out, width, gain)
+                }
+            }
+        }
+    }
+    let shape = y.shape.clone()
+    shape[shape.len() - 1] = width
+    Array.new(move shape, move data)
+}
+
+priv fn resample_check_rate(name: str, rate: f64) fails { Error } {
+    if !rate.is_finite() || rate <= 0.0 { fail .Parameter { message: "$name=$rate must be a positive number" } }
+}
+
+/// How many samples the converter makes before `fix` is applied.
+priv fn resample_natural_len(options: ResampleOptions, n: u64) -> u64 fails { Error } {
+    match options.res_type {
+        .Fft | .Polyphase | .Linear | .ZeroOrderHold => audio_count((n.to_f64() * (options.target_sr / options.orig_sr)).ceil())?
+        _ => resample_soxr_len(n, options.orig_sr, options.target_sr)
+    }
+}
+
+/// soxr rounds the output length half up.
+priv fn resample_soxr_len(n: u64, from: f64, to: f64) -> u64 { (n.to_f64() * to / from + 0.5).to_u64() }
+
+priv fn resample_append(mut data: Vec<f64>, x: [f64], width: u64, gain: f64) {
+    for i in 0..width { data.push(if i < x.len() { x[i] * gain } else { 0.0 }) }
+}
+
+/// `backward.n` samples of the band-limited periodic signal through `x`.
+priv fn resample_fft(x: [f64], forward: librosa.fft.Plan, backward: librosa.fft.Plan) -> Vec<f64> {
+    let (n, count) = (x.len(), backward.n)
+    let m = std.num.min(n, count)
+    let bins = forward.rfft(x)
+    bins.truncate(m / 2 + 1)
+    // An even-length spectrum has one unpaired bin at its Nyquist frequency.
+    if m % 2 == 0 && n != count { bins[m / 2] = bins[m / 2].scale(if count < n { 2.0 } else { 0.5 }) }
+    let gain = count.to_f64() / n.to_f64()
+    [v * gain for v in backward.irfft(bins)]
+}
+
+/// libsamplerate's linear and hold converters: output `t` reads the input around `t - 1`, and the
+/// sample before the first repeats it.
+priv fn resample_hold(x: [f64], ratio: f64, count: u64, linear: bool) -> Vec<f64> {
+    let step = 1.0 / ratio
+    let out: Vec<f64> = Vec.with_capacity(count)
+    let at: u64 = 0
+    let frac: f64 = 0.0
+    // The position is accumulated the way the C code does it, so that hold steps fall on the same samples.
+    while out.len() < count {
+        let rem = frac - frac.round_ties_even()
+        if rem < 0.0 { rem += 1.0 }
+        at += (frac - rem).round_ties_even().to_u64()
+        frac = rem
+        if at >= x.len() { break }
+        let prev = if at == 0 { x[0] } else { x[at - 1] }
+        out.push(if linear { prev + frac * (x[at] - prev) } else { prev })
+        frac += step
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum ResampleKernelKind {
+    /// `table` holds one row of taps for each of the `up` output phases.
+    Exact
+    /// `table` samples the filter at `up` phases, and three more around them, for cubic interpolation.
+    Interpolated
+    /// No filter: cubic interpolation of the samples themselves.
+    Cubic
+}
+
+/// A resampling filter, evaluated one output sample at a time so that blocks and whole signals share it.
+priv struct ResampleKernel {
+    kind: ResampleKernelKind
+    up: u64
+    down: u64
+    /// Input samples per output sample.
+    step: f64
+    /// Output `k` reads inputs `centre - reach ..= centre + reach`.
+    reach: u64
+    table: Vec<f64>
+}
+
+/// The most elements a filter table may hold, which is 3.2 GB.
+priv const RESAMPLE_MAX_TABLE: f64 = 4e8
+
+priv fn resample_check_table(size: f64, from: f64, to: f64) fails { Error } {
+    if !(size <= RESAMPLE_MAX_TABLE) { fail .Unsupported { message: "resampling from $from to $to needs too long a filter" } }
+}
+
+priv const RESAMPLE_PHASES: u64 = 256
+/// The most output phases that get a table row each.
+priv const RESAMPLE_MAX_UP: u64 = 1024
+
+/// The integers `(up, down)` with `up / down == to / from` in lowest terms, when the rates are integers.
+priv fn resample_fraction(from: f64, to: f64) -> Option<(u64, u64)> {
+    if from.fract() != 0.0 || to.fract() != 0.0 || from > 1e15 || to > 1e15 { return .None }
+    let (a, b) = (from.to_u64(), to.to_u64())
+    let (g, r) = (a, b)
+    while r > 0 {
+        let t = g % r
+        g = r
+        r = t
+    }
+    .Some((b / g, a / g))
+}
+
+/// The modified Bessel function of the first kind and order zero.
+priv fn resample_bessel_i0(x: f64) -> f64 {
+    let q = x * x / 4.0
+    let term: f64 = 1.0
+    let sum: f64 = 1.0
+    let k: f64 = 1.0
+    while term > sum * 1e-17 {
+        term *= q / (k * k)
+        sum += term
+        k += 1.0
+    }
+    sum
+}
+
+/// `sin(pi x) / (pi x)`.
+priv fn resample_sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let a = std.f64.PI * x
+    a.sin() / a
+}
+
+/// A Kaiser window at `x` in `-1..=1`, zero outside, given `scale = 1 / i0(beta)`.
+priv fn resample_kaiser(x: f64, beta: f64, scale: f64) -> f64 {
+    let q = 1.0 - x * x
+    if q < 0.0 { 0.0 } else { resample_bessel_i0(beta * q.sqrt()) * scale }
+}
+
+priv fn resample_soxr_kernel(kind: ResampleType, from: f64, to: f64) -> ResampleKernel fails { Error } {
+    let step = from / to
+    if kind == .SoxrQq { return ResampleKernel { kind: .Cubic, up: 1, down: 1, step, reach: 2, table: [] } }
+    // Rejection in dB, and the passband edge as a fraction of the lower Nyquist frequency.
+    let (rejection, edge): (f64, f64) = match kind { .SoxrVhq => (173.0, 0.9115), .SoxrLq => (100.0, 0.6763), .SoxrMq => (100.0, 0.9151), _ => (126.0, 0.9136) }
+    let nyquist = 0.5 * std.num.min(1.0, to / from)
+    // The cutoff lies in the middle of the transition band, which ends at the lower Nyquist frequency.
+    let cutoff = nyquist * (1.0 + edge)
+    let half = (rejection - 7.95) / (2.285 * std.f64.TAU * nyquist * (1.0 - edge)) / 2.0
+    let beta = 0.1102 * (rejection - 8.7)
+    let inv = 1.0 / resample_bessel_i0(beta)
+    resample_check_table(2.0 * half * RESAMPLE_PHASES.to_f64(), from, to)?
+    let reach = half.ceil().to_u64() + 1
+    let taps = 2 * reach + 1
+    let exact = resample_fraction(from, to)
+    let kernel = ResampleKernel { kind: .Interpolated, up: RESAMPLE_PHASES, down: 1, step, reach, table: [] }
+    let rows = RESAMPLE_PHASES + 3
+    let first: f64 = -1.0
+    if exact is .Some(f) && f.0 <= RESAMPLE_MAX_UP {
+        kernel.kind = .Exact
+        kernel.up = f.0
+        kernel.down = f.1
+        rows = f.0
+        first = 0.0
+    }
+    let table: Vec<f64> = Vec.with_capacity(rows * taps)
+    for r in 0..rows {
+        let phase = (r.to_f64() + first) / kernel.up.to_f64()
+        for i in 0..taps {
+            let t = phase + reach.to_f64() - i.to_f64()
+            table.push(cutoff * resample_sinc(cutoff * t) * resample_kaiser(t / half, beta, inv))
+        }
+    }
+    kernel.table = move table
+    kernel
+}
+
+/// The filter `scipy.signal.resample_poly` designs with `firwin` and a Kaiser window of beta 5.
+priv fn resample_scipy_kernel(from: f64, to: f64) -> ResampleKernel fails { Error } {
+    let .Some(f) = resample_fraction(from, to) else {
+        fail .Parameter { message: "polyphase resampling is only supported for integer-valued sampling rates" }
+    }
+    let (up, down) = f
+    let widest = std.num.max(up, down)
+    resample_check_table(20.0 * widest.to_f64(), from, to)?
+    let half = 10 * widest
+    let inv = 1.0 / resample_bessel_i0(5.0)
+    let h: Vec<f64> = Vec.with_capacity(half + 1)
+    let total = 0.0
+    for i in 0..=half {
+        let v = resample_sinc(i.to_f64() / widest.to_f64()) * resample_kaiser(i.to_f64() / half.to_f64(), 5.0, inv)
+        h.push(v)
+        total += if i == 0 { v } else { 2.0 * v }
+    }
+    let gain = up.to_f64() / total
+    let reach = half / up + 1
+    let taps = 2 * reach + 1
+    let table: Vec<f64> = Vec.with_capacity(up * taps)
+    for p in 0..up {
+        for i in 0..taps {
+            let (a, b) = (p + reach * up, i * up)
+            let d = if a > b { a - b } else { b - a }
+            table.push(if d <= half { h[d] * gain } else { 0.0 })
+        }
+    }
+    ResampleKernel { kind: .Exact, up, down, step: from / to, reach, table: move table }
+}
+
+/// The input sample that output `k` is centred on.
+priv fn resample_centre(kernel: ResampleKernel, k: u64) -> u64 {
+    if kernel.kind == .Exact { k * kernel.down / kernel.up } else { (k.to_f64() * kernel.step).floor().to_u64() }
+}
+
+/// The weights of cubic Lagrange interpolation at `u` in `0..1` over points -1, 0, 1 and 2.
+priv fn resample_cubic(u: f64) -> [f64; 4] {
+    let (a, b, c) = (u + 1.0, u - 1.0, u - 2.0)
+    [0.0 - u * b * c / 6.0, a * b * c / 2.0, 0.0 - a * u * c / 2.0, a * u * b / 6.0]
+}
+
+/// Output sample `k`, where `x` holds the input from sample `start` on. Input outside `x` counts as zero.
+priv fn resample_at(kernel: ResampleKernel, x: [f64], start: u64, k: u64) -> f64 {
+    let centre = resample_centre(kernel, k)
+    let (reach, taps) = (kernel.reach, 2 * kernel.reach + 1)
+    // Taps `skip..stop` fall inside `x`; `at` is where the first of them lands.
+    let lo = start + reach
+    let skip = if centre < lo { lo - centre } else { 0 }
+    let end = start + x.len() + reach
+    let stop = if end > centre { std.num.min(taps, end - centre) } else { 0 }
+    if skip >= stop { return 0.0 }
+    let at = centre + skip - lo
+    let count = stop - skip
+    if kernel.kind == .Exact {
+        let row = k * kernel.down % kernel.up * taps
+        return resample_dot(kernel.table, row + skip, x, at, count)
+    }
+    let pos = k.to_f64() * kernel.step - centre.to_f64()
+    if kernel.kind == .Cubic {
+        let w = resample_cubic(pos)
+        let sum = 0.0
+        for i in 0..count {
+            let tap = skip + i
+            if tap > 0 { sum += w[tap - 1] * x[at + i] }
+        }
+        return sum
+    }
+    let scaled = pos * kernel.up.to_f64()
+    let phase = std.num.min(scaled.floor().to_u64(), kernel.up - 1)
+    let w = resample_cubic(scaled - phase.to_f64())
+    let sum = 0.0
+    for j in 0..4 { sum += w[j] * resample_dot(kernel.table, (phase + j) * taps + skip, x, at, count) }
+    sum
+}
+
+/// The dot product of `count` elements of `a` from `i` and of `b` from `j`.
+priv fn resample_dot(a: [f64], i: u64, b: [f64], j: u64, count: u64) -> f64 {
+    let (p, q) = (a[i..i + count], b[j..j + count])
+    let acc = std.simd.f64x4.splat(0.0)
+    let k: u64 = 0
+    while k + 4 <= count {
+        acc = std.simd.f64x4.fma(std.simd.f64x4.load_slice(p, k), std.simd.f64x4.load_slice(q, k), acc)
+        k += 4
+    }
+    let sum = std.simd.f64x4.reduce_add(acc)
+    while k < count {
+        sum += p[k] * q[k]
+        k += 1
+    }
+    sum
+}

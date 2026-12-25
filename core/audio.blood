@@ -1,0 +1,469 @@
+namespace librosa
+
+/// Fails unless `y` has at least one axis and holds only finite values.
+priv fn audio_validate(y: Array) fails { Error } {
+    if y.ndim() == 0 { fail .Parameter { message: "audio data must be at least one-dimensional" } }
+    for x in y.data { if !x.is_finite() { fail .Parameter { message: "audio buffer is not finite everywhere" } } }
+}
+
+/// How many vectors lie along the last axis of `y`.
+priv fn audio_rows(y: Array) -> u64 { if y.ndim() == 0 { 1 } else { shape_size(y.shape.view_of()[0..y.ndim() - 1]) } }
+
+/// `x` cut to a whole number of samples; anything negative is zero.
+priv fn audio_count(x: f64) -> u64 fails { Error } {
+    if x.is_nan() || x > 1e12 { fail .Parameter { message: "$x is not a usable number of samples" } }
+    x.to_u64()
+}
+
+/// How [[librosa.to_mono]], [[librosa.to_stereo]] and [[librosa.to_multi]] combine signals.
+@derive(Copy)
+pub struct MixOptions {
+    /// Mix each input down to one channel first. [[librosa.to_mono]] always does.
+    pub downmix: bool = true
+    /// Zero-pad to the longest input; otherwise trim to the shortest.
+    pub pad: bool = true
+    /// Average; otherwise sum.
+    pub norm: bool = true
+}
+
+/// The mean of all channels of `y`.
+pub fn to_mono(y: Array) -> Array fails { Error } {
+    audio_validate(y)?
+    Array.from_vec(audio_downmix(y, y.cols(), true))
+}
+
+/// All channels of all `signals` mixed into one.
+pub fn to_mono_mix(signals: [Array], options: MixOptions) -> Array fails { Error } {
+    let size = audio_common_len(signals, options.pad)?
+    let out = Vec.filled<f64>(size, 0.0)
+    for y in signals {
+        let m = audio_downmix(y, size, options.norm)
+        for i in 0..size { out[i] += m[i] }
+    }
+    if options.norm { audio_divide(mut out, signals.len().to_f64()) }
+    Array.from_vec(move out)
+}
+
+/// A `(2, n)` signal from a left and a right input; a missing side is silent, and one must be given.
+/// Without `downmix`, two-channel inputs are added to both output channels as they are.
+pub fn to_stereo(left: Option<Array>, right: Option<Array>, options: MixOptions) -> Array fails { Error } {
+    let sides: Vec<(u64, Array)> = []
+    if left is .Some(y) { sides.push((0, y.clone())) }
+    if right is .Some(y) { sides.push((1, y.clone())) }
+    if sides.is_empty() { fail .Parameter { message: "at least one of left or right must be provided" } }
+    let size = audio_common_len([s.1.clone() for s in sides], options.pad)?
+    let out = Array.zeros([2, size])
+    for s in sides {
+        let (side, y) = (s.0, s.1.clone())
+        if options.downmix || y.ndim() == 1 {
+            let m = audio_downmix(y, size, options.norm)
+            for i in 0..size { out.data[side * size + i] += m[i] }
+        } else if y.ndim() == 2 && y.shape[0] == 2 {
+            for c in 0..2 {
+                let row = y.row(c)
+                for i in 0..std.num.min(size, row.len()) { out.data[c * size + i] += row[i] }
+            }
+        } else {
+            fail .Parameter { message: "an input without downmix must have one or two channels" }
+        }
+    }
+    if !options.downmix && options.norm && sides.len() == 2 { audio_divide(mut out.data, 2.0) }
+    out
+}
+
+/// One output channel for each of `signals`. Without `downmix`, the signals must share a channel
+/// layout, which the result keeps, and are mixed together.
+pub fn to_multi(signals: [Array], options: MixOptions) -> Array fails { Error } {
+    let size = audio_common_len(signals, options.pad)?
+    if options.downmix {
+        let out: Vec<f64> = Vec.with_capacity(signals.len() * size)
+        for y in signals { out.append_move(audio_downmix(y, size, options.norm)) }
+        return Array.new([signals.len(), size], move out)
+    }
+    let shape = signals[0].shape.clone()
+    let last = shape.len() - 1
+    shape[last] = size
+    let out = Array.zeros(move shape)
+    for y in signals {
+        if y.ndim() != last + 1 || y.shape.view_of()[0..last] != signals[0].shape.view_of()[0..last] {
+            fail .Parameter { message: "cannot combine signals with different channel layouts without downmix" }
+        }
+        for r in 0..audio_rows(y) {
+            let row = y.row(r)
+            for i in 0..std.num.min(size, row.len()) { out.data[r * size + i] += row[i] }
+        }
+    }
+    if options.norm { audio_divide(mut out.data, signals.len().to_f64()) }
+    out
+}
+
+/// Validates `signals` and gives their longest length, or their shortest without `pad`.
+priv fn audio_common_len(signals: [Array], pad: bool) -> u64 fails { Error } {
+    if signals.is_empty() { fail .Parameter { message: "at least one signal must be provided" } }
+    let size = signals[0].cols()
+    for y in signals {
+        audio_validate(y)?
+        size = if pad { std.num.max(size, y.cols()) } else { std.num.min(size, y.cols()) }
+    }
+    size
+}
+
+/// The mean or sum over the leading axes of `y`, trimmed or zero-padded to `size`.
+priv fn audio_downmix(y: Array, size: u64, mean: bool) -> Vec<f64> {
+    let out = Vec.filled<f64>(size, 0.0)
+    let rows = audio_rows(y)
+    for r in 0..rows {
+        let row = y.row(r)
+        for i in 0..std.num.min(size, row.len()) { out[i] += row[i] }
+    }
+    if mean && rows > 1 { audio_divide(mut out, rows.to_f64()) }
+    out
+}
+
+priv fn audio_divide(mut x: [f64], by: f64) { for v in mut x { v /= by } }
+
+/// The length in seconds of `y`'s last axis at rate `sr`.
+pub fn get_duration(y: Array, sr: f64 = 22050.0) -> f64 { y.cols().to_f64() / sr }
+
+@derive(Copy)
+pub struct FramesDurationOptions {
+    pub sr: f64 = 22050.0
+    pub n_fft: u64 = 2048
+    pub hop_length: u64 = 512
+    /// Whether the frames were centred, which pads the signal by half a window on both sides.
+    pub center: bool = true
+}
+
+/// The length in seconds of the signal behind a spectrogram of `n_frames` columns: Python's
+/// `get_duration(S=S)`.
+pub fn get_duration_frames(n_frames: u64, options: FramesDurationOptions) -> f64 {
+    let n = options.n_fft.to_f64() + options.hop_length.to_f64() * (n_frames.to_f64() - 1.0)
+    let pad = if options.center { 2 * (options.n_fft / 2) } else { 0 }
+    (n - pad.to_f64()) / options.sr
+}
+
+/// The autocorrelation of `y` along its last axis for lags below `max_size`, by default all of them.
+pub fn autocorrelate(y: Array, max_size: Option<u64> = .None) -> Array {
+    let n = y.cols()
+    let size = std.num.min(n, max_size ?? n)
+    let shape = y.shape.clone()
+    if y.ndim() > 0 { shape[y.ndim() - 1] = size }
+    if n == 0 { return Array.zeros(move shape) }
+    let plan = librosa.fft.Plan.new(librosa.fft.next_pow2(2 * n - 1))
+    let out: Vec<f64> = Vec.with_capacity(shape_size(shape))
+    for r in 0..audio_rows(y) {
+        let power = [Complex { re: z.abs2(), im: 0.0 } for z in plan.rfft(y.row(r))]
+        out.append_copy(plan.irfft(power).slice(0, size))
+    }
+    Array.new(move shape, move out)
+}
+
+/// [[librosa.autocorrelate]] of a complex signal.
+pub fn autocorrelate_complex(y: CArray, max_size: Option<u64> = .None) -> CArray {
+    let n = y.cols()
+    let size = std.num.min(n, max_size ?? n)
+    let shape = y.shape.clone()
+    if y.ndim() > 0 { shape[y.ndim() - 1] = size }
+    if n == 0 { return CArray.zeros(move shape) }
+    let plan = librosa.fft.Plan.new(librosa.fft.next_pow2(2 * n - 1))
+    let out: Vec<Complex> = Vec.with_capacity(shape_size(shape))
+    for r in 0..y.len() / n {
+        let w = Vec.filled<Complex>(plan.n, COMPLEX_ZERO)
+        let row = y.row(r)
+        for i in 0..n { w[i] = row[i] }
+        plan.forward(mut w)
+        for i in 0..plan.n { w[i] = Complex { re: w[i].abs2(), im: 0.0 } }
+        plan.inverse(mut w)
+        w.truncate(size)
+        out.append_move(move w)
+    }
+    CArray.new(move shape, move out)
+}
+
+/// Linear prediction coefficients of each channel by Burg's method: `order + 1` values starting
+/// with 1. The signal must be longer than `order`.
+pub fn lpc(y: Array, order: u64) -> Array fails { Error } {
+    if order == 0 { fail .Parameter { message: "order=0 must be an integer > 0" } }
+    audio_validate(y)?
+    let n = y.cols()
+    if n <= order { fail .Parameter { message: "order=$order needs more than $n samples" } }
+    let shape = y.shape.clone()
+    shape[shape.len() - 1] = order + 1
+    let out: Vec<f64> = Vec.with_capacity(shape_size(shape))
+    for r in 0..audio_rows(y) { out.append_move(audio_burg(y.row(r), order)) }
+    Array.new(move shape, move out)
+}
+
+priv fn audio_burg(y: [f64], order: u64) -> Vec<f64> {
+    let len = y.len() - 1
+    let fwd = y[1..].to_vec()
+    let bwd = y[0..len].to_vec()
+    let a = Vec.filled<f64>(order + 1, 0.0)
+    a[0] = 1.0
+    let den = 0.0
+    for i in 0..len { den += fwd[i] * fwd[i] + bwd[i] * bwd[i] }
+    for i in 0..order {
+        // Step `i` uses `fwd[i..]` and `bwd[..len - i]`, both `m` long.
+        let m = len - i
+        let num = 0.0
+        for j in 0..m { num += bwd[j] * fwd[i + j] }
+        let k = -2.0 * num / (den + std.f64.MIN_POSITIVE)
+        let prev = a.clone()
+        for j in 1..i + 2 { a[j] = prev[j] + k * prev[i + 1 - j] }
+        for j in 0..m {
+            let (f, b) = (fwd[i + j], bwd[j])
+            fwd[i + j] = f + k * b
+            bwd[j] = b + k * f
+        }
+        den = (1.0 - k * k) * den - bwd[m - 1] * bwd[m - 1] - fwd[i] * fwd[i]
+    }
+    a
+}
+
+/// What the threshold of [[librosa.zero_crossings]] is relative to.
+@derive(Copy, Eq)
+pub enum ReferenceMagnitude {
+    Value(f64)
+    /// The largest, mean or median magnitude over the whole input.
+    Max
+    Mean
+    Median
+}
+
+@derive(Copy)
+pub struct ZeroCrossingsOptions {
+    /// Values no further than this from zero count as zero.
+    pub threshold: f64 = 1e-10
+    /// Multiplies `threshold`.
+    pub ref_magnitude: ReferenceMagnitude = .Value(1.0)
+    /// The value reported for the first sample.
+    pub pad: bool = true
+    /// Whether zero counts as positive; otherwise it is a sign of its own.
+    pub zero_pos: bool = true
+}
+
+/// 1 where the sign of `y` differs from that of the sample before it, else 0, along the last axis.
+pub fn zero_crossings(y: Array, options: ZeroCrossingsOptions) -> Array fails { Error } {
+    let n = y.cols()
+    if y.ndim() == 0 || y.len() == 0 { fail .Parameter { message: "zero_crossings needs at least one sample" } }
+    let threshold = options.threshold * audio_reference(y, options.ref_magnitude)
+    let out = Array.zeros(y.shape.clone())
+    for r in 0..audio_rows(y) {
+        let row = y.row(r)
+        let last = 0.0
+        for i in 0..n {
+            let x = if row[i] >= 0.0 - threshold && row[i] <= threshold { 0.0 } else { row[i] }
+            // The sign is NaN, which differs from everything, for a NaN without `zero_pos`.
+            let s: f64 = if options.zero_pos {
+                if x.to_bits() >> 63 == 1 { -1.0 } else { 1.0 }
+            } else if x == 0.0 || x.is_nan() { x } else { (1.0f64).copysign(x) }
+            if if i == 0 { options.pad } else { s != last } { out.data[r * n + i] = 1.0 }
+            last = s
+        }
+    }
+    out
+}
+
+priv fn audio_reference(y: Array, reference: ReferenceMagnitude) -> f64 {
+    if reference is .Value(v) { return v }
+    let mags = [x.abs() for x in y.data]
+    for m in mags { if m.is_nan() { return m } }
+    mags.sort()
+    let n = mags.len()
+    match reference {
+        .Value(v) => v
+        .Max => mags[n - 1]
+        .Median => (mags[(n - 1) / 2] + mags[n / 2]) / 2.0
+        .Mean => {
+            let sum = 0.0
+            for m in mags { sum += m }
+            sum / n.to_f64()
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum EnvelopeKind { Max, Min, MaxAbs, Median, Percentile }
+
+/// How a signal continues past its ends.
+@derive(Copy, Eq)
+pub enum EnvelopeMode {
+    /// `d c b a | a b c d | d c b a`
+    Reflect
+    /// Zeros.
+    Constant
+    /// `a a a a | a b c d | d d d d`
+    Nearest
+    /// `d c b | a b c d | c b a`
+    Mirror
+    /// `a b c d | a b c d | a b c d`
+    Wrap
+}
+
+@derive(Copy)
+pub struct EnvelopeOptions {
+    pub frame_length: u64 = 2048
+    pub hop_length: u64 = 512
+    pub kind: EnvelopeKind = .Max
+    pub mode: EnvelopeMode = .Reflect
+    /// Centre each window on its sample; otherwise the window starts there.
+    pub center: bool = true
+    /// Used by `.Percentile` only, in `0..=100`.
+    pub percentile: f64 = 100.0
+}
+
+/// A sliding order statistic of `y` along its last axis, taken every `hop_length` samples.
+pub fn envelope(y: Array, options: EnvelopeOptions) -> Array fails { Error } {
+    audio_validate(y)?
+    let (size, hop, n) = (options.frame_length, options.hop_length, y.cols())
+    if size == 0 { fail .Parameter { message: "frame_length=0 must be a positive integer" } }
+    if hop == 0 { fail .Parameter { message: "hop_length=0 must be a positive integer" } }
+    if !(options.percentile >= 0.0 && options.percentile <= 100.0) {
+        fail .Parameter { message: "percentile=${options.percentile} must be in [0, 100]" }
+    }
+    let rank = match options.kind {
+        .Max | .MaxAbs => size - 1
+        .Min => 0
+        .Median => size / 2
+        .Percentile => std.num.min(size - 1, (size.to_f64() * options.percentile / 100.0).to_u64())
+    }
+    let shape = y.shape.clone()
+    shape[shape.len() - 1] = if n == 0 { 0 } else { (n - 1) / hop + 1 }
+    let out: Vec<f64> = Vec.with_capacity(shape_size(shape))
+    if n == 0 { return Array.new(move shape, move out) }
+    let before = if options.center { (size / 2).to_i64() } else { 0 }
+    for r in 0..audio_rows(y) {
+        let row = y.row(r)
+        // Window `i` is `line[i..i + size]`.
+        let line: Vec<f64> = Vec.with_capacity(n + size - 1)
+        for i in 0..n + size - 1 {
+            let x = audio_extended(row, i.to_i64() - before, options.mode)
+            line.push(if options.kind == .MaxAbs { x.abs() } else { x })
+        }
+        if rank == size - 1 {
+            audio_sliding_max(line, size, hop, 1.0, mut out)
+        } else if rank == 0 {
+            audio_sliding_max(line, size, hop, -1.0, mut out)
+        } else {
+            audio_sliding_rank(line, size, hop, rank, mut out)
+        }
+    }
+    Array.new(move shape, move out)
+}
+
+/// `x[i]` with `x` continued past its ends.
+priv fn audio_extended(x: [f64], i: i64, mode: EnvelopeMode) -> f64 {
+    let n = x.len().to_i64()
+    if i >= 0 && i < n { return x[i.to_u64()] }
+    let at: i64 = match mode {
+        .Constant => return 0.0
+        .Nearest => if i < 0 { 0 } else { n - 1 }
+        .Wrap => audio_modulo(i, n)
+        .Reflect => {
+            let k = audio_modulo(i, 2 * n)
+            if k < n { k } else { 2 * n - 1 - k }
+        }
+        .Mirror => if n == 1 { 0 } else {
+            let k = audio_modulo(i, 2 * n - 2)
+            if k < n { k } else { 2 * n - 2 - k }
+        }
+    }
+    x[at.to_u64()]
+}
+
+priv fn audio_modulo(a: i64, n: i64) -> i64 { ((a % n) + n) % n }
+
+/// Pushes the maximum of `sign * line[i..i + size]`, times `sign`, for every `hop`-th window.
+priv fn audio_sliding_max(line: [f64], size: u64, hop: u64, sign: f64, mut out: Vec<f64>) {
+    // Indices whose values decrease from `head` on; the window's maximum is first.
+    let queue: Vec<u64> = Vec.with_capacity(line.len())
+    let head: u64 = 0
+    for j in 0..line.len() {
+        let x = line[j] * sign
+        while queue.len() > head && line[queue[queue.len() - 1]] * sign <= x { queue.truncate(queue.len() - 1) }
+        queue.push(j)
+        if j + 1 < size { continue }
+        let i = j + 1 - size
+        while queue[head] < i { head += 1 }
+        if i % hop == 0 { out.push(line[queue[head]]) }
+    }
+}
+
+/// Pushes the `rank`-th smallest value, counting from 0, of every `hop`-th window of `size` elements.
+priv fn audio_sliding_rank(line: [f64], size: u64, hop: u64, rank: u64, mut out: Vec<f64>) {
+    let n = line.len()
+    let order = [i for i in 0..n]
+    order.sort_by { a, b => line[a].cmp(line[b]) }
+    let place = Vec.filled<u64>(n, 0)
+    for k in 0..n { place[order[k]] = k + 1 }
+    // A Fenwick tree over the places in sorted order, counting the elements inside the window.
+    let tree = Vec.filled<u64>(n + 1, 0)
+    let top: u64 = 1
+    while top * 2 <= n { top *= 2 }
+    for j in 0..n {
+        let p = place[j]
+        while p <= n {
+            tree[p] += 1
+            p += p & (p ^ (p - 1))
+        }
+        if j + 1 < size { continue }
+        let i = j + 1 - size
+        if i % hop == 0 {
+            let (at, left, step) = (0u64, rank, top)
+            while step > 0 {
+                if at + step <= n && tree[at + step] <= left {
+                    at += step
+                    left -= tree[at]
+                }
+                step /= 2
+            }
+            out.push(line[order[at]])
+        }
+        let q = place[i]
+        while q <= n {
+            tree[q] -= 1
+            q += q & (q ^ (q - 1))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct MuOptions {
+    pub mu: f64 = 255.0
+    /// Work with integer codes in `-(mu + 1) / 2 .. (mu + 1) / 2` instead of real values.
+    pub quantize: bool = true
+}
+
+/// Mu-law compression of values in `-1..=1`.
+pub fn mu_compress(x: Array, options: MuOptions) -> Array fails { Error } {
+    let mu = options.mu
+    if !(mu > 0.0) { fail .Parameter { message: "mu-law compression parameter mu=$mu must be strictly positive" } }
+    audio_check_unit(x)?
+    let scale = mu.log1p()
+    let y = x.map { v => if v == 0.0 { 0.0 } else { ((mu * v.abs()).log1p() / scale).copysign(v) } }
+    if !options.quantize { return y }
+    // `np.digitize` over `1 + int(mu)` points evenly spaced on -1..=1.
+    let points = (1.0 + mu).to_u64()
+    if points == 1 { return y.map { v => (if v > -1.0 || v.is_nan() { 1.0 } else { 0.0 }) - (points / 2).to_f64() } }
+    let step = 2.0 / (points - 1).to_f64()
+    y.map { v =>
+        // `np.digitize` sorts NaN after every point.
+        if v.is_nan() { return points.to_f64() - (points / 2).to_f64() }
+        let k = std.f64.clamp(((v + 1.0) / step).floor() - 1.0, 0.0, points.to_f64()).to_u64()
+        while k < points && (if k + 1 == points { 1.0 } else { k.to_f64() * step - 1.0 }) < v { k += 1 }
+        k.to_f64() - (points / 2).to_f64()
+    }
+}
+
+/// Inverts [[librosa.mu_compress]].
+pub fn mu_expand(x: Array, options: MuOptions) -> Array fails { Error } {
+    let mu = options.mu
+    if !(mu > 0.0) { fail .Parameter { message: "inverse mu-law compression parameter mu=$mu must be strictly positive" } }
+    let y = if options.quantize { x.map { v => v * 2.0 / (1.0 + mu) } } else { x.clone() }
+    audio_check_unit(y)?
+    y.map { v => if v == 0.0 { 0.0 } else { (((1.0 + mu).pow(v.abs()) - 1.0) / mu).copysign(v) } }
+}
+
+priv fn audio_check_unit(x: Array) fails { Error } {
+    for v in x.data { if v < -1.0 || v > 1.0 { fail .Parameter { message: "mu-law input $v must be in the range [-1, +1]" } } }
+}
