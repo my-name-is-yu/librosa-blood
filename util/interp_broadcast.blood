@@ -1,0 +1,47 @@
+namespace librosa.util
+
+pub struct InterpBroadcastOptions {
+    /// Where to evaluate both arrays; the positions of `x1` when absent.
+    pub interp_pos: Option<Vec<f64>> = .None,
+    pub kind: InterpKind = .Linear,
+    /// The value outside the sampled range.
+    pub fill_value: f64 = 0.0,
+    pub axis: i64 = -2,
+}
+
+/// `x1` and `x2` interpolated along an axis to common positions (Python's `op=None`).
+pub fn interp_pair(
+    x1: librosa.Array, x1_pos: [f64], x2: librosa.Array, x2_pos: [f64], options: InterpBroadcastOptions = .{}
+) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
+    let at = if options.interp_pos is .Some(p) { p.clone() } else { x1_pos.to_vec() }
+    axis_index(options.axis, std.num.min(x1.ndim(), x2.ndim()))?
+    let to = librosa.Array.from_vec(move at)
+    let how = InterpOptions {
+        axis: options.axis, kind: options.kind, bounds_error: .Some(false), fill_value: .Constant(options.fill_value),
+    }
+    let y1 = interp1d(x1_pos, x1, to, how)?
+    let y2 = interp1d(x2_pos, x2, to, how)?
+    (move y1, move y2)
+}
+
+/// The element-wise product, with broadcasting, of `x1` and `x2` interpolated to common positions.
+pub fn interp_broadcast(
+    x1: librosa.Array, x1_pos: [f64], x2: librosa.Array, x2_pos: [f64], options: InterpBroadcastOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    interp_broadcast_with(x1, x1_pos, x2, x2_pos, options, { a, b => a * b })?
+}
+
+/// `interp_broadcast` with `op` in place of multiplication.
+pub fn interp_broadcast_with(
+    x1: librosa.Array, x1_pos: [f64], x2: librosa.Array, x2_pos: [f64], options: InterpBroadcastOptions,
+    op: (f64, f64) -> f64
+) -> librosa.Array fails { librosa.Error } {
+    let (y1, y2) = interp_pair(x1, x1_pos, x2, x2_pos, options)?
+    let .Some(shape) = broadcast_shape(y1.shape, y2.shape) else {
+        fail util_bad("the interpolated arrays are not broadcast compatible")
+    }
+    let from1 = broadcast_indices(y1.shape, shape)
+    let from2 = broadcast_indices(y2.shape, shape)
+    let data = [op(y1.data[from1[i]], y2.data[from2[i]]) for i in 0..from1.len()]
+    librosa.Array.new(move shape, move data)
+}

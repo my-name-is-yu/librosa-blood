@@ -1,0 +1,283 @@
+namespace librosa.util
+
+/// Interpolation rules of `interp1d`.
+@derive(Copy, Eq, Show)
+pub enum InterpKind {
+    Linear
+    /// The nearest sample; midpoints go to the lower one.
+    Nearest
+    /// The nearest sample; midpoints go to the upper one.
+    NearestUp
+    /// The sample at or before the query. Unlike `Previous`, a NaN query gives NaN and
+    /// extrapolation below the data repeats the first sample.
+    Zero
+    Previous
+    Next
+    /// Interpolating splines with not-a-knot ends; they need 3 and 4 points.
+    Quadratic
+    Cubic
+}
+
+/// What `interp1d` returns for queries outside `x`.
+pub enum FillValue {
+    Constant(f64)
+    /// One value below `x[0]` and another above the last coordinate.
+    Pair { below: f64, above: f64 }
+    /// Arrays broadcast against the output.
+    Arrays { below: librosa.Array, above: librosa.Array }
+    /// Continue the interpolant. `Previous` below and `Next` above still give NaN.
+    Extrapolate
+}
+
+pub struct InterpOptions {
+    /// Axis of `y` that `x` indexes; negative counts from the end.
+    pub axis: i64 = -1
+    pub kind: InterpKind = .Linear
+    /// Fail on queries outside `x`. `.None` means yes, unless extrapolating.
+    pub bounds_error: Option<bool> = .None
+    pub fill_value: FillValue = .Constant(std.f64.NAN)
+    /// Skip the check that `x` is in ascending order.
+    pub assume_sorted: bool = false
+}
+
+priv fn interp_bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// Interpolates samples `y`, taken at the coordinates `x` along `options.axis`, at the points `x_new`.
+/// The output has that axis replaced by the axes of `x_new`.
+pub fn interp1d(x: [f64], y: librosa.Array, x_new: librosa.Array, options: InterpOptions) -> librosa.Array fails { librosa.Error } {
+    let axis = interp_axis(options.axis, y.shape, x.len())?
+    let shape = interp_shape(y.shape, axis, x_new.shape)
+    let q = interp_query(x, x_new, options)?
+    let inner = librosa.shape_size(y.shape.view_of()[axis + 1..])
+    let out = interp_run(x, y.data, x_new.data, q, inner, options)?
+    interp_fill(mut out, shape, axis, x_new, x, 1, options)?
+    librosa.Array.new(move shape, move out)
+}
+
+/// `interp1d` for complex samples. Real and imaginary parts are interpolated separately; fill values are
+/// real.
+pub fn interp1d_complex(x: [f64], y: librosa.CArray, x_new: librosa.Array, options: InterpOptions) -> librosa.CArray fails { librosa.Error } {
+    let axis = interp_axis(options.axis, y.shape, x.len())?
+    let shape = interp_shape(y.shape, axis, x_new.shape)
+    let q = interp_query(x, x_new, options)?
+    let inner = 2 * librosa.shape_size(y.shape.view_of()[axis + 1..])
+    let flat: Vec<f64> = Vec.with_capacity(2 * y.data.len())
+    for z in y.data {
+        flat.push(z.re)
+        flat.push(z.im)
+    }
+    let out = interp_run(x, flat, x_new.data, q, inner, options)?
+    interp_fill(mut out, shape, axis, x_new, x, 2, options)?
+    librosa.CArray.new(move shape, [librosa.Complex { re: out[2 * i], im: out[2 * i + 1] } for i in 0..out.len() / 2])
+}
+
+priv fn interp_axis(axis: i64, shape: [u64], n: u64) -> u64 fails { librosa.Error } {
+    if n == 0 { fail interp_bad("x must contain at least 1 element") }
+    let nd = shape.len().to_i64()
+    if nd == 0 { fail interp_bad("y must have at least 1 dimension") }
+    if axis < 0 - nd || axis >= nd { fail interp_bad("axis=$axis is out of bounds for ndim=$nd") }
+    let k = (if axis < 0 { axis + nd } else { axis }).to_u64()
+    if shape[k] != n { fail interp_bad("len(x)=$n does not match y.shape[$k]=${shape[k]}") }
+    k
+}
+priv fn interp_shape(y: [u64], axis: u64, query: [u64]) -> Vec<u64> {
+    let s = y[0..axis].to_vec()
+    for d in query { s.push(d) }
+    for d in y[axis + 1..] { s.push(d) }
+    s
+}
+
+/// The order that sorts `x`, or `.None` when it is sorted already.
+priv fn interp_query(x: [f64], x_new: librosa.Array, o: InterpOptions) -> Option<Vec<u64>> fails { librosa.Error } {
+    let n = x.len()
+    let extrapolate = o.fill_value is .Extrapolate
+    if extrapolate && (o.bounds_error ?? false) { fail interp_bad("cannot extrapolate and raise at the same time") }
+    let order: Option<Vec<u64>> = .None
+    if !o.assume_sorted {
+        let sorted = true
+        for i in 1..n { if !(x[i] >= x[i - 1]) { sorted = false } }
+        if !sorted {
+            let by: Vec<u64> = [i for i in 0..n]
+            // NaN sorts last and ties keep their order, as in NumPy.
+            by.sort_by({ p, q => if interp_less(x[p], x[q]) { .Less } else if interp_less(x[q], x[p]) { .Greater } else { p.cmp(q) } })
+            order = .Some(move by)
+        }
+    }
+    if o.bounds_error ?? !extrapolate {
+        let (lo, hi) = interp_ends(x, order)
+        for v in x_new.data {
+            if v < lo || v > hi { fail interp_bad("a value in x_new is outside the interpolation range") }
+        }
+    }
+    order
+}
+priv fn interp_less(a: f64, b: f64) -> bool { a < b || (b.is_nan() && !a.is_nan()) }
+priv fn interp_ends(x: [f64], order: Option<Vec<u64>>) -> (f64, f64) {
+    let n = x.len()
+    if order is .Some(by) { (x[by[0]], x[by[n - 1]]) } else { (x[0], x[n - 1]) }
+}
+
+/// Interpolated values before out-of-range queries are handled. `inner` is the number of values that
+/// follow one another for each coordinate.
+priv fn interp_run(x_in: [f64], y_in: [f64], q: [f64], order: Option<Vec<u64>>, inner: u64, o: InterpOptions) -> Vec<f64> fails { librosa.Error } {
+    let n = x_in.len()
+    let outer = if inner == 0 { 0 } else { y_in.len() / (n * inner) }
+    if order is .Some(by) {
+        let x = [x_in[i] for i in by]
+        let y: Vec<f64> = Vec.with_capacity(y_in.len())
+        for b in 0..outer { for i in by { for v in y_in[(b * n + i) * inner..(b * n + i + 1) * inner] { y.push(v) } } }
+        return interp_sorted(x, y, q, outer, inner, o.kind)?
+    }
+    interp_sorted(x_in, y_in, q, outer, inner, o.kind)?
+}
+
+priv fn interp_sorted(x: [f64], y: [f64], q: [f64], outer: u64, inner: u64, kind: InterpKind) -> Vec<f64> fails { librosa.Error } {
+    let n = x.len()
+    let out: Vec<f64> = Vec.with_capacity(outer * q.len() * inner)
+    if kind is .Quadratic | .Cubic {
+        // Coordinates have to lead for the spline, so the outer axes travel with the inner ones.
+        let wide = outer * inner
+        let lead = Vec.filled<f64>(n * wide, 0.0)
+        for b in 0..outer {
+            for i in 0..n { for j in 0..inner { lead[i * wide + b * inner + j] = y[(b * n + i) * inner + j] } }
+        }
+        let degree: u64 = if kind is .Cubic { 3 } else { 2 }
+        let s = librosa.linalg.make_interp_spline(x, librosa.Array.new([n, wide], move lead), degree)?
+        let v = s.eval(q).data
+        for b in 0..outer {
+            for i in 0..q.len() { for j in 0..inner { out.push(v[i * wide + b * inner + j]) } }
+        }
+        return out
+    }
+    let right_side = kind is .Linear | .NearestUp | .Zero | .Previous
+    let pos = [interp_search(x, v, right_side) for v in q]
+    if n == 1 || !(kind is .Linear) {
+        let pick = [interp_pick(x, q[i], pos[i], kind) for i in 0..q.len()]
+        for b in 0..outer {
+            for i in pick { for v in y[(b * n + i) * inner..(b * n + i + 1) * inner] { out.push(v) } }
+        }
+        return out
+    }
+    let slope: Vec<f64> = Vec.with_capacity(q.len())
+    for i in 0..q.len() {
+        let r = std.num.min(std.num.max(pos[i], 1), n - 1)
+        pos[i] = r
+        slope.push(interp_slope(q[i], x[r - 1], x[r]))
+    }
+    for b in 0..outer {
+        for i in 0..q.len() {
+            let r = pos[i]
+            let exact_l = q[i] == x[r - 1]
+            let exact_r = q[i] == x[r]
+            let at = (b * n + r) * inner
+            for j in 0..inner {
+                let (lo, hi) = (y[at - inner + j], y[at + j])
+                out.push(if exact_r { hi } else if exact_l { lo } else { lo + slope[i] * (hi - lo) })
+            }
+        }
+    }
+    out
+}
+
+/// Where `v` lies between `a` and `b`. Exact hits come first, so infinite coordinates stay finite;
+/// repeated coordinates count as one apart.
+priv fn interp_slope(v: f64, a: f64, b: f64) -> f64 {
+    if v == b { return 1.0 }
+    if v == a { return 0.0 }
+    (v - a) / (if a == b { 1.0 } else { b - a })
+}
+
+/// Number of elements of sorted `x` below `v`, also counting equal ones when `right`.
+priv fn interp_search(x: [f64], v: f64, right: bool) -> u64 {
+    let (lo, hi) = (0u64, x.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let before = if right { !interp_less(v, x[mid]) } else { interp_less(x[mid], v) }
+        if before { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The sample a step rule chooses for query `v` whose insertion point is `at`.
+priv fn interp_pick(x: [f64], v: f64, at: u64, kind: InterpKind) -> u64 {
+    let n = x.len()
+    if n == 1 { return 0 }
+    match kind {
+        .Zero | .Previous => if at == 0 { 0 } else { at - 1 }
+        .Next => std.num.min(at, n - 1)
+        _ => {
+            let r = std.num.min(std.num.max(at, 1), n - 1)
+            let (dl, dr) = (v - x[r - 1], x[r] - v)
+            let left = if kind is .Nearest { dl <= dr } else { dl < dr }
+            if left { r - 1 } else { r }
+        }
+    }
+}
+
+/// Replaces results of out-of-range and NaN queries. Each output element is `parts` numbers wide.
+priv fn interp_fill(
+    mut out: Vec<f64>,
+    shape: [u64],
+    axis: u64,
+    x_new: librosa.Array,
+    x: [f64],
+    parts: u64,
+    o: InterpOptions,
+) fails { librosa.Error } {
+    let q = x_new.data.len()
+    let (lo, hi) = (x[0], x[x.len() - 1])
+    if !o.assume_sorted { for v in x {
+        if interp_less(v, lo) { lo = v }
+        if interp_less(hi, v) { hi = v }
+    } }
+    if o.fill_value is .Arrays { below, above } {
+        if !interp_broadcasts(below.shape, shape) || !interp_broadcasts(above.shape, shape) {
+            fail interp_bad("fill values do not broadcast to the output shape")
+        }
+    }
+    let inner = parts * librosa.shape_size(shape[axis + x_new.shape.len()..])
+    if out.is_empty() { return }
+    let outer = out.len() / (q * inner)
+    for i in 0..q {
+        let v = x_new.data[i]
+        let (under, over) = (v < lo, v > hi)
+        let nan = (o.kind is .Linear | .Zero) && v.is_nan()
+        if !under && !over && !nan { continue }
+        if o.fill_value is .Extrapolate && !nan && !(under && o.kind is .Previous) && !(over && o.kind is .Next) { continue }
+        for b in 0..outer {
+            for j in 0..inner {
+                let at = (b * q + i) * inner + j
+                let value = std.f64.NAN
+                if !nan {
+                    match o.fill_value {
+                        .Constant(c) => { value = c }
+                        .Pair { below, above } => { value = if under { below } else { above } }
+                        .Arrays { below, above } => {
+                            value = if under { interp_broadcast_at(below, shape, at / parts) } else { interp_broadcast_at(above, shape, at / parts) }
+                        }
+                        .Extrapolate => {}
+                    }
+                }
+                out[at] = if j % parts == 0 { value } else { 0.0 }
+            }
+        }
+    }
+}
+priv fn interp_broadcasts(from: [u64], to: [u64]) -> bool {
+    if from.len() > to.len() { return false }
+    let skip = to.len() - from.len()
+    for i in 0..from.len() { if from[i] != 1 && from[i] != to[skip + i] { return false } }
+    true
+}
+/// The element of `a` that lands on flat position `at` of an array of `shape`.
+priv fn interp_broadcast_at(a: librosa.Array, shape: [u64], at: u64) -> f64 {
+    let (rest, stride, pos) = (at, 1u64, 0u64)
+    for step in 0..a.shape.len() {
+        let size = a.shape[a.shape.len() - 1 - step]
+        let i = rest % shape[shape.len() - 1 - step]
+        rest /= shape[shape.len() - 1 - step]
+        if size != 1 { pos += i * stride }
+        stride *= size
+    }
+    a.data[pos]
+}

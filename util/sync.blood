@@ -1,0 +1,185 @@
+namespace librosa.util
+
+@derive(Copy)
+pub struct FixFramesOptions {
+    /// Smallest frame kept; with `pad`, smaller ones are raised to it and it is always present.
+    pub x_min: Option<u64> = .Some(0),
+    /// Largest frame kept; with `pad`, larger ones are lowered to it and it is always present.
+    pub x_max: Option<u64> = .None,
+    pub pad: bool = true,
+}
+
+/// The distinct frame indices in ascending order, limited to `[x_min, x_max]`.
+pub fn fix_frames(frames: [u64], options: FixFramesOptions = .{}) -> Vec<u64> {
+    let lo = options.x_min ?? 0
+    let hi = options.x_max ?? std.u64.MAX
+    let out = frames.to_vec()
+    if options.pad {
+        for f in mut out { f = std.num.min(std.num.max(f, lo), hi) }
+        if options.x_min is .Some(v) { out.push(v) }
+        if options.x_max is .Some(v) { out.push(v) }
+    }
+    out.retain { f => f >= lo && f <= hi }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The positions `start`, `start + step`, .. below `end`.
+@derive(Copy, Eq, Show)
+pub struct Slice { pub start: u64, pub end: u64, pub step: u64 = 1 }
+
+@derive(Copy)
+pub struct IndexToSliceOptions {
+    pub idx_min: Option<u64> = .None,
+    pub idx_max: Option<u64> = .None,
+    pub step: u64 = 1,
+    /// Make the slices cover all of `[idx_min, idx_max]`.
+    pub pad: bool = true,
+}
+
+/// The slices between neighbouring boundaries, after `fix_frames`.
+pub fn index_to_slice(idx: [u64], options: IndexToSliceOptions = .{}) -> Vec<Slice> {
+    let b = fix_frames(idx, .{ x_min: options.idx_min, x_max: options.idx_max, pad: options.pad })
+    if b.is_empty() { return [] }
+    [Slice { start: b[k], end: b[k + 1], step: options.step } for k in 0..b.len() - 1]
+}
+
+/// How `sync` reduces each segment to one value.
+@derive(Copy, Eq, Show)
+pub enum Aggregate { Mean, Median, Max, Min, Sum, Std }
+
+@derive(Copy)
+pub struct SyncOptions {
+    pub aggregate: Aggregate = .Mean,
+    /// Make the segments cover the whole axis.
+    pub pad: bool = true,
+    pub axis: i64 = -1,
+}
+
+/// Max, min and the mean, median and deviation of no elements are undefined; the last three give NaN.
+priv fn sync_real(xs: [f64], how: Aggregate) -> f64 fails { librosa.Error } {
+    let n = xs.len().to_f64()
+    match how {
+        .Sum => sync_sum(xs)
+        .Mean => sync_sum(xs) / n
+        .Median => median(xs)
+        .Max => xs[argmax(xs)?]
+        .Min => xs[argmin(xs)?]
+        .Std => {
+            let mean = sync_sum(xs) / n
+            let acc = 0.0
+            for x in xs { acc += (x - mean) * (x - mean) }
+            (acc / n).sqrt()
+        }
+    }
+}
+
+priv fn sync_sum(xs: [f64]) -> f64 {
+    let sum = 0.0
+    for x in xs { sum += x }
+    sum
+}
+
+/// NumPy's order for complex numbers: by real part, then by imaginary part.
+priv fn sync_order(a: librosa.Complex, b: librosa.Complex) -> Ordering {
+    if a.re == b.re { a.im.cmp(b.im) } else { a.re.cmp(b.re) }
+}
+
+priv fn sync_complex_lane(xs: [librosa.Complex], how: Aggregate) -> librosa.Complex fails { librosa.Error } {
+    let n = xs.len()
+    let sum = librosa.COMPLEX_ZERO
+    for z in xs { sum = sum.add(z) }
+    if how == .Sum { return sum }
+    if n == 0 && how is .Max | .Min { fail util_bad("cannot take the $how of an empty segment") }
+    let undefined = librosa.Complex.new(std.f64.NAN, std.f64.NAN)
+    if n == 0 { return undefined }
+    let mean = sum.scale(1.0 / n.to_f64())
+    if how == .Mean { return mean }
+    if how == .Std {
+        let acc = 0.0
+        for z in xs { acc += z.sub(mean).abs2() }
+        return librosa.Complex.new((acc / n.to_f64()).sqrt(), 0.0)
+    }
+    for z in xs { if z.re.is_nan() || z.im.is_nan() { return if how == .Median { undefined } else { z } } }
+    let s = xs.to_vec()
+    s.sort_by { a, b => sync_order(a, b) }
+    match how {
+        .Min => s[0]
+        .Max => s[n - 1]
+        _ => if n % 2 == 1 { s[n / 2] } else { s[n / 2 - 1].add(s[n / 2]).scale(0.5) }
+    }
+}
+
+/// Applies `f` to each slice of every lane; the axis becomes one position per slice.
+priv fn sync_apply<T: std.Copy>(
+    data: [T], l: Lanes, slices: [Slice], zero: T, f: [T] -> T from { f } fails E
+) -> Vec<T> fails { librosa.Error, E } {
+    for s in slices { if s.step == 0 { fail util_bad("slice step must be positive") } }
+    let out = Vec.filled<T>(l.outer * slices.len() * l.inner, zero.clone())
+    let segment: Vec<T> = []
+    for o in 0..l.outer {
+        for j in 0..slices.len() {
+            let s = slices[j]
+            let end = std.num.min(s.end, l.n)
+            for i in 0..l.inner {
+                segment.clear()
+                let k = s.start
+                while k < end {
+                    segment.push(data[(o * l.n + k) * l.inner + i].clone())
+                    k += s.step
+                }
+                out[(o * slices.len() + j) * l.inner + i] = f(segment)?
+            }
+        }
+    }
+    out
+}
+
+/// No boundaries give no segments, even when padding, because Python takes an empty list for one of slices.
+priv fn sync_bounds(idx: [u64], n: u64, pad: bool) -> Vec<Slice> {
+    if idx.is_empty() { return [] }
+    index_to_slice(idx, .{ idx_min: .Some(0), idx_max: .Some(n), pad })
+}
+
+/// Aggregates `data` along an axis between the boundaries `idx`. An empty `idx` gives an axis of size 0.
+pub fn sync(data: librosa.Array, idx: [u64], options: SyncOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    let n = lanes(data.shape, options.axis)?.n
+    sync_slices(data, sync_bounds(idx, n, options.pad), options)?
+}
+
+/// `sync` over explicit slices; `options.pad` has no effect. Max and Min fail on an empty slice.
+pub fn sync_slices(
+    data: librosa.Array, slices: [Slice], options: SyncOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    sync_with(data, slices, options.axis, { v => sync_real(v, options.aggregate)? })?
+}
+
+/// `sync` over explicit slices with a caller-supplied aggregate.
+pub fn sync_with(
+    data: librosa.Array, slices: [Slice], axis: i64, f: [f64] -> f64 from { f } fails E
+) -> librosa.Array fails { librosa.Error, E } {
+    let l = lanes(data.shape, axis)?
+    let shape = axis_resized(data.shape, axis_index(axis, data.ndim())?, slices.len())
+    librosa.Array.new(move shape, sync_apply(data.data, l, slices, 0.0, f)?)
+}
+
+/// `sync` for complex arrays. Median, max and min order values by real part, then imaginary part.
+pub fn sync_complex(
+    data: librosa.CArray, idx: [u64], options: SyncOptions = .{}
+) -> librosa.CArray fails { librosa.Error } {
+    let n = lanes(data.shape, options.axis)?.n
+    sync_slices_complex(data, sync_bounds(idx, n, options.pad), options)?
+}
+
+/// `sync_slices` for complex arrays.
+pub fn sync_slices_complex(
+    data: librosa.CArray, slices: [Slice], options: SyncOptions = .{}
+) -> librosa.CArray fails { librosa.Error } {
+    let l = lanes(data.shape, options.axis)?
+    let shape = axis_resized(data.shape, axis_index(options.axis, data.ndim())?, slices.len())
+    let how = options.aggregate
+    librosa.CArray.new(
+        move shape, sync_apply(data.data, l, slices, librosa.COMPLEX_ZERO, { v => sync_complex_lane(v, how)? })?
+    )
+}

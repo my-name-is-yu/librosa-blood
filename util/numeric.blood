@@ -1,0 +1,130 @@
+namespace librosa.util
+
+priv fn numeric_has_nan(xs: [f64]) -> bool {
+    for x in xs { if x.is_nan() { return true } }
+    false
+}
+
+/// The middle value, or the mean of the middle two. NaN for an empty slice or one holding NaN.
+pub fn median(xs: [f64]) -> f64 {
+    let n = xs.len()
+    if n == 0 || numeric_has_nan(xs) { return std.f64.NAN }
+    let s = xs.to_vec()
+    std.slice.sort_f64(mut s)
+    if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
+}
+
+/// The `q`-th percentile (`0 <= q <= 100`), interpolating linearly between ranks like
+/// `numpy.percentile`. NaN when `xs` holds NaN.
+pub fn percentile(xs: [f64], q: f64) -> f64 fails { librosa.Error } {
+    if !(q >= 0.0 && q <= 100.0) { fail util_bad("percentile $q is outside [0, 100]") }
+    if xs.is_empty() { fail util_bad("percentile of an empty array") }
+    if numeric_has_nan(xs) { return std.f64.NAN }
+    let s = xs.to_vec()
+    std.slice.sort_f64(mut s)
+    let rank = (s.len() - 1).to_f64() * (q / 100.0)
+    let k = rank.floor().to_u64()
+    if k + 1 >= s.len() { return s[s.len() - 1] }
+    let t = rank - rank.floor()
+    let (a, b) = (s[k], s[k + 1])
+    if t < 0.5 { a + (b - a) * t } else { b - (b - a) * (1.0 - t) }
+}
+
+/// The indices that sort `xs` ascending. Equal values keep their order and NaN goes last.
+pub fn argsort(xs: [f64]) -> Vec<u64> {
+    let idx: Vec<u64> = [i for i in 0..xs.len()]
+    idx.sort_by { a, b => xs[a].cmp(xs[b]) }
+    idx
+}
+
+/// The first index of the largest value, or of the first NaN.
+pub fn argmax(xs: [f64]) -> u64 fails { librosa.Error } {
+    if xs.is_empty() { fail util_bad("argmax of an empty array") }
+    let best: u64 = 0
+    for i in 0..xs.len() {
+        if xs[i].is_nan() { return i }
+        if xs[i] > xs[best] { best = i }
+    }
+    best
+}
+
+/// The first index of the smallest value, or of the first NaN.
+pub fn argmin(xs: [f64]) -> u64 fails { librosa.Error } {
+    if xs.is_empty() { fail util_bad("argmin of an empty array") }
+    let best: u64 = 0
+    for i in 0..xs.len() {
+        if xs[i].is_nan() { return i }
+        if xs[i] < xs[best] { best = i }
+    }
+    best
+}
+
+/// Running totals.
+pub fn cumsum(xs: [f64]) -> Vec<f64> {
+    let total = 0.0
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    for x in xs {
+        total += x
+        out.push(total)
+    }
+    out
+}
+
+/// Differences between neighbours; one element shorter than `xs`.
+pub fn diff(xs: [f64]) -> Vec<f64> {
+    if xs.is_empty() { return [] }
+    [xs[i + 1] - xs[i] for i in 0..xs.len() - 1]
+}
+
+/// `num` evenly spaced values from `start` to `stop`, which is left out when `endpoint` is false.
+pub fn linspace(start: f64, stop: f64, num: u64, endpoint: bool = true) -> Vec<f64> {
+    if num == 0 { return [] }
+    let gaps = if endpoint { num - 1 } else { num }
+    if gaps == 0 { return [start] }
+    let step = (stop - start) / gaps.to_f64()
+    let out = [i.to_f64() * step + start for i in 0..num]
+    if endpoint { out[num - 1] = stop }
+    out
+}
+
+/// `base` raised to `num` evenly spaced powers from `start` to `stop` inclusive.
+pub fn logspace(start: f64, stop: f64, num: u64, base: f64 = 10.0) -> Vec<f64> {
+    [base.pow(x) for x in linspace(start, stop, num)]
+}
+
+/// How many of `xs` fall in each bin `[edges[k], edges[k + 1])`; the last bin includes its right
+/// edge. Values outside every bin, and NaN, are not counted. `edges` must not decrease.
+pub fn histogram(xs: [f64], edges: [f64]) -> Vec<u64> fails { librosa.Error } {
+    if edges.len() < 2 { fail util_bad("histogram needs at least two bin edges") }
+    for k in 1..edges.len() {
+        if !(edges[k - 1] <= edges[k]) { fail util_bad("histogram edges must increase monotonically") }
+    }
+    let bins = edges.len() - 1
+    let out = Vec.filled<u64>(bins, 0)
+    for x in xs {
+        if !(x >= edges[0] && x <= edges[bins]) { continue }
+        let above = std.slice.partition_point(edges, { e => e <= x })
+        // Every value equal to the last edge belongs to the last bin.
+        out[if x == edges[bins] { bins - 1 } else { above - 1 }] += 1
+    }
+    out
+}
+
+/// Counts in `bins` equal bins spanning the data, and the bin edges.
+pub fn histogram_uniform(xs: [f64], bins: u64) -> (Vec<u64>, Vec<f64>) fails { librosa.Error } {
+    if bins == 0 { fail util_bad("histogram needs at least one bin") }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    if !xs.is_empty() {
+        lo = xs[argmin(xs)?]
+        hi = xs[argmax(xs)?]
+    }
+    if !(lo.is_finite() && hi.is_finite()) { fail util_bad("histogram range [$lo, $hi] is not finite") }
+    if lo == hi {
+        lo -= 0.5
+        hi += 0.5
+    }
+    let edges = linspace(lo, hi, bins + 1)
+    let counts = histogram(xs, edges)?
+    (move counts, move edges)
+}

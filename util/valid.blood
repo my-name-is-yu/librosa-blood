@@ -1,0 +1,61 @@
+namespace librosa.util
+
+/// Fails unless `y` has at least one axis and every sample is finite.
+pub fn valid_audio(y: librosa.Array) fails { librosa.Error } {
+    if y.ndim() == 0 { fail util_bad("Audio data must be at least one-dimensional") }
+    for v in y.data { if !v.is_finite() { fail util_bad("Audio buffer is not finite everywhere") } }
+}
+
+/// How `valid_int` rounds.
+@derive(Copy, Eq, Show)
+pub enum IntCast { Floor, Ceil, Round, Trunc }
+
+/// `x` rounded to an integer. `IntCast.Round` sends halves to the even neighbour, like `numpy.round`.
+pub fn valid_int(x: f64, cast: IntCast = .Floor) -> i64 fails { librosa.Error } {
+    if !x.is_finite() { fail util_bad("cannot convert $x to an integer") }
+    let whole = match cast {
+        .Floor => x.floor()
+        .Ceil => x.ceil()
+        .Round => x.round_ties_even()
+        .Trunc => x.trunc()
+    }
+    if !(whole.abs() < 9.2e18) { fail util_bad("$x is too large for an integer") }
+    whole.to_i64()
+}
+
+/// Fails unless `intervals` has shape `(n, 2)` and no interval ends before it starts.
+pub fn valid_intervals(intervals: librosa.Array) fails { librosa.Error } {
+    if intervals.ndim() != 2 || intervals.cols() != 2 { fail util_bad("intervals must have shape (n, 2)") }
+    for i in 0..intervals.rows() {
+        if intervals.at(i, 0) > intervals.at(i, 1) {
+            fail util_bad("interval $i must have a non-negative duration")
+        }
+    }
+}
+
+@derive(Copy)
+pub struct AlignOptions {
+    /// `.None` means the original rate.
+    pub target_sr: Option<f64> = .None,
+    /// Fail, rather than return `.None`, when the count is not a whole number.
+    pub error: bool = false,
+}
+
+/// The number of samples that `n_samples` at `orig_sr` become at `target_sr`, if that is a whole number.
+pub fn align_samples(
+    n_samples: u64, orig_sr: f64, options: AlignOptions = .{}
+) -> Option<u64> fails { librosa.Error } {
+    if n_samples == 0 { fail util_bad("n_samples=0 must be a positive integer") }
+    if !(orig_sr.is_finite() && orig_sr > 0.0) { fail util_bad("orig_sr=$orig_sr must be a positive number") }
+    let .Some(target) = options.target_sr else { return .Some(n_samples) }
+    if !(target.is_finite() && target > 0.0) { fail util_bad("target_sr=$target must be a positive number") }
+    if target == orig_sr { return .Some(n_samples) }
+    let exact = n_samples.to_f64() * target / orig_sr
+    let whole = exact.round_ties_even()
+    if !(whole < 1.8e19) { fail util_bad("$n_samples samples at $orig_sr Hz are too many to count at $target Hz") }
+    if whole >= 1.0 && (exact - whole).abs() <= 1e-5 + 1e-7 * whole { return .Some(whole.to_u64()) }
+    if options.error {
+        fail util_bad("Sample count of $n_samples at $orig_sr Hz results in a fractional sample count ($exact) at $target Hz")
+    }
+    .None
+}

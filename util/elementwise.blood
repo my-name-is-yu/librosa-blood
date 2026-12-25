@@ -1,0 +1,150 @@
+namespace librosa.util
+
+/// Little-endian signed integer samples of `n_bytes` (1, 2, 4 or 8) each, scaled to `[-1, 1)`.
+pub fn buf_to_float(x: [u8], n_bytes: u64 = 2) -> Vec<f64> fails { librosa.Error } {
+    if n_bytes != 1 && n_bytes != 2 && n_bytes != 4 && n_bytes != 8 {
+        fail util_bad("n_bytes=$n_bytes must be 1, 2, 4 or 8")
+    }
+    if x.len() % n_bytes != 0 { fail util_bad("buffer size ${x.len()} is not a multiple of $n_bytes") }
+    let shift = 64 - 8 * n_bytes
+    let scale = 1.0 / (1u64 << (8 * n_bytes - 1)).to_f64()
+    let out: Vec<f64> = Vec.with_capacity(x.len() / n_bytes)
+    for i in 0..x.len() / n_bytes {
+        let word: u64 = 0
+        for k in 0..n_bytes { word |= x[i * n_bytes + k].to_u64() << (8 * k) }
+        out.push(((word << shift).to_i64() >> shift.to_i64()).to_f64() * scale)
+    }
+    out
+}
+
+@derive(Copy)
+pub struct SoftmaskOptions {
+    /// Exponent of the mask; infinity gives a hard 0/1 mask.
+    pub power: f64 = 1.0,
+    /// Where both inputs are negligible, give 0.5 instead of 0. Has no effect on a hard mask.
+    pub split_zeros: bool = false,
+}
+
+/// `x^power / (x^power + x_ref^power)`, computed without overflow.
+pub fn softmask(
+    x: librosa.Array, x_ref: librosa.Array, options: SoftmaskOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    if x.shape != x_ref.shape { fail util_bad("X and X_ref must have the same shape") }
+    for v in x.data { if v < 0.0 { fail util_bad("X and X_ref must be non-negative") } }
+    for v in x_ref.data { if v < 0.0 { fail util_bad("X and X_ref must be non-negative") } }
+    if !(options.power > 0.0) { fail util_bad("power must be strictly positive") }
+    let out = librosa.Array.zeros(x.shape.clone())
+    for i in 0..x.len() {
+        let (a, b) = (x.data[i], x_ref.data[i])
+        out.data[i] = if options.power.is_infinite() {
+            if a > b { 1.0 } else { 0.0 }
+        } else {
+            let z = if a.is_nan() || a > b { a } else { b }
+            if z < tiny() {
+                if options.split_zeros { 0.5 } else { 0.0 }
+            } else {
+                let p = (a / z).pow(options.power)
+                p / (p + (b / z).pow(options.power))
+            }
+        }
+    }
+    out
+}
+
+/// Overwrites every element of a 2-D array outside a Sakoe-Chiba band around the diagonal. The
+/// band's half-width is `radius` times the smaller side.
+pub fn fill_off_diagonal(mut x: librosa.Array, radius: f64, value: f64 = 0.0) fails { librosa.Error } {
+    if x.ndim() != 2 { fail util_bad("fill_off_diagonal needs a 2D array, not ${x.ndim()}D") }
+    if !radius.is_finite() { fail util_bad("radius=$radius must be finite") }
+    let rows = x.rows().to_i64()
+    let cols = x.cols().to_i64()
+    // A band wider than the array has the same effect as one that just covers it.
+    let limit = (rows + cols).to_f64()
+    let r = (radius * std.num.min(rows, cols).to_f64()).round_ties_even().max(0.0 - limit).min(limit).to_i64()
+    let above = if rows < cols { r + cols - rows } else { r }
+    let below = if rows < cols { r } else { r + rows - cols }
+    for i in 0..rows {
+        for j in 0..cols {
+            if j - i >= above || i - j >= below { x.set(i.to_u64(), j.to_u64(), value) }
+        }
+    }
+}
+
+/// Central differences along `axis`, treating the axis as periodic. NumPy's `edge_order` never
+/// changes this result, so there is no such option.
+pub fn cyclic_gradient(data: librosa.Array, axis: i64 = -1) -> librosa.Array fails { librosa.Error } {
+    map_axis(data, axis, { v =>
+        let n = v.len()
+        [(v[(k + 1) % n] - v[(k + n - 1) % n]) / 2.0 for k in 0..n]
+    })?
+}
+
+priv fn unique_count(xs: [f64]) -> u64 {
+    if xs.is_empty() { return 0 }
+    let s = xs.to_vec()
+    std.slice.sort_f64(mut s)
+    let count: u64 = 1
+    for i in 1..s.len() { if s[i] != s[i - 1] { count += 1 } }
+    count
+}
+
+/// The number of distinct values in each lane along `axis`, which is dropped.
+pub fn count_unique(data: librosa.Array, axis: i64 = -1) -> librosa.Array fails { librosa.Error } {
+    reduce_axis(data, axis, { v => unique_count(v).to_f64() })?
+}
+
+/// 1 for each lane along `axis` whose values are all distinct, else 0.
+pub fn is_unique(data: librosa.Array, axis: i64 = -1) -> librosa.Array fails { librosa.Error } {
+    reduce_axis(data, axis, { v => if unique_count(v) == v.len() { 1.0 } else { 0.0 } })?
+}
+
+/// Squared magnitudes.
+pub fn abs2(x: librosa.CArray) -> librosa.Array { x.abs2() }
+
+/// `mag * exp(i * angles)`. `mag` must broadcast to the shape of `angles`; it defaults to 1.
+pub fn phasor(
+    angles: librosa.Array, mag: Option<librosa.Array> = .None
+) -> librosa.CArray fails { librosa.Error } {
+    let out: Vec<librosa.Complex> = Vec.with_capacity(angles.len())
+    for a in angles.data {
+        let (s, c) = a.sin_cos()
+        out.push(librosa.Complex.new(c, s))
+    }
+    if mag is .Some(m) {
+        if broadcast_shape(angles.shape, m.shape) != .Some(angles.shape.clone()) {
+            fail util_bad("mag does not broadcast to the shape of angles")
+        }
+        let from = broadcast_indices(m.shape, angles.shape)
+        for i in 0..out.len() { out[i] = out[i].scale(m.data[from[i]]) }
+    }
+    librosa.CArray.new(angles.shape.clone(), move out)
+}
+
+/// `phasor` for complex `mag`.
+pub fn phasor_complex(angles: librosa.Array, mag: librosa.CArray) -> librosa.CArray fails { librosa.Error } {
+    let out = phasor(angles)?
+    if broadcast_shape(angles.shape, mag.shape) != .Some(angles.shape.clone()) {
+        fail util_bad("mag does not broadcast to the shape of angles")
+    }
+    let from = broadcast_indices(mag.shape, angles.shape)
+    for i in 0..out.len() { out.data[i] = out.data[i].mul(mag.data[from[i]]) }
+    out
+}
+
+/// The slices of a 2-D array along `axis`, ordered by the index of their largest element, and the
+/// permutation applied. Ties keep their order.
+pub fn axis_sort(s: librosa.Array, axis: i64 = -1) -> (librosa.Array, Vec<u64>) fails { librosa.Error } {
+    axis_sort_by(s, axis, { v => argmax(v)?.to_f64() })?
+}
+
+/// `axis_sort` by any value computed from each slice.
+pub fn axis_sort_by(
+    s: librosa.Array, axis: i64, value: [f64] -> f64 from { value } fails E
+) -> (librosa.Array, Vec<u64>) fails { librosa.Error, E } {
+    if s.ndim() != 2 { fail util_bad("axis_sort is only defined for 2D arrays") }
+    let k = axis_index(axis, 2)?
+    let keys = reduce_axis(s, 1 - k.to_i64(), value)?
+    let order = argsort(keys.data)
+    let sorted = take(s, order, axis)?
+    (move sorted, move order)
+}

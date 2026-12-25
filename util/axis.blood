@@ -1,0 +1,130 @@
+namespace librosa.util
+
+priv fn util_bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// An array seen as `outer` blocks of `n` positions along one axis, each `inner` elements apart.
+/// Element `k` of lane `(o, i)` is at `(o * n + k) * inner + i`.
+@derive(Copy, Eq, Show)
+pub struct Lanes { pub outer: u64, pub n: u64, pub inner: u64 }
+
+/// `axis` as an index into the shape; negative values count from the end.
+pub fn axis_index(axis: i64, ndim: u64) -> u64 fails { librosa.Error } {
+    let d = ndim.to_i64()
+    if axis < 0 - d || axis >= d { fail util_bad("axis=$axis is out of range for ndim=$ndim") }
+    (if axis < 0 { axis + d } else { axis }).to_u64()
+}
+
+/// How the elements along `axis` lie in an array of `shape`.
+pub fn lanes(shape: [u64], axis: i64) -> Lanes fails { librosa.Error } {
+    let k = axis_index(axis, shape.len())?
+    Lanes { outer: librosa.shape_size(shape[..k]), n: shape[k], inner: librosa.shape_size(shape[k + 1..]) }
+}
+
+/// `shape` with the size of axis `k` replaced.
+priv fn axis_resized(shape: [u64], k: u64, n: u64) -> Vec<u64> {
+    let s = shape.to_vec()
+    s[k] = n
+    s
+}
+
+/// The index that `axis_select` replaces with its fill value.
+priv const AXIS_FILL: u64 = std.u64.MAX
+
+/// Positions `index` along the lanes, with `AXIS_FILL` standing for `fill`.
+priv fn axis_select<T: std.Copy>(data: [T], l: Lanes, index: [u64], fill: T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(l.outer * index.len() * l.inner)
+    for o in 0..l.outer {
+        for k in index {
+            if k == AXIS_FILL {
+                for _ in 0..l.inner { out.push(fill.clone()) }
+            } else {
+                let base = (o * l.n + k) * l.inner
+                for i in 0..l.inner { out.push(data[base + i].clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// The positions `indices` along `axis`, in the order given.
+pub fn take(a: librosa.Array, indices: [u64], axis: i64 = -1) -> librosa.Array fails { librosa.Error } {
+    let l = lanes(a.shape, axis)?
+    for k in indices {
+        if k >= l.n { fail util_bad("index $k is out of range for an axis of size ${l.n}") }
+    }
+    let shape = axis_resized(a.shape, axis_index(axis, a.ndim())?, indices.len())
+    librosa.Array.new(move shape, axis_select(a.data, l, indices, 0.0))
+}
+
+/// Applies `f` to every one-dimensional lane along `axis` and drops that axis.
+pub fn reduce_axis(
+    a: librosa.Array, axis: i64, f: [f64] -> f64 from { f } fails E
+) -> librosa.Array fails { librosa.Error, E } {
+    let l = lanes(a.shape, axis)?
+    let k = axis_index(axis, a.ndim())?
+    let shape: Vec<u64> = [a.shape[d] for d in 0..a.ndim() if d != k]
+    let out = Vec.filled<f64>(l.outer * l.inner, 0.0)
+    let lane = Vec.filled<f64>(l.n, 0.0)
+    let xs = a.data.view_of()
+    for o in 0..l.outer {
+        for i in 0..l.inner {
+            for j in 0..l.n { lane[j] = xs[(o * l.n + j) * l.inner + i] }
+            out[o * l.inner + i] = f(lane)?
+        }
+    }
+    librosa.Array.new(move shape, move out)
+}
+
+/// Applies `f` to every one-dimensional lane along `axis`. Every result must have the same length,
+/// which becomes the size of the axis.
+pub fn map_axis(
+    a: librosa.Array, axis: i64, f: [f64] -> Vec<f64> from { f } fails E
+) -> librosa.Array fails { librosa.Error, E } {
+    let l = lanes(a.shape, axis)?
+    let k = axis_index(axis, a.ndim())?
+    let out: Vec<f64> = []
+    let m: u64 = 0
+    let lane = Vec.filled<f64>(l.n, 0.0)
+    let xs = a.data.view_of()
+    for o in 0..l.outer {
+        for i in 0..l.inner {
+            for j in 0..l.n { lane[j] = xs[(o * l.n + j) * l.inner + i] }
+            let r = f(lane)?
+            if o == 0 && i == 0 {
+                m = r.len()
+                out = Vec.filled<f64>(l.outer * m * l.inner, 0.0)
+            }
+            if r.len() != m { fail util_bad("lanes gave results of different lengths") }
+            for j in 0..m { out[(o * m + j) * l.inner + i] = r[j] }
+        }
+    }
+    librosa.Array.new(axis_resized(a.shape, k, m), move out)
+}
+
+/// The shape that `a` and `b` broadcast to, if there is one.
+priv fn broadcast_shape(a: [u64], b: [u64]) -> Option<Vec<u64>> {
+    let d = std.num.max(a.len(), b.len())
+    let out: Vec<u64> = Vec.with_capacity(d)
+    for k in 0..d {
+        let x: u64 = if k + a.len() < d { 1 } else { a[k + a.len() - d] }
+        let y: u64 = if k + b.len() < d { 1 } else { b[k + b.len() - d] }
+        if x != y && x != 1 && y != 1 { return .None }
+        out.push(if x == 1 { y } else { x })
+    }
+    .Some(move out)
+}
+
+/// For every element of an array of shape `to`, the index of the element of `from` it repeats.
+priv fn broadcast_indices(from: [u64], to: [u64]) -> Vec<u64> {
+    let index: Vec<u64> = [0]
+    let skip = to.len() - from.len()
+    for k in 0..to.len() {
+        let n: u64 = if k < skip { 1 } else { from[k - skip] }
+        let next: Vec<u64> = Vec.with_capacity(index.len() * to[k])
+        for base in index {
+            for j in 0..to[k] { next.push(base * n + (if n == 1 { 0 } else { j })) }
+        }
+        index = move next
+    }
+    index
+}

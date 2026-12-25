@@ -1,0 +1,171 @@
+namespace librosa.util
+
+priv fn peaks_local(x: librosa.Array, axis: i64, beats: (f64, f64) -> bool) -> librosa.Array fails { librosa.Error } {
+    let l = lanes(x.shape, axis)?
+    if l.n < 2 { fail util_bad("an axis of size ${l.n} has no local extrema") }
+    let out = librosa.Array.zeros(x.shape.clone())
+    let xs = x.data.view_of()
+    for o in 0..l.outer {
+        for k in 1..l.n {
+            for i in 0..l.inner {
+                let at = (o * l.n + k) * l.inner + i
+                let v = xs[at]
+                if beats(v, xs[at - l.inner]) && (k + 1 == l.n || beats(v, xs[at + l.inner]) || v == xs[at + l.inner]) {
+                    out.data[at] = 1.0
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 1 where `x[i-1] < x[i] >= x[i+1]` along `axis`, 0 elsewhere. The first position never
+/// counts; the last one counts when it exceeds its predecessor.
+pub fn localmax(x: librosa.Array, axis: i64 = 0) -> librosa.Array fails { librosa.Error } {
+    peaks_local(x, axis, { a, b => a > b })?
+}
+
+/// 1 where `x[i-1] > x[i] <= x[i+1]` along `axis`, 0 elsewhere, with the edges as in `localmax`.
+pub fn localmin(x: librosa.Array, axis: i64 = 0) -> librosa.Array fails { librosa.Error } {
+    peaks_local(x, axis, { a, b => a < b })?
+}
+
+/// How `peak_pick` chooses among candidate peaks.
+@derive(Copy, Eq, Show)
+pub enum PeakMethod {
+    /// Takes every candidate that is not too close to the previous pick.
+    Greedy
+    /// Picks as many peaks as possible.
+    DpCount
+    /// Picks the set of peaks with the largest total value.
+    DpValue
+}
+
+/// Fractional window sizes are rounded up.
+@derive(Copy)
+pub struct PeakPickOptions {
+    /// Samples before `n` over which `x[n]` must be the maximum.
+    pub pre_max: f64,
+    /// Samples from `n` on (exclusive end) over which `x[n]` must be the maximum.
+    pub post_max: f64,
+    pub pre_avg: f64,
+    pub post_avg: f64,
+    /// How far `x[n]` must be above the mean of its averaging window.
+    pub delta: f64,
+    /// Samples to skip after each pick.
+    pub wait: f64,
+    pub method: PeakMethod = .Greedy,
+}
+
+@derive(Copy)
+priv struct PeakWindow {
+    priv pre_max: u64,
+    priv post_max: u64,
+    priv pre_avg: u64,
+    priv post_avg: u64,
+    priv delta: f64,
+    priv wait: u64,
+}
+
+priv fn peak_window(o: PeakPickOptions, n: u64) -> PeakWindow fails { librosa.Error } {
+    if !(o.pre_max >= 0.0) { fail util_bad("pre_max must be non-negative") }
+    if !(o.pre_avg >= 0.0) { fail util_bad("pre_avg must be non-negative") }
+    if !(o.delta >= 0.0) { fail util_bad("delta must be non-negative") }
+    if !(o.wait >= 0.0) { fail util_bad("wait must be non-negative") }
+    if !(o.post_max > 0.0) { fail util_bad("post_max must be positive") }
+    if !(o.post_avg > 0.0) { fail util_bad("post_avg must be positive") }
+    // No window needs to be longer than the signal.
+    PeakWindow {
+        pre_max: std.num.min(o.pre_max.ceil().to_u64(), n),
+        post_max: std.num.min(o.post_max.ceil().to_u64(), n),
+        pre_avg: std.num.min(o.pre_avg.ceil().to_u64(), n),
+        post_avg: std.num.min(o.post_avg.ceil().to_u64(), n),
+        delta: o.delta,
+        wait: std.num.min(o.wait.ceil().to_u64(), n),
+    }
+}
+
+/// `x` around position `n`, cut off at the ends.
+priv fn peak_slice(x: [f64], n: u64, before: u64, after: u64) -> [f64] {
+    x[(if n > before { n - before } else { 0 })..std.num.min(n + after, x.len())]
+}
+
+/// The largest value; NaN as soon as one is seen.
+priv fn peak_max(xs: [f64]) -> f64 {
+    let m = 0.0 - std.f64.INFINITY
+    for v in xs {
+        if v.is_nan() { return v }
+        if v > m { m = v }
+    }
+    m
+}
+
+priv fn peak_mean(xs: [f64]) -> f64 {
+    let sum = 0.0
+    for v in xs { sum += v }
+    sum / xs.len().to_f64()
+}
+
+priv fn peaks_greedy(x: [f64], w: PeakWindow, mut picked: [bool]) {
+    let n: u64 = 0
+    while n < x.len() {
+        let hit = x[n] == peak_max(peak_slice(x, n, w.pre_max, w.post_max))
+            && x[n] >= peak_mean(peak_slice(x, n, w.pre_avg, w.post_avg)) + w.delta
+        picked[n] = hit
+        n += if hit { w.wait + 1 } else { 1 }
+    }
+}
+
+priv fn peaks_dp(x: [f64], w: PeakWindow, count: bool, mut picked: [bool]) {
+    let len = x.len()
+    let values = Vec.filled<f64>(len + 1, 0.0)
+    let next = Vec.filled<u64>(len + 1, len)
+    let taken = Vec.filled<bool>(len + 1, false)
+    let total = cumsum(x)
+    for back in 0..len {
+        let n = len - 1 - back
+        values[n] = values[n + 1]
+        next[n] = n + 1
+        if x[n] < peak_max(peak_slice(x, n, w.pre_max, w.post_max)) { continue }
+        let from: u64 = if n > w.pre_avg { n - w.pre_avg } else { 0 }
+        let to = std.num.min(n + w.post_avg, len)
+        let sum = if from == 0 { total[to - 1] } else { total[to - 1] - total[from - 1] }
+        let mean = sum / (to - from).to_f64()
+        let gain = if count { 1.0 } else { x[n] }
+        let after = std.num.min(len, n + w.wait + 1)
+        if x[n] >= mean + w.delta && values[after] + gain > values[n + 1] {
+            values[n] = values[after] + gain
+            next[n] = after
+            taken[n] = true
+        }
+    }
+    let n: u64 = 0
+    while n < len {
+        picked[n] = taken[n]
+        n = next[n]
+    }
+}
+
+priv fn peaks_of(x: [f64], w: PeakWindow, method: PeakMethod) -> Vec<bool> {
+    let picked = Vec.filled<bool>(x.len(), false)
+    match method {
+        .Greedy => peaks_greedy(x, w, mut picked)
+        .DpCount => peaks_dp(x, w, true, mut picked)
+        .DpValue => peaks_dp(x, w, false, mut picked)
+    }
+    picked
+}
+
+/// The positions of the peaks of a one-dimensional signal, ascending (Python's `sparse=True`).
+pub fn peak_pick(x: [f64], options: PeakPickOptions) -> Vec<u64> fails { librosa.Error } {
+    let picked = peaks_of(x, peak_window(options, x.len())?, options.method)
+    [i for i in 0..x.len() if picked[i]]
+}
+
+/// 1 at every peak along `axis` and 0 elsewhere (Python's `sparse=False`).
+pub fn peak_pick_dense(
+    x: librosa.Array, options: PeakPickOptions, axis: i64 = -1
+) -> librosa.Array fails { librosa.Error } {
+    let w = peak_window(options, lanes(x.shape, axis)?.n)?
+    map_axis(x, axis, { v => [if p { 1.0 } else { 0.0 } for p in peaks_of(v, w, options.method)] })?
+}

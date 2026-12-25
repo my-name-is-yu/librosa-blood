@@ -1,0 +1,137 @@
+namespace librosa.linalg
+
+/// Solves `argmin |a @ x - b|` over `x >= 0` for one right-hand side with the Lawson-Hanson active
+/// set method, like `scipy.optimize.nnls`. Returns `x` and the residual norm. `maxiter` defaults to
+/// three times the number of columns; exceeding it fails.
+pub fn nnls(a: librosa.Array, b: [f64], maxiter: Option<u64> = .None) -> (Vec<f64>, f64) fails { librosa.Error } {
+    let (m, n) = dims2(a, "a")?
+    if b.len() != m { fail bad("a has $m rows but b has ${b.len()} elements") }
+    if !all_finite(a.data) || !all_finite(b) { fail bad("a and b must be finite") }
+    if n == 0 { return ([], norm(b)) }
+    // Row `j` of `w` is column `j` of `a`, so column updates work on contiguous memory.
+    let w = a.transpose().data
+    let rhs = b.to_vec()
+    let x = Vec.filled<f64>(n, 0.0)
+    let grad = Vec.filled<f64>(n, 0.0)
+    // `order[..used]` is the passive set in factorisation order; the rest is held at zero.
+    let order: Vec<u64> = [j for j in 0..n]
+    let used: u64 = 0
+    let limit = maxiter ?? 3 * n
+    let iter: u64 = 0
+    while used < n && used < m {
+        for r in used..n {
+            let j = order[r]
+            grad[j] = dot(w.view_of()[j * m + used..(j + 1) * m], rhs.view_of()[used..])
+        }
+        let .Some(at) = enter_column(mut w, mut rhs, mut grad, order, used, m) else { break }
+        let j = order[at]
+        order[at] = order[used]
+        order[used] = j
+        used += 1
+        let z = passive_solution(w, rhs, order, used, m)
+        loop {
+            iter += 1
+            if iter > limit { fail bad("maximum number of iterations reached") }
+            let alpha: f64 = 2.0
+            let leave: u64 = 0
+            for i in 0..used {
+                if z[i] <= 0.0 {
+                    let xi = x[order[i]]
+                    let t = xi / (xi - z[i])
+                    if alpha > t {
+                        alpha = t
+                        leave = i
+                    }
+                }
+            }
+            if alpha == 2.0 { break }
+            for i in 0..used { x[order[i]] += alpha * (z[i] - x[order[i]]) }
+            loop (out: u64 = leave) {
+                x[order[out]] = 0.0
+                leave_column(mut w, mut rhs, mut order, out, used, n, m)
+                used -= 1
+                // Rounding can leave further passive variables at or below zero.
+                let more: Option<u64> = .None
+                for i in 0..used { if more.is_none() && x[order[i]] <= 0.0 { more = .Some(i) } }
+                let .Some(i) = more else { break }
+                continue(i)
+            }
+            z = passive_solution(w, rhs, order, used, m)
+        }
+        for i in 0..used { x[order[i]] = z[i] }
+    }
+    (move x, norm(rhs.view_of()[used..]))
+}
+
+/// Picks the column with the largest positive gradient that is independent of the passive set and
+/// would enter with a positive value, and reflects it, the later columns and `rhs`.
+/// Returns its position in `order`.
+priv fn enter_column(mut w: Vec<f64>, mut rhs: Vec<f64>, mut grad: Vec<f64>, order: [u64], used: u64, m: u64) -> Option<u64> {
+    loop {
+        let best: Option<u64> = .None
+        let most: f64 = 0.0
+        for r in used..order.len() {
+            if grad[order[r]] > most {
+                most = grad[order[r]]
+                best = .Some(r)
+            }
+        }
+        let .Some(at) = best else { return .None }
+        let j = order[at]
+        let v = w.view_of()[j * m + used..(j + 1) * m].to_vec()
+        let tau = householder(mut v)
+        let beta = v[0]
+        v[0] = 1.0
+        let above = norm(w.view_of()[j * m..j * m + used])
+        if above + beta.abs() * 0.01 != above {
+            let trial = rhs.view_of()[used..].to_vec()
+            reflect(tau, v, mut trial)
+            if trial[0] / beta > 0.0 {
+                for i in used..m {
+                    rhs[i] = trial[i - used]
+                    w[j * m + i] = if i == used { beta } else { 0.0 }
+                }
+                for r in used..order.len() {
+                    let c = order[r]
+                    if c != j { reflect(tau, v, mut w.items.slice_mut(c * m + used, (c + 1) * m)) }
+                }
+                return .Some(at)
+            }
+        }
+        grad[j] = 0.0
+    }
+}
+
+/// Moves the passive column at position `out` to the zero set and restores the triangular form.
+priv fn leave_column(mut w: Vec<f64>, mut rhs: Vec<f64>, mut order: Vec<u64>, out: u64, used: u64, n: u64, m: u64) {
+    let gone = order[out]
+    for i in out + 1..used {
+        let j = order[i]
+        order[i - 1] = j
+        let (p, q) = (w[j * m + i - 1], w[j * m + i])
+        let r = p.hypot(q)
+        let (c, s) = if r == 0.0 { (1.0f64, 0.0f64) } else { (p / r, q / r) }
+        for l in 0..n {
+            let (u, v) = (w[l * m + i - 1], w[l * m + i])
+            w[l * m + i - 1] = c * u + s * v
+            w[l * m + i] = c * v - s * u
+        }
+        w[j * m + i] = 0.0
+        let (u, v) = (rhs[i - 1], rhs[i])
+        rhs[i - 1] = c * u + s * v
+        rhs[i] = c * v - s * u
+    }
+    order[used - 1] = gone
+}
+
+/// Unconstrained solution on the passive set, in factorisation order.
+priv fn passive_solution(w: [f64], rhs: [f64], order: [u64], used: u64, m: u64) -> Vec<f64> {
+    let z = rhs[0..used].to_vec()
+    for step in 0..used {
+        let i = used - 1 - step
+        let col = w[order[i] * m..order[i] * m + used]
+        z[i] /= col[i]
+        axpy(0.0 - z[i], col[0..i], mut z.items.slice_mut(0, i))
+    }
+    z
+}
