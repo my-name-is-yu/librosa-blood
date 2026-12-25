@@ -1,0 +1,148 @@
+/// The parts of SciPy's `signal`, `fft` and `ndimage` that librosa relies on.
+namespace librosa.signal
+
+/// How a filter sees samples beyond the ends of its input.
+@derive(Copy, Eq, Show)
+pub enum Boundary {
+    /// `d c b a | a b c d | d c b a`
+    Reflect
+    /// `d c b | a b c d | c b a`
+    Mirror
+    /// `a a a | a b c d | d d d`
+    Nearest
+    /// `b c d | a b c d | a b c`
+    Wrap
+    /// A fixed fill value.
+    Constant
+}
+
+/// The mode with SciPy's name for it.
+pub fn Boundary.parse(name: str) -> Boundary fails { librosa.Error } {
+    if name == "reflect" || name == "grid-mirror" { return .Reflect }
+    if name == "mirror" { return .Mirror }
+    if name == "nearest" { return .Nearest }
+    if name == "wrap" || name == "grid-wrap" { return .Wrap }
+    if name == "constant" || name == "grid-constant" { return .Constant }
+    fail bad_parameter("mode=$name is not a boundary mode")
+}
+
+priv fn bad_parameter(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+
+/// The position in `0..n` that supplies sample `i`, or `.None` for the fill value.
+priv fn boundary_index(mode: Boundary, i: i64, n: u64) -> Option<u64> {
+    let len = n.to_i64()
+    if i >= 0 && i < len { return .Some(i.to_u64()) }
+    match mode {
+        .Reflect => {
+            let m = i.rem_floor(2 * len)
+            .Some((if m < len { m } else { 2 * len - 1 - m }).to_u64())
+        }
+        .Mirror => {
+            if len == 1 { return .Some(0) }
+            let m = i.rem_floor(2 * len - 2)
+            .Some((if m < len { m } else { 2 * len - 2 - m }).to_u64())
+        }
+        .Nearest => .Some(if i < 0 { 0 } else { n - 1 })
+        .Wrap => .Some(i.rem_floor(len).to_u64())
+        .Constant => .None
+    }
+}
+
+/// `x` with `before` and `after` extra samples, written over `out`.
+priv fn extend_line(x: [f64], before: u64, mode: Boundary, cval: f64, mut out: [f64]) {
+    let n = x.len()
+    for k in 0..before {
+        out[k] = if boundary_index(mode, k.to_i64() - before.to_i64(), n) is .Some(j) { x[j] } else { cval }
+    }
+    for k in 0..n { out[before + k] = x[k] }
+    for k in before + n..out.len() {
+        out[k] = if boundary_index(mode, (k - before).to_i64(), n) is .Some(j) { x[j] } else { cval }
+    }
+}
+
+/// Resolves a NumPy axis number, where negative numbers count from the end.
+priv fn resolve_axis(x: librosa.Array, axis: i64) -> u64 fails { librosa.Error } {
+    let d = x.shape.len().to_i64()
+    let a = if axis < 0 { axis + d } else { axis }
+    if a < 0 || a >= d { fail bad_parameter("axis=$axis is out of bounds for an array of $d dimensions") }
+    a.to_u64()
+}
+
+/// Calls `f(line, out)` for every line of `x` along `axis`, where `out` holds `n_out` samples
+/// that become the matching line of the result.
+pub fn along(x: librosa.Array, axis: i64, n_out: u64, f: ([f64], mut [f64]) -> () from {}) -> librosa.Array fails { librosa.Error } {
+    let ax = resolve_axis(x, axis)?
+    let n = x.shape[ax]
+    let inner = librosa.shape_size(x.shape.view_of()[ax + 1..])
+    let outer = librosa.shape_size(x.shape.view_of()[..ax])
+    let shape = x.shape.clone()
+    shape[ax] = n_out
+    let out = Vec.filled<f64>(outer * inner * n_out, 0.0)
+    let src = x.data.view_of()
+    if inner == 1 {
+        for r in 0..outer { f(src[r * n..(r + 1) * n], mut out.slice_mut(r * n_out, (r + 1) * n_out)) }
+        return librosa.Array.new(move shape, move out)
+    }
+    let line = Vec.filled<f64>(n, 0.0)
+    let res = Vec.filled<f64>(n_out, 0.0)
+    for r in 0..outer {
+        let from = r * n * inner
+        let to = r * n_out * inner
+        for c in 0..inner {
+            for i in 0..n { line[i] = src[from + i * inner + c] }
+            for i in 0..n_out { res[i] = 0.0 }
+            f(line, mut res)
+            for i in 0..n_out { out[to + i * inner + c] = res[i] }
+        }
+    }
+    librosa.Array.new(move shape, move out)
+}
+
+/// Lines along the last axis, or a failure when there is nothing to filter.
+priv fn require_samples(x: librosa.Array) fails { librosa.Error } {
+    if x.shape.is_empty() || x.data.is_empty() { fail bad_parameter("the input has no samples") }
+}
+
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let n = a.len()
+    let wide = n / 8 * 8
+    let s = std.simd.f64x4.splat(0.0)
+    let t = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i < wide {
+        s = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), s)
+        t = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 4), std.simd.f64x4.load_slice(b, i + 4), t)
+        i += 8
+    }
+    let acc = std.simd.f64x4.reduce_add(s + t)
+    for k in wide..n { acc += a[k] * b[k] }
+    acc
+}
+
+/// `sin(pi x) / (pi x)`.
+priv fn sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let p = std.f64.PI * x
+    p.sin() / p
+}
+/// Inverse hyperbolic cosine for `x >= 1`.
+priv fn acosh(x: f64) -> f64 {
+    let t = x - 1.0
+    (t + (2.0 * t + t * t).sqrt()).log1p()
+}
+priv fn asinh(x: f64) -> f64 {
+    let a = x.abs()
+    (a + a * a / (1.0 + (1.0 + a * a).sqrt())).log1p().copysign(x)
+}
+/// The Bessel function `I0(2 sqrt(q))`, summed from its power series.
+priv fn bessel_i0_of(q: f64) -> f64 {
+    let term: f64 = 1.0
+    let sum: f64 = 1.0
+    let k: f64 = 1.0
+    while term.abs() > 1e-18 * sum.abs() && k < 2000.0 {
+        term *= q / (k * k)
+        sum += term
+        k += 1.0
+    }
+    sum
+}

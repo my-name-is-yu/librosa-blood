@@ -1,0 +1,123 @@
+namespace librosa.signal
+
+/// What a Savitzky-Golay filter does near the ends of its input.
+@derive(Copy, Eq, Show)
+pub enum SavgolMode {
+    /// Evaluates the polynomial fitted to the first and last full windows.
+    Interp
+    Mirror
+    Constant
+    Nearest
+    Wrap
+}
+
+@derive(Copy)
+pub struct SavgolOptions {
+    /// The order of the derivative to compute.
+    pub deriv: u64 = 0
+    /// The sample spacing, which scales derivatives.
+    pub delta: f64 = 1.0
+    pub axis: i64 = -1
+    pub mode: SavgolMode = .Interp
+    /// The value outside the input when `mode` is `Constant`.
+    pub cval: f64 = 0.0
+}
+
+/// Weights that turn `window` samples into the derivative at position `at` of the polynomial
+/// of degree `polyorder` that fits them best.
+priv fn savgol_weights(window: u64, polyorder: u64, deriv: u64, delta: f64, at: f64) -> Vec<f64> {
+    let w = Vec.filled<f64>(window, 0.0)
+    if deriv > polyorder { return w }
+    // Positions are mapped to [-1, 1] to keep the monomials well scaled.
+    let mid = (window - 1).to_f64() / 2.0
+    let unit = mid.max(0.5)
+    let terms = polyorder + 1
+    // Gram-Schmidt: the rows of `q` are orthonormal and `r` restores the monomials.
+    let q = Vec.filled<f64>(terms * window, 0.0)
+    let r = Vec.filled<f64>(terms * terms, 0.0)
+    for j in 0..terms {
+        for i in 0..window { q[j * window + i] = pow_int((i.to_f64() - mid) / unit, j) }
+        for _ in 0..2 {
+            for k in 0..j {
+                let c: f64 = 0.0
+                for i in 0..window { c += q[k * window + i] * q[j * window + i] }
+                for i in 0..window { q[j * window + i] -= c * q[k * window + i] }
+                r[k * terms + j] += c
+            }
+        }
+        let norm: f64 = 0.0
+        for i in 0..window { norm += q[j * window + i] * q[j * window + i] }
+        norm = norm.sqrt()
+        r[j * terms + j] = norm
+        for i in 0..window { q[j * window + i] /= norm }
+    }
+    // Forward substitution in `r' u = d`, where `d` holds the derivatives of the monomials.
+    let t = (at - mid) / unit
+    let u = Vec.filled<f64>(terms, 0.0)
+    for j in 0..terms {
+        let d: f64 = 0.0
+        if j >= deriv {
+            d = pow_int(t, j - deriv)
+            for k in 0..deriv { d *= (j - k).to_f64() }
+        }
+        for k in 0..j { d -= r[k * terms + j] * u[k] }
+        u[j] = d / r[j * terms + j]
+    }
+    let scale = 1.0 / pow_int(unit * delta, deriv)
+    for j in 0..terms {
+        for i in 0..window { w[i] += scale * u[j] * q[j * window + i] }
+    }
+    w
+}
+priv fn pow_int(x: f64, n: u64) -> f64 {
+    let p: f64 = 1.0
+    for _ in 0..n { p *= x }
+    p
+}
+
+/// Smooths, or differentiates, by fitting a polynomial of degree `polyorder` to each window of
+/// `window` samples.
+pub fn savgol_filter(x: librosa.Array, window: u64, polyorder: u64, opts: SavgolOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    require_samples(x)?
+    if polyorder >= window { fail bad_parameter("polyorder must be less than the window length") }
+    let n = x.shape[resolve_axis(x, opts.axis)?]
+    let interp = opts.mode is .Interp
+    if interp && window > n {
+        fail bad_parameter("when mode='interp', the window length $window cannot exceed the $n samples of the axis")
+    }
+    let w = savgol_weights(window, polyorder, opts.deriv, opts.delta, (window - 1).to_f64() / 2.0)
+    w.reverse()
+    let mode: Boundary = match opts.mode {
+        .Interp | .Constant => .Constant
+        .Mirror => .Mirror
+        .Nearest => .Nearest
+        .Wrap => .Wrap
+    }
+    let y = convolve1d(x, w, .{ axis: opts.axis, mode, cval: if interp { 0.0 } else { opts.cval } })?
+    if !interp { return y }
+    let half = window / 2
+    let edge = librosa.Array.zeros([2 * half, window])
+    for i in 0..half {
+        let head = savgol_weights(window, polyorder, opts.deriv, opts.delta, i.to_f64())
+        let tail = savgol_weights(window, polyorder, opts.deriv, opts.delta, (window - half + i).to_f64())
+        for k in 0..window {
+            edge.set(i, k, head[k])
+            edge.set(half + i, k, tail[k])
+        }
+    }
+    let ends = along(x, opts.axis, 2 * half) { line, mut out =>
+        for i in 0..half {
+            out[i] = dot(line[0..window], edge.row(i))
+            out[half + i] = dot(line[n - window..n], edge.row(half + i))
+        }
+    }?
+    let ax = resolve_axis(x, opts.axis)?
+    let inner = librosa.shape_size(x.shape.view_of()[ax + 1..])
+    for r in 0..y.data.len() / (n * inner) {
+        for i in 0..half * inner {
+            y.data[r * n * inner + i] = ends.data[2 * r * half * inner + i]
+            y.data[((r + 1) * n - half) * inner + i] = ends.data[(2 * r + 1) * half * inner + i]
+        }
+    }
+    y
+}
