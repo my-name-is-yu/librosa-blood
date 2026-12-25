@@ -51,7 +51,7 @@ pub fn convolve(x: librosa.Array, h: [f64], opts: ConvolveOptions = .{}) -> libr
             let t = from + i
             let lo = std.num.max(t + 1, m) - m
             let hi = std.num.min(t + 1, n)
-            out[i] = dot(line[lo..hi], rev.view_of()[lo + m - 1 - t..hi + m - 1 - t])
+            out[i] = librosa.linalg.dot(line[lo..hi], rev.view_of()[lo + m - 1 - t..hi + m - 1 - t])
         }
     }?
 }

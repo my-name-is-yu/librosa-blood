@@ -60,9 +60,10 @@ pub fn resample(y: Array, options: ResampleOptions) -> Array fails { Error } {
     if n > 0 {
         match options.res_type {
             .Fft => {
-                let forward = librosa.fft.Plan.new(n)
-                let backward = librosa.fft.Plan.new(fixed)
-                for r in 0..rows { resample_append(mut data, resample_fft(y.row(r), forward, backward), width, gain) }
+                for r in 0..rows {
+                    let x = librosa.signal.resample(Array.from_slice(y.row(r)), fixed)?
+                    resample_append(mut data, x.data, width, gain)
+                }
             }
             .Linear | .ZeroOrderHold => {
                 let linear = options.res_type == .Linear
@@ -101,18 +102,6 @@ priv fn resample_soxr_len(n: u64, from: f64, to: f64) -> u64 { (n.to_f64() * to 
 
 priv fn resample_append(mut data: Vec<f64>, x: [f64], width: u64, gain: f64) {
     for i in 0..width { data.push(if i < x.len() { x[i] * gain } else { 0.0 }) }
-}
-
-/// `backward.n` samples of the band-limited periodic signal through `x`.
-priv fn resample_fft(x: [f64], forward: librosa.fft.Plan, backward: librosa.fft.Plan) -> Vec<f64> {
-    let (n, count) = (x.len(), backward.n)
-    let m = std.num.min(n, count)
-    let bins = forward.rfft(x)
-    bins.truncate(m / 2 + 1)
-    // An even-length spectrum has one unpaired bin at its Nyquist frequency.
-    if m % 2 == 0 && n != count { bins[m / 2] = bins[m / 2].scale(if count < n { 2.0 } else { 0.5 }) }
-    let gain = count.to_f64() / n.to_f64()
-    [v * gain for v in backward.irfft(bins)]
 }
 
 /// libsamplerate's linear and hold converters: output `t` reads the input around `t - 1`, and the
@@ -173,40 +162,14 @@ priv const RESAMPLE_MAX_UP: u64 = 1024
 priv fn resample_fraction(from: f64, to: f64) -> Option<(u64, u64)> {
     if from.fract() != 0.0 || to.fract() != 0.0 || from > 1e15 || to > 1e15 { return .None }
     let (a, b) = (from.to_u64(), to.to_u64())
-    let (g, r) = (a, b)
-    while r > 0 {
-        let t = g % r
-        g = r
-        r = t
-    }
+    let g = librosa.signal.greatest_common_divisor(a, b)
     .Some((b / g, a / g))
-}
-
-/// The modified Bessel function of the first kind and order zero.
-priv fn resample_bessel_i0(x: f64) -> f64 {
-    let q = x * x / 4.0
-    let term: f64 = 1.0
-    let sum: f64 = 1.0
-    let k: f64 = 1.0
-    while term > sum * 1e-17 {
-        term *= q / (k * k)
-        sum += term
-        k += 1.0
-    }
-    sum
-}
-
-/// `sin(pi x) / (pi x)`.
-priv fn resample_sinc(x: f64) -> f64 {
-    if x == 0.0 { return 1.0 }
-    let a = std.f64.PI * x
-    a.sin() / a
 }
 
 /// A Kaiser window at `x` in `-1..=1`, zero outside, given `scale = 1 / i0(beta)`.
 priv fn resample_kaiser(x: f64, beta: f64, scale: f64) -> f64 {
     let q = 1.0 - x * x
-    if q < 0.0 { 0.0 } else { resample_bessel_i0(beta * q.sqrt()) * scale }
+    if q < 0.0 { 0.0 } else { librosa.signal.bessel_i0(beta * q.sqrt()) * scale }
 }
 
 priv fn resample_soxr_kernel(kind: ResampleType, from: f64, to: f64) -> ResampleKernel fails { Error } {
@@ -219,7 +182,7 @@ priv fn resample_soxr_kernel(kind: ResampleType, from: f64, to: f64) -> Resample
     let cutoff = nyquist * (1.0 + edge)
     let half = (rejection - 7.95) / (2.285 * std.f64.TAU * nyquist * (1.0 - edge)) / 2.0
     let beta = 0.1102 * (rejection - 8.7)
-    let inv = 1.0 / resample_bessel_i0(beta)
+    let inv = 1.0 / librosa.signal.bessel_i0(beta)
     resample_check_table(2.0 * half * RESAMPLE_PHASES.to_f64(), from, to)?
     let reach = half.ceil().to_u64() + 1
     let taps = 2 * reach + 1
@@ -239,7 +202,7 @@ priv fn resample_soxr_kernel(kind: ResampleType, from: f64, to: f64) -> Resample
         let phase = (r.to_f64() + first) / kernel.up.to_f64()
         for i in 0..taps {
             let t = phase + reach.to_f64() - i.to_f64()
-            table.push(cutoff * resample_sinc(cutoff * t) * resample_kaiser(t / half, beta, inv))
+            table.push(cutoff * librosa.signal.sinc(cutoff * t) * resample_kaiser(t / half, beta, inv))
         }
     }
     kernel.table = move table
@@ -255,11 +218,11 @@ priv fn resample_scipy_kernel(from: f64, to: f64) -> ResampleKernel fails { Erro
     let widest = std.num.max(up, down)
     resample_check_table(20.0 * widest.to_f64(), from, to)?
     let half = 10 * widest
-    let inv = 1.0 / resample_bessel_i0(5.0)
+    let inv = 1.0 / librosa.signal.bessel_i0(5.0)
     let h: Vec<f64> = Vec.with_capacity(half + 1)
     let total = 0.0
     for i in 0..=half {
-        let v = resample_sinc(i.to_f64() / widest.to_f64()) * resample_kaiser(i.to_f64() / half.to_f64(), 5.0, inv)
+        let v = librosa.signal.sinc(i.to_f64() / widest.to_f64()) * resample_kaiser(i.to_f64() / half.to_f64(), 5.0, inv)
         h.push(v)
         total += if i == 0 { v } else { 2.0 * v }
     }
@@ -302,7 +265,7 @@ priv fn resample_at(kernel: ResampleKernel, x: [f64], start: u64, k: u64) -> f64
     let count = stop - skip
     if kernel.kind == .Exact {
         let row = k * kernel.down % kernel.up * taps
-        return resample_dot(kernel.table, row + skip, x, at, count)
+        return librosa.linalg.dot(kernel.table.view_of()[row + skip..row + stop], x[at..at + count])
     }
     let pos = k.to_f64() * kernel.step - centre.to_f64()
     if kernel.kind == .Cubic {
@@ -317,9 +280,8 @@ priv fn resample_at(kernel: ResampleKernel, x: [f64], start: u64, k: u64) -> f64
     let scaled = pos * kernel.up.to_f64()
     let phase = std.num.min(scaled.floor().to_u64(), kernel.up - 1)
     let w = resample_cubic(scaled - phase.to_f64())
-    let sum = 0.0
-    for j in 0..4 { sum += w[j] * resample_dot(kernel.table, (phase + j) * taps + skip, x, at, count) }
-    sum
+    let rows = kernel.table.view_of()[phase * taps..(phase + 4) * taps]
+    resample_rows(rows, taps, skip, w, x[at..at + count])
 }
 
 /// How many output samples `resample_block` makes at a time.
@@ -394,18 +356,26 @@ priv fn resample_block(row: [f64], x: [f64], offsets: [u64], shift: u64, mut out
     for i in 0..8 { std.simd.f64x4.store_slice(sums[i], mut out, 4 * i) }
 }
 
-/// The dot product of `count` elements of `a` from `i` and of `b` from `j`.
-priv fn resample_dot(a: [f64], i: u64, b: [f64], j: u64, count: u64) -> f64 {
-    let (p, q) = (a[i..i + count], b[j..j + count])
-    let acc = std.simd.f64x4.splat(0.0)
+/// The products of `x` with elements `skip..` of four successive rows of `taps` elements, weighted by `w`.
+priv fn resample_rows(rows: [f64], taps: u64, skip: u64, w: [f64; 4], x: [f64]) -> f64 {
+    let count = x.len()
+    let (p, q) = (rows[skip..skip + count], rows[taps + skip..taps + skip + count])
+    let (r, s) = (rows[2 * taps + skip..2 * taps + skip + count], rows[3 * taps + skip..3 * taps + skip + count])
+    let zero = std.simd.f64x4.splat(0.0)
+    let (a, b, c, d) = (zero, zero, zero, zero)
     let k: u64 = 0
     while k + 4 <= count {
-        acc = std.simd.f64x4.fma(std.simd.f64x4.load_slice(p, k), std.simd.f64x4.load_slice(q, k), acc)
+        let v = std.simd.f64x4.load_slice(x, k)
+        a = std.simd.f64x4.fma(std.simd.f64x4.load_slice(p, k), v, a)
+        b = std.simd.f64x4.fma(std.simd.f64x4.load_slice(q, k), v, b)
+        c = std.simd.f64x4.fma(std.simd.f64x4.load_slice(r, k), v, c)
+        d = std.simd.f64x4.fma(std.simd.f64x4.load_slice(s, k), v, d)
         k += 4
     }
-    let sum = std.simd.f64x4.reduce_add(acc)
+    let sum = w[0] * std.simd.f64x4.reduce_add(a) + w[1] * std.simd.f64x4.reduce_add(b)
+        + w[2] * std.simd.f64x4.reduce_add(c) + w[3] * std.simd.f64x4.reduce_add(d)
     while k < count {
-        sum += p[k] * q[k]
+        sum += (w[0] * p[k] + w[1] * q[k] + w[2] * r[k] + w[3] * s[k]) * x[k]
         k += 1
     }
     sum

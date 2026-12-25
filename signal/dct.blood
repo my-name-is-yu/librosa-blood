@@ -33,7 +33,7 @@ pub fn idct(x: librosa.Array, opts: DctOptions = .{}) -> librosa.Array fails { l
 
 priv fn cosine_transform(x: librosa.Array, opts: DctOptions, kind: u64, inverse: bool) -> librosa.Array fails { librosa.Error } {
     if kind == 0 || kind > 4 { fail bad_parameter("dct_type=${opts.dct_type} must be 1, 2, 3 or 4") }
-    let have = x.shape[resolve_axis(x, opts.axis)?]
+    let have = x.shape[librosa.util.axis_index(opts.axis, x.ndim())?]
     let n = opts.n ?? have
     if n == 0 || (kind == 1 && n < 2) { fail bad_parameter("too few samples for a DCT of type $kind") }
     let ortho = opts.norm is .Ortho
