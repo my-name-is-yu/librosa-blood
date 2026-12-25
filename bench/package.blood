@@ -1,0 +1,7 @@
+/// Times the library against Python; run `python bench/compare.py`.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [Dep { name: "librosa", caps: [.Fs] }]
+}

@@ -1,2 +1,2 @@
 /// The library at the root and the programs that use it.
-Workspace { members: [".", "examples/*"] }
+Workspace { members: [".", "bench", "examples/*"] }
