@@ -94,108 +94,17 @@ pub fn mfcc_to_mel(mfcc: librosa.Array, options: MfccToMelOptions = .{}) -> libr
     let n = inverse_bands(mfcc)?
     librosa.feature.spectral_size("n_mels", o.n_mels)?
     let how = librosa.signal.DctOptions { dct_type: o.dct_type, norm: o.norm, n: .Some(o.n_mels), axis: -2 }
-    let levels = if o.lifter == 0.0 { inverse_levels(mfcc, how)? } else {
+    let levels = if o.lifter == 0.0 { librosa.signal.idct(mfcc, how)? } else {
         let plain = mfcc.clone()
         let cols = mfcc.cols()
         let gains = [1.0 + o.lifter * 0.5 * (std.f64.PI * (k + 1).to_f64() / o.lifter).sin() for k in 0..n]
         for i in 0..plain.len() { plain.data[i] /= gains[i / cols % n] + librosa.util.tiny() }
-        inverse_levels(plain, how)?
+        librosa.signal.idct(plain, how)?
     }
     // As `librosa.db_to_power`, but without another array.
     let scale = std.simd.f64x4.splat(o.ref)
     librosa.simd.each(mut levels.data) { x => scale * librosa.simd.from_decibel_x4(x) }
     levels
-}
-
-/// Up to this many coefficients are summed directly, which then takes less work than a fast transform.
-priv const INVERSE_FEW: u64 = 32
-
-/// The columns that `inverse_sum` handles together, so that their coefficients stay in the first-level cache.
-priv const INVERSE_COLS: u64 = 64
-
-/// `librosa.signal.idct(x, how)` along the second-to-last axis for a given length `how.n`.
-priv fn inverse_levels(x: librosa.Array, how: librosa.signal.DctOptions) -> librosa.Array fails { librosa.Error } {
-    let (have, cols, m) = (x.rows(), x.cols(), how.n ?? 0)
-    let used = std.num.min(have, m)
-    if how.dct_type != 2 || used == 0 || used > INVERSE_FEW { return librosa.signal.idct(x, how)? }
-    let size = m.to_f64()
-    let (first, others): (f64, f64) = match how.norm {
-        .Ortho => ((1.0 / size).sqrt(), (2.0 / size).sqrt())
-        .Backward => (0.5 / size, 1.0 / size)
-        .Forward => (1.0, 2.0)
-    }
-    // Row `i` holds the weights of the coefficients in band `i`, and an additional 0 if their number is odd. Band
-    // `m - 1 - i` differs in the signs of the odd ones only.
-    let wide = used + used % 2
-    let quarter = [(std.f64.PI * (j.to_f64() / (2 * m).to_f64())).cos() for j in 0..m + 1]
-    let basis: Vec<f64> = Vec.with_capacity((m + 1) / 2 * wide)
-    for i in 0..(m + 1) / 2 {
-        for k in 0..wide { basis.push(if k == used { 0.0 } else { inverse_cosine(quarter, (2 * i + 1) * k) * (if k == 0 { first } else { others }) }) }
-    }
-    let shape = x.shape.clone()
-    shape[x.ndim() - 2] = m
-    let out = librosa.Array.zeros(move shape)
-    let part = Vec.filled<f64>(wide * INVERSE_COLS, 0.0)
-    let (low, high) = ([0.0f64; 64], [0.0f64; 64])
-    for b in 0..x.batches() {
-        let at: u64 = 0
-        while at < cols {
-            let n = std.num.min(INVERSE_COLS, cols - at)
-            for k in 0..used {
-                let from = (b * have + k) * cols + at
-                part.items.copy_from_slice(k * INVERSE_COLS, x.data, from, n)
-            }
-            for i in 0..(m + 1) / 2 {
-                inverse_sum(part, basis.view_of()[i * wide..(i + 1) * wide], mut low, mut high)
-                out.data.items.copy_from_slice((b * m + i) * cols + at, low, 0, n)
-                if 2 * i + 1 != m { out.data.items.copy_from_slice((b * m + m - 1 - i) * cols + at, high, 0, n) }
-            }
-            at += n
-        }
-    }
-    out
-}
-
-/// `cos(pi j / 2m)` for any `j`, given the values for `j` from 0 to `m`.
-priv fn inverse_cosine(quarter: [f64], j: u64) -> f64 {
-    let m = quarter.len() - 1
-    let r = j % (4 * m)
-    let half = if r > 2 * m { 4 * m - r } else { r }
-    if half > m { -quarter[2 * m - half] } else { quarter[half] }
-}
-
-/// Sums the rows of `part` with the weights in `basis`, into `low` as they are and into `high` with the opposite sign
-/// for every other row.
-priv fn inverse_sum(part: [f64], basis: [f64], mut low: [f64; 64], mut high: [f64; 64]) {
-    let j: u64 = 0
-    while j < INVERSE_COLS {
-        let zero = std.simd.f64x4.splat(0.0)
-        let (a, b, c, d) = (zero, zero, zero, zero)
-        let (e, f, g, h) = (zero, zero, zero, zero)
-        let k: u64 = 0
-        while k + 2 <= basis.len() {
-            let (even, odd) = (std.simd.f64x4.splat(basis[k]), std.simd.f64x4.splat(basis[k + 1]))
-            let xs = part[k * INVERSE_COLS + j..][..INVERSE_COLS + 16]
-            a = std.simd.f64x4.fma(even, std.simd.f64x4.load_slice(xs, 0), a)
-            b = std.simd.f64x4.fma(even, std.simd.f64x4.load_slice(xs, 4), b)
-            c = std.simd.f64x4.fma(even, std.simd.f64x4.load_slice(xs, 8), c)
-            d = std.simd.f64x4.fma(even, std.simd.f64x4.load_slice(xs, 12), d)
-            e = std.simd.f64x4.fma(odd, std.simd.f64x4.load_slice(xs, INVERSE_COLS), e)
-            f = std.simd.f64x4.fma(odd, std.simd.f64x4.load_slice(xs, INVERSE_COLS + 4), f)
-            g = std.simd.f64x4.fma(odd, std.simd.f64x4.load_slice(xs, INVERSE_COLS + 8), g)
-            h = std.simd.f64x4.fma(odd, std.simd.f64x4.load_slice(xs, INVERSE_COLS + 12), h)
-            k += 2
-        }
-        std.simd.f64x4.store_slice(a + e, mut low, j)
-        std.simd.f64x4.store_slice(b + f, mut low, j + 4)
-        std.simd.f64x4.store_slice(c + g, mut low, j + 8)
-        std.simd.f64x4.store_slice(d + h, mut low, j + 12)
-        std.simd.f64x4.store_slice(a - e, mut high, j)
-        std.simd.f64x4.store_slice(b - f, mut high, j + 4)
-        std.simd.f64x4.store_slice(c - g, mut high, j + 8)
-        std.simd.f64x4.store_slice(d - h, mut high, j + 12)
-        j += 16
-    }
 }
 
 pub struct MfccToAudioOptions {

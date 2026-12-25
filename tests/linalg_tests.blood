@@ -632,3 +632,67 @@ priv fn ref_update(x: librosa.Array, w: librosa.Array, h: librosa.Array, penalty
     for i in 0..h.len() { out.data[i] *= above.data[i] / (below.data[i] + 0.3 * penalty + 0.7 * penalty * h.data[i]) }
     out
 }
+
+test "nmf on strips matches plain updates for every remainder of the tile sizes" {
+    let rng = std.rand.seeded(12)
+    // Beyond 68 components the products read ahead, and the last shape takes two passes over the data.
+    let shapes: Vec<(u64, u64, u64)> = [(1, 1, 1), (1, 30, 2), (30, 1, 2), (59, 61, 70), (97, 120, 72), (12, 60, 85), (110, 125, 89), (108, 800, 90)]
+    for k in 1..27u64 { shapes.push((95 + k, 11 + 5 * k, k)) }
+    for (m, n, k) in shapes {
+        let x = random(m, n, mut rng).map { v => v.abs() }
+        let (w, h) = (random(m, k, mut rng).map({ v => v.abs() + 0.01 }), random(k, n, mut rng).map({ v => v.abs() + 0.01 }))
+        for solver in [librosa.linalg.NmfSolver.MultiplicativeUpdate, .CoordinateDescent] {
+            let o = librosa.linalg.NmfOptions {
+                init: .Custom { w: w.clone(), h: h.clone() }, solver, max_iter: 2, tol: 0.0, alpha_w: 0.01, l1_ratio: 0.3
+            }
+            let (a, b) = (0.01 * n.to_f64(), 0.01 * m.to_f64())
+            let (u, v) = (w.transpose(), h.clone())
+            for _ in 0..2 {
+                if solver == .MultiplicativeUpdate {
+                    u = ref_update(x.transpose(), v.transpose(), u, a)?
+                    v = ref_update(x, u.transpose(), v, b)?
+                } else {
+                    u = ref_descend(x.transpose(), v.transpose(), u, a)?
+                    v = ref_descend(x, u.transpose(), v, b)?
+                }
+            }
+            let got = librosa.linalg.nmf(x, k, o)?
+            assert got.n_iter == 2
+            assert librosa.testkit.diff(got.w, u.transpose(), 1e-9, 1e-12) == "" || "w of $m x $n, $k, $solver" == ""
+            assert librosa.testkit.diff(got.h, v, 1e-9, 1e-12) == "" || "h of $m x $n, $k, $solver" == ""
+            let rest = librosa.linalg.matmul(got.w, got.h)?
+            for i in 0..rest.len() { rest.data[i] -= x.data[i] }
+            assert (got.reconstruction_err - librosa.linalg.norm(rest.data)).abs() <= 1e-10 * librosa.linalg.norm(x.data)
+            let turned = librosa.linalg.nmf_transposed(x.transpose(), k, o)?
+            assert turned.w == got.w && turned.h == got.h && turned.reconstruction_err == got.reconstruction_err
+            // The other factor alone.
+            let one = librosa.linalg.nmf_transform(x, h, o)?
+            let level = if solver == .MultiplicativeUpdate { (x_mean(x) / k.to_f64()).sqrt() } else { 0.0 }
+            let alone = librosa.Array.filled([k, m], level)
+            for _ in 0..2 {
+                alone = if solver == .MultiplicativeUpdate { ref_update(x.transpose(), h.transpose(), alone, a)? } else { ref_descend(x.transpose(), h.transpose(), alone, a)? }
+            }
+            assert librosa.testkit.diff(one, alone.transpose(), 1e-9, 1e-12) == "" || "transform of $m x $n, $k, $solver" == ""
+        }
+    }
+}
+/// One pass of coordinate descent over `h` towards `x = w @ h`.
+priv fn ref_descend(x: librosa.Array, w: librosa.Array, h: librosa.Array, penalty: f64) -> librosa.Array fails { librosa.Error } {
+    let above = librosa.linalg.matmul(w.transpose(), x)?
+    let gram = librosa.linalg.matmul(w.transpose(), w)?
+    let out = h.clone()
+    let (k, n) = (h.rows(), h.cols())
+    for j in 0..n {
+        for r in 0..k {
+            let grad = 0.3 * penalty - above.at(r, j) + 0.7 * penalty * out.at(r, j)
+            for q in 0..k { grad += gram.at(r, q) * out.at(q, j) }
+            out.set(r, j, std.f64.max(out.at(r, j) - grad / (gram.at(r, r) + 0.7 * penalty), 0.0))
+        }
+    }
+    out
+}
+priv fn x_mean(x: librosa.Array) -> f64 {
+    let sum = 0.0
+    for v in x.data { sum += v }
+    sum / x.len().to_f64()
+}

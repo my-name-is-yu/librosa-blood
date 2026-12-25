@@ -135,6 +135,7 @@ priv fn check_nmf_input(x: librosa.Array, k: u64, o: NmfOptions) -> Survey fails
     seen
 }
 /// What `nmf` needs to know about all elements of its input.
+@derive(Copy)
 priv struct Survey { finite: bool, least: f64, mean: f64, squares: f64 }
 
 priv fn survey(xs: [f64]) -> Survey {

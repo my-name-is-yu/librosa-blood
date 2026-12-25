@@ -44,25 +44,27 @@ pub fn map(xs: [f64], f: (mut [f64]) -> () from { f }) -> Vec<f64> {
 /// filled up with ones.
 @inline(always)
 pub fn collect(xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) -> Vec<f64> {
-    let out: Vec<f64> = Vec.with_capacity(xs.len() + 4)
+    let out: Vec<f64> = Vec.with_capacity(xs.len() + 8)
     append(mut out, xs) { x => f(x) }
     out
 }
 
-/// Appends `f` of `xs` to `out`, like `collect`.
+/// Appends `f` of `xs` to `out`, like `collect`. Two groups at a time halve the work that goes into appending.
 @inline(always)
 pub fn append(mut out: Vec<f64>, xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) {
     let (n, at) = (xs.len(), out.len())
-    out.reserve(n + 4)
-    let rest = load_rest(xs, n / 4 * 4).to_array()
-    // First the full groups, then the filled up one, whose surplus is cut off in the end.
+    out.reserve(n + 8)
+    let rest = [1.0f64; 8]
+    for i in n / 8 * 8..n { rest[i % 8] = xs[i] }
+    // First the full groups, then the filled up ones, whose surplus is cut off in the end.
     for part in 0..2u64 {
-        let from = if part == 0 { xs[..n / 4 * 4] } else { rest[..] }
+        let from = if part == 0 { xs[..n / 8 * 8] } else { rest[..] }
         let i: u64 = 0
-        while i + 4 <= from.len() {
-            let y = f(std.simd.f64x4.load_slice(from, i)).to_array()
-            out.items.copy_from_slice(out.len(), y, 0, 4)
-            i += 4
+        while i + 8 <= from.len() {
+            let (eight, ys) = (from[i..i + 8], [0.0f64; 8])
+            for g in 0..2u64 { std.simd.f64x4.store_slice(f(std.simd.f64x4.load_slice(eight, 4 * g)), mut ys, 4 * g) }
+            out.items.copy_from_slice(out.len(), ys, 0, 8)
+            i += 8
         }
     }
     out.truncate(at + n)
@@ -116,31 +118,65 @@ priv fn load_complex(z: [librosa.Complex], at: u64) -> (simd<f64, 4>, simd<f64, 
 }
 
 /// The magnitudes of `z`, and each number divided by its magnitude, or 1 for zeros.
+///
+/// Memory sets the pace for large arrays. The fewer instructions there are for each number, the further ahead the
+/// processor starts to load, so eight numbers are appended at a time.
 pub fn magnitudes_and_units(z: [librosa.Complex]) -> (Vec<f64>, Vec<librosa.Complex>) {
     let n = z.len()
-    let (mags, units): (Vec<f64>, Vec<librosa.Complex>) = (Vec.with_capacity(n + 4), Vec.with_capacity(n + 4))
-    let rest = [librosa.COMPLEX_ZERO; 4]
-    for i in n / 4 * 4..n { rest[i % 4] = z[i] }
+    let (mags, units): (Vec<f64>, Vec<librosa.Complex>) = (Vec.with_capacity(n + 8), Vec.with_capacity(n + 8))
+    let rest = [librosa.COMPLEX_ZERO; 8]
+    for i in n / 8 * 8..n { rest[i % 8] = z[i] }
     for part in 0..2u64 {
-        let from = if part == 0 { z[..n / 4 * 4] } else { rest[..] }
+        let from = if part == 0 { z[..n / 8 * 8] } else { rest[..] }
         let i: u64 = 0
-        while i + 4 <= from.len() {
-            let (re, im) = load_complex(from, i)
-            let s = re * re + im * im
-            if within(s, 1.1e-280, 0.9e280) {
-                let m = s.sqrt()
-                let inverse = splat(1.0) / m
-                let (x, y) = (divided(re, m, inverse).to_array(), divided(im, m, inverse).to_array())
-                mags.items.copy_from_slice(mags.len(), m.to_array(), 0, 4)
-                let four = [librosa.Complex { re: x[0], im: y[0] }, librosa.Complex { re: x[1], im: y[1] }, librosa.Complex { re: x[2], im: y[2] }, librosa.Complex { re: x[3], im: y[3] }]
-                units.items.copy_from_slice(units.len(), four, 0, 4)
-            } else { units_by_lane(from[i..i + 4], mut mags, mut units) }
-            i += 4
+        while i + 8 <= from.len() {
+            let eight = from[i..i + 8]
+            let (a, b) = (Units.of(eight, 0), Units.of(eight, 4))
+            if a.plain && b.plain {
+                let (k, l, s, t) = (a.first.to_array(), a.second.to_array(), b.first.to_array(), b.second.to_array())
+                let (p, q) = (a.mags.to_array(), b.mags.to_array())
+                mags.items.copy_from_slice(mags.len(), [p[0], p[2], p[1], p[3], q[0], q[2], q[1], q[3]], 0, 8)
+                let all = [
+                    librosa.Complex { re: k[0], im: k[1] }, librosa.Complex { re: k[2], im: k[3] }
+                    librosa.Complex { re: l[0], im: l[1] }, librosa.Complex { re: l[2], im: l[3] }
+                    librosa.Complex { re: s[0], im: s[1] }, librosa.Complex { re: s[2], im: s[3] }
+                    librosa.Complex { re: t[0], im: t[1] }, librosa.Complex { re: t[2], im: t[3] }
+                ]
+                units.items.copy_from_slice(units.len(), all, 0, 8)
+            } else { units_by_lane(eight, mut mags, mut units) }
+            i += 8
         }
     }
     mags.truncate(n)
     units.truncate(n);
     (move mags, move units)
+}
+
+/// Four complex numbers divided by their magnitudes.
+priv struct Units {
+    /// Whether the squares neither lose precision nor overflow. Otherwise the rest is of no use.
+    plain: bool
+    /// Of the first, third, second and fourth number.
+    mags: simd<f64, 4>
+    /// The real and imaginary parts of the first two results, and of the others.
+    first: simd<f64, 4>
+    second: simd<f64, 4>
+}
+
+/// For the four numbers from `at` on.
+@inline(always)
+priv fn Units.of(z: [librosa.Complex], at: u64) -> Units {
+    let four = z[at..at + 4]
+    let a = std.simd.f64x4.from_array([four[0].re, four[0].im, four[1].re, four[1].im])
+    let b = std.simd.f64x4.from_array([four[2].re, four[2].im, four[3].re, four[3].im])
+    let (p, q) = ((a * a).to_array(), (b * b).to_array())
+    let s = std.simd.f64x4.from_array([p[0], q[0], p[2], q[2]]) + std.simd.f64x4.from_array([p[1], q[1], p[3], q[3]])
+    let mags = s.sqrt()
+    let inverse = splat(1.0) / mags
+    let (m, r) = (mags.to_array(), inverse.to_array())
+    let (m_a, m_b) = (std.simd.f64x4.from_array([m[0], m[0], m[2], m[2]]), std.simd.f64x4.from_array([m[1], m[1], m[3], m[3]]))
+    let (r_a, r_b) = (std.simd.f64x4.from_array([r[0], r[0], r[2], r[2]]), std.simd.f64x4.from_array([r[1], r[1], r[3], r[3]]))
+    Units { plain: within(s, 1.1e-280, 0.9e280), mags, first: divided(a, m_a, r_a), second: divided(b, m_b, r_b) }
 }
 
 /// `x / m`, given `1 / m`. One step of refinement makes it as good as a division, and keeps the sign of -0.
