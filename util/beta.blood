@@ -17,6 +17,7 @@ priv fn beta_tail(x: f64, y: f64, a: f64, b: f64) -> f64 {
     let s = a + b
     let log = a * (x * (s / a)).ln() + b * (y * (s / b)).ln() + 0.5 * (a / s * b / (2.0 * std.f64.PI)).ln()
     let front = (log - (stirling_error(a) + stirling_error(b) - stirling_error(s))).exp()
+    if front == 0.0 { return 0.0 }
     std.num.min(front * beta_fraction(x, a, b) / a, 1.0)
 }
 
@@ -39,8 +40,8 @@ priv fn beta_fraction(x: f64, a: f64, b: f64) -> f64 {
     d = 1.0 / (if d.abs() < floor { floor } else { d })
     let value = d
     // Around the mean, the number of steps grows with the square root of the parameters.
-    let steps = 1000 + (20.0 * std.num.max(a, b).sqrt()).to_u64()
-    for i in 1..std.num.min(steps, 100_000_000) {
+    let steps = 1000 + (20.0 * std.num.max(a, b).sqrt()).min(1e8).to_u64()
+    for i in 1..steps {
         let m = i.to_f64()
         let even = m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m))
         let odd = 0.0 - (a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0))

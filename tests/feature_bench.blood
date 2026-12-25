@@ -41,3 +41,27 @@ pub fn bench_zero_crossing_rate(mut b: std.perf.Bencher) -> u64 {
     while b.step() { if (try librosa.feature.zero_crossing_rate(y)) is .Ok(r) { n = n.wrapping_add(r.len()) } }
     n
 }
+pub fn bench_spectral_bandwidth(mut b: std.perf.Bencher) -> u64 {
+    let y = feature_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.spectral_bandwidth(.Audio(y))) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_spectral_rolloff(mut b: std.perf.Bencher) -> u64 {
+    let y = feature_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.spectral_rolloff(.Audio(y))) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_spectral_flatness(mut b: std.perf.Bencher) -> u64 {
+    let y = feature_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.spectral_flatness(.Audio(y))) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}
+pub fn bench_rms(mut b: std.perf.Bencher) -> u64 {
+    let y = feature_bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.feature.rms(.Audio(y))) is .Ok(r) { n = n.wrapping_add(r.len()) } }
+    n
+}

@@ -57,7 +57,7 @@ test "interp_frequency supports every kind" {
                 librosa.interp_frequency(x, target, fx, o)?,
                 librosa.interp_frequency(x, target, fx, .{ kind, fill_value: .Extrapolate })?,
             ])?
-            let d = librosa.testkit.diff(got, harmonic_fix("kind_$name")?, 1e-8, 1e-8)
+            let d = librosa.testkit.diff(got, harmonic_fix("kind_$name")?, 1e-10, 1e-10)
             assert "$name $d" == "$name "
         }
     }
@@ -183,4 +183,45 @@ test "interpolation and harmonics refuse bad arguments" {
     assert librosa.interp_frequency(librosa.Array.zeros([4, 0]), five, librosa.Array.zeros([4, 0]))?.shape == [5, 0]
     assert librosa.interp_frequency(librosa.Array.zeros([0, 3]), five, librosa.Array.zeros([0, 3]))?.max() == 0.0
     assert librosa.interp_frequency(x, librosa.Array.zeros([0, 20]), ten)?.shape == [0, 20]
+}
+
+test "harmonics of simple spectra" {
+    let f = librosa.Array.from_vec(Vec.from_fn(16) { i => i.to_f64() })
+    let line = librosa.Array.from_vec([(v - 8.0) * (v - 8.0) for v in f.data])
+    let same = librosa.Array.new([16, 5], Vec.from_fn(80) { i => line.data[i / 5] })
+    let grid = librosa.Array.new([16, 5], Vec.from_fn(80) { i => (i / 5).to_f64() })
+    let harmonics = [0.25f64, 0.5, 1.0, 2.0, 4.0]
+    let one = librosa.interp_harmonics(line, f, harmonics, .{ axis: 0 })?
+    let many = librosa.interp_harmonics(same, f, harmonics, .{ axis: 0 })?
+    let varying = librosa.interp_harmonics(same, grid, harmonics)?
+    assert one.shape == [5, 16] && many.shape == [5, 16, 5] && many == varying
+    for h in 0u64..5 {
+        for k in 0u64..16 {
+            let v = one.at(h, k)
+            for t in 0u64..5 { assert many.data[(h * 16 + k) * 5 + t] == v }
+            let from = k.to_f64() * harmonics[h]
+            if from >= 16.0 { assert v == 0.0 } else if from == from.floor() { assert v == line.data[from.to_u64()] }
+        }
+    }
+
+    // The first tempo, of lag 0, is infinite and says nothing about the others.
+    let tempi = librosa.tempo_frequencies(64)
+    let s = librosa.Array.from_vec(Vec.from_fn(64) { i => (i * 7 % 13).to_f64() })
+    let r = librosa.interp_harmonics(s, librosa.Array.from_vec(tempi.clone()), [0.5, 1.0, 2.0], .{ axis: 0 })?
+    for k in 1u64..64 {
+        assert (r.at(1, k) - s.data[k]).abs() < 1e-9
+        assert (r.at(0, k) - (if 2 * k < 64 { s.data[2 * k] } else { 0.0 })).abs() < 1e-9
+        if k % 2 == 0 { assert (r.at(2, k) - s.data[k / 2]).abs() < 1e-9 }
+    }
+}
+
+test "f0_harmonics of simple spectra" {
+    let f = librosa.Array.from_vec(Vec.from_fn(8) { i => i.to_f64() })
+    let s = librosa.Array.new([8, 3], Vec.from_fn(24) { i => (i / 3 * (i % 3 + 2)).to_f64() })
+    let r = librosa.f0_harmonics(s, librosa.Array.from_vec([1.0, 2.0, 0.0]), f, [0.5, 1.0, 3.0])?
+    assert librosa.testkit.diff(r, librosa.Array.new([3, 3], [1.0, 3.0, 0.0, 2.0, 6.0, 0.0, 6.0, 18.0, 0.0]), 1e-12, 1e-12) == ""
+    let grid = librosa.Array.new([8, 3], Vec.from_fn(24) { i => (i / 3 + i % 3).to_f64() })
+    s = librosa.Array.new([8, 3], Vec.from_fn(24) { i => grid.data[i] * (i % 3 + 2).to_f64() })
+    r = librosa.f0_harmonics(s, librosa.Array.from_vec([2.0, 4.0, 5.0]), grid, [0.5, 1.0, 2.0])?
+    assert librosa.testkit.diff(r, librosa.Array.new([3, 3], [2.0, 6.0, 10.0, 4.0, 12.0, 20.0, 8.0, 24.0, 0.0]), 1e-12, 1e-12) == ""
 }

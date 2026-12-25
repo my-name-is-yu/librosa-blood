@@ -15,6 +15,10 @@ test "beta_cdf matches scipy" {
     }
     assert librosa.util.beta_cdf(-1.0, 2.0, 3.0) == 0.0
     assert librosa.util.beta_cdf(2.0, 2.0, 3.0) == 1.0
+    // Shapes of any size give an answer at once.
+    for (a, b, want) in [(1e300f64, 1.0f64, 0.0f64), (1.0, 1e300, 1.0), (1e300, 1e300, 0.0)] {
+        assert librosa.util.beta_cdf(0.25, a, b) == want
+    }
     assert librosa.util.beta_cdf(0.5, 0.0, 3.0).is_nan()
     assert librosa.util.beta_cdf(0.5, 2.0, std.f64.INFINITY).is_nan()
 }
@@ -158,5 +162,30 @@ test "yin and pyin refuse bad arguments" {
     for o in worse {
         let r = try librosa.pyin(y, o)
         assert r is .Err(e) && pitch_refused(e)
+    }
+}
+
+test "pyin treats channels alone and centres frames" {
+    let y = librosa.Array.zeros([2, 22050])
+    for (c, freq) in [(0u64, 440.0f64), (1, 560.0)] {
+        let tone = librosa.tone(freq, .{ duration: .Some(1.0) })?
+        for i in 0u64..22050 { y.set(c, i, tone.data[i] * (1.0 - (i.to_f64() / 11025.0 - 1.0).abs())) }
+    }
+    let o = librosa.PyinOptions { fmin: 100.0, fmax: 1000.0, center: false, resolution: 0.2, fill_na: .Some(-1.0) }
+    let all = librosa.pyin(y, o)?
+    let centred = librosa.pyin(y, .{ center: true, ..o })?
+    let n = all.f0.cols()
+    assert centred.f0.cols() == n + 4
+    for c in 0u64..2 {
+        let one = librosa.pyin(librosa.Array.from_slice(y.row(c)), o)?
+        assert one.f0.data.view_of() == all.f0.row(c)
+        assert one.voiced_flag.data.view_of() == all.voiced_flag.row(c)
+        assert one.voiced_prob.data.view_of() == all.voiced_prob.row(c)
+        // The padding is half a frame, two hops.
+        for t in 0..n {
+            assert (centred.f0.at(c, t + 2) - all.f0.at(c, t)).abs() < 1e-6
+            assert centred.voiced_flag.at(c, t + 2) == all.voiced_flag.at(c, t)
+            assert (centred.voiced_prob.at(c, t + 2) - all.voiced_prob.at(c, t)).abs() < 1e-8
+        }
     }
 }

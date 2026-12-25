@@ -88,7 +88,7 @@ test "chroma from audio matches librosa" {
     provide { std.sys.Host } {
         let y = feature_fix("y")?
         // Python rounds the wavelets to complex64.
-        let (rtol, atol) = (0.0f64, 2e-6f64)
+        let (rtol, atol) = (0.0f64, 5e-7f64)
         let base = librosa.feature.ChromaCqtOptions {
             sr: FEATURE_SR, fmin: .Some(130.0), hop_length: 501, n_octaves: 3
         }

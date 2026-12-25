@@ -44,21 +44,21 @@ test "melspectrogram matches librosa" {
 test "mfcc matches librosa" {
     provide { std.sys.Host } {
         let y = feature_fix("y")?
-        assert feature_diff(librosa.feature.mfcc(.Audio(y), .{ mel: feature_small_mel() })?, "mfcc", 1e-9, 1e-10)? == ""
+        assert feature_diff(librosa.feature.mfcc(.Audio(y), .{ mel: feature_small_mel() })?, "mfcc")? == ""
         let r = librosa.feature.mfcc(.Audio(y), .{
             n_mfcc: 5, lifter: 9.5, ref: .Max, top_db: .Some(20.0), mel: .{ norm: .None, ..feature_small_mel() }
         })?
-        assert feature_diff(r, "mfcc_db", 1e-9, 1e-10)? == ""
+        assert feature_diff(r, "mfcc_db")? == ""
         r = librosa.feature.mfcc(.Audio(librosa.Array.from_slice(y.row(0))))?
-        assert feature_diff(r, "mfcc_default", 1e-9, 1e-10)? == ""
+        assert feature_diff(r, "mfcc_default")? == ""
 
         let s = feature_fix("logmel")?
-        assert feature_diff(librosa.feature.mfcc(.Spectrogram(s), .{ n_mfcc: 50 })?, "mfcc_many", 1e-9, 1e-10)? == ""
+        assert feature_diff(librosa.feature.mfcc(.Spectrogram(s), .{ n_mfcc: 50 })?, "mfcc_many")? == ""
         let part = librosa.util.fix_length(s, 4)?
         for dct_type in 1u64..=4 {
             for n in [(librosa.signal.DctNorm.Backward, "backward"), (.Ortho, "ortho"), (.Forward, "forward")] {
                 let c = librosa.feature.mfcc(.Spectrogram(part), .{ n_mfcc: 9, dct_type, norm: n.0, lifter: 3.0 })?
-                assert feature_diff(c, "mfcc_${dct_type}_${n.1}", 1e-9, 1e-10)? == ""
+                assert feature_diff(c, "mfcc_${dct_type}_${n.1}")? == ""
             }
         }
     }

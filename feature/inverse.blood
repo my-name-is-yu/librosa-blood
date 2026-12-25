@@ -35,6 +35,7 @@ pub struct MelToStftOptions {
 /// The magnitude spectrogram, `(.., 1 + n_fft / 2, n_frames)`, that best explains the mel spectrogram `m`.
 pub fn mel_to_stft(m: librosa.Array, options: MelToStftOptions = .{}) -> librosa.Array fails { librosa.Error } {
     let o = options
+    librosa.feature.spectral_size("n_fft", o.n_fft)?
     let basis = librosa.filters.mel(o.sr, o.n_fft, .{
         n_mels: inverse_bands(m)?, fmin: o.fmin, fmax: o.fmax, htk: o.htk, norm: o.norm
     })?
@@ -91,6 +92,7 @@ pub fn mfcc_to_mel(mfcc: librosa.Array, options: MfccToMelOptions = .{}) -> libr
     let o = options
     if !(o.lifter >= 0.0) { fail inverse_bad("MFCC to mel lifter must be a non-negative number.") }
     let n = inverse_bands(mfcc)?
+    librosa.feature.spectral_size("n_mels", o.n_mels)?
     let plain = mfcc.clone()
     if o.lifter > 0.0 {
         let cols = mfcc.cols()
@@ -145,6 +147,8 @@ pub fn logfrequency_to_stft(
     if o.n_bins is .Some(n) && n != bands {
         fail inverse_bad("Number of frequency bins in L ($bands) does not match n_bins ($n)")
     }
+    librosa.feature.spectral_size("n_fft", o.n_fft)?
+    librosa.feature.spectral_size("bins_per_octave", o.bins_per_octave)?
     let basis = librosa.filters.logfrequency(.Fft { sr: o.sr, n_fft: o.n_fft }, .{
         n_bins: .Some(bands), bins_per_octave: o.bins_per_octave, fmin: o.fmin, tuning: o.tuning
         window: o.filter_window, norm: o.norm
@@ -213,6 +217,8 @@ pub fn pitch_to_stft(p: librosa.Array, options: PitchToStftOptions = .{}) -> lib
     if o.n_pitches is .Some(n) && n != bands {
         fail inverse_bad("Number of pitch bands in P ($bands) does not match n_pitches ($n)")
     }
+    librosa.feature.spectral_size("n_fft", o.n_fft)?
+    librosa.feature.spectral_size("bins_per_octave", o.bins_per_octave)?
     let basis = librosa.filters.pitch_filterbank(.Fft { sr: o.sr, n_fft: o.n_fft }, .{
         n_pitches: bands, fmin: o.fmin, intervals: o.intervals.clone(), bins_per_octave: o.bins_per_octave
         tuning: o.tuning, window: o.filter_window, norm: o.norm

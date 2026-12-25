@@ -95,6 +95,7 @@ save("rms_Sodd", feature.rms(S=S, frame_length=257, dtype=np.float64))
 save("zcr", feature.zero_crossing_rate(y, frame_length=200, hop_length=300))
 save("zcr_left", feature.zero_crossing_rate(y, frame_length=201, hop_length=310, center=False, pad=True, zero_pos=False, threshold=0.2, ref_magnitude=np.max))
 save("zcr_median", feature.zero_crossing_rate(y, frame_length=201, hop_length=310, threshold=0.4, ref_magnitude=np.median))
+save("zcr_mean", feature.zero_crossing_rate(y, frame_length=64, hop_length=300, threshold=0.7, ref_magnitude=np.mean, pad=True))
 save("zcr_default", feature.zero_crossing_rate(y[0]))
 
 # Other frequency scales
@@ -117,6 +118,11 @@ save("chroma_C_opt", feature.chroma_cqt(C=C, bins_per_octave=20, n_chroma=10, fm
 save("chroma_C_none", feature.chroma_cqt(C=C, bins_per_octave=None, norm=None, threshold=None))
 save("cens_C", feature.chroma_cens(C=C, bins_per_octave=12))
 save("cens_C_opt", feature.chroma_cens(C=C, bins_per_octave=24, fmin=70, norm=None, win_len_smooth=4, smoothing_window="hamming"))
+# The ends of a Blackman window are rounding errors, which do not take part in the smoothing.
+CS = C.copy()
+CS[0, :, 2] = 0
+save("CS", CS)
+save("cens_C_blackman", feature.chroma_cens(C=CS, bins_per_octave=12, norm=1, win_len_smooth=1, smoothing_window="blackman"))
 save("cens_C_raw", feature.chroma_cens(C=C, bins_per_octave=24, win_len_smooth=None))
 save("chroma_V", feature.chroma_vqt(V=C, intervals="ji3", bins_per_octave=10))
 save("chroma_V_opt", feature.chroma_vqt(V=C, intervals=[1, 1.25, 1.5, 1.8], fmin=100, norm=1, threshold=9.0))

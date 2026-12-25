@@ -117,3 +117,21 @@ test "tuning and piptrack refuse bad arguments" {
     let quiet = librosa.piptrack(.Audio(librosa.Array.zeros([4096])), .{ fmin: nan, fmax: nan })?
     assert quiet.pitches.max() == 0.0
 }
+
+test "piptrack finds tones" {
+    for freq in [110.0f64, 220.0, 440.0, 880.0] {
+        for n_fft in [1024u64, 2048] {
+            let y = librosa.tone(freq, .{ duration: .Some(0.2) })?
+            let s = librosa.stft(y, .{ n_fft, center: false })?.abs()
+            let p = librosa.piptrack(.Spectrogram(s), .{ fmin: 100.0 })?
+            let n: u64 = 0
+            for i in 0..p.magnitudes.len() {
+                if p.magnitudes.data[i] > 0.0 {
+                    n += 1
+                    assert (p.pitches.data[i] / freq).log2().abs() <= 1e-2
+                }
+            }
+            assert n > 0
+        }
+    }
+}

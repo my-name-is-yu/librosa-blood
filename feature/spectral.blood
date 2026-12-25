@@ -6,18 +6,42 @@ priv fn spectral_magnitudes(
     window: librosa.signal.Window, center: bool, pad_mode: librosa.util.PadMode
 ) -> librosa.Spectrogram fails { librosa.Error } {
     let r = spectral_input(source, n_fft, hop_length, win_length, window, center, pad_mode, 1.0)?
-    for x in r.s.data { if x < 0.0 { fail spectral_bad("the feature is only defined with non-negative energies") } }
+    let low: f64 = 0.0
+    for x in r.s.data { low = if x < low { x } else { low } }
+    if low < 0.0 { fail spectral_bad("the feature is only defined with non-negative energies") }
     r
 }
 
-/// The frequency of every element of `r.s`: `freq`, or the FFT frequencies by default.
-priv fn spectral_frequencies(
+/// The frequencies of the elements of a spectrogram.
+priv struct SpectralGrid {
+    /// One frequency per bin, or one per element.
+    freq: Vec<f64>
+    bins: u64
+    varying: bool
+}
+
+/// `freq`, or the FFT frequencies by default, for the elements of `r.s`.
+priv fn spectral_grid(
     freq: Option<librosa.Array>, sr: f64, r: librosa.Spectrogram
-) -> librosa.Array fails { librosa.Error } {
-    if freq is .Some(f) && f.ndim() != 1 { return librosa.util.broadcast_to(f, r.s.shape)? }
+) -> SpectralGrid fails { librosa.Error } {
+    let bins = r.s.rows()
+    if freq is .Some(f) && f.ndim() != 1 {
+        return SpectralGrid { freq: librosa.util.broadcast_to(f, r.s.shape)?.data, bins, varying: true }
+    }
     let f = spectral_axis(freq, sr, r.n_fft)?
-    let n = f.len()
-    librosa.util.broadcast_to(librosa.Array.new([n, 1], move f), r.s.shape)?
+    if f.len() == 1 { f = Vec.filled<f64>(bins, f[0]) }
+    if f.len() != bins { fail spectral_bad("got ${f.len()} frequencies for $bins bins") }
+    SpectralGrid { freq: move f, bins, varying: false }
+}
+
+/// Fills `row` with the frequencies of row `i`, counted over all matrices.
+priv fn SpectralGrid.load(g: SpectralGrid, i: u64, mut row: [f64]) {
+    if g.varying {
+        row.copy_from(g.freq.view_of()[i * row.len()..(i + 1) * row.len()])
+        return
+    }
+    let f = g.freq[i % g.bins]
+    for v in mut row { v = f }
 }
 
 /// `freq`, which must have one axis, or the FFT frequencies by default.
@@ -37,22 +61,27 @@ priv fn spectral_shape(shape: [u64], n: u64) -> Vec<u64> {
     s
 }
 
-/// The sum of `term(i)` over the elements `i` of each column of an array of `shape`: `(.., 1, n_frames)`.
-priv fn spectral_sum(shape: [u64], term: u64 -> f64 from { term }) -> librosa.Array {
+/// Calls `add(i, sums)` for each row `i` of an array of `shape`, counted over all matrices. The sums, one per
+/// column of the matrix, start at 0 and make up the result, `(.., 1, n_frames)`.
+priv fn spectral_sum(shape: [u64], add: (u64, mut [f64]) -> () from { add }) -> librosa.Array {
     let out = librosa.Array.zeros(spectral_shape(shape, 1))
-    let (rows, cols, batches) = (shape[shape.len() - 2], out.cols(), out.batches())
-    let sums = out.data.view_of_mut()
-    for b in 0..batches {
-        for k in 0..rows {
-            let from = (b * rows + k) * cols
-            for t in 0..cols { sums[b * cols + t] += term(from + t) }
-        }
-    }
+    let (rows, cols) = (shape[shape.len() - 2], out.cols())
+    for i in 0..rows * out.batches() { add(i, mut out.data.slice_mut(i / rows * cols, (i / rows + 1) * cols)) }
     out
 }
 
-priv fn spectral_unit_columns(s: librosa.Array) -> librosa.Array fails { librosa.Error } {
-    librosa.util.normalize(s, .{ norm: .Some(.P(1.0)), axis: .Some(-2) })?
+/// The sum of each column, or 1 where it is so small that `librosa.util.normalize` leaves the column alone.
+priv fn spectral_totals(s: librosa.Array) -> librosa.Array fails { librosa.Error } {
+    // Infinities and NaN leave a NaN here.
+    let probe: f64 = 0.0
+    for x in s.data { probe += x - x }
+    if probe != 0.0 { fail spectral_bad("the spectrogram must be finite") }
+    let out = spectral_sum(s.shape, { i, mut sums =>
+        let row = s.row(i)
+        for t in 0..row.len() { sums[t] += row[t] }
+    })
+    for x in mut out.data { if x < librosa.util.tiny() { x = 1.0 } }
+    out
 }
 
 pub struct SpectralCentroidOptions {
@@ -74,13 +103,17 @@ pub fn spectral_centroid(
 ) -> librosa.Array fails { librosa.Error } {
     let o = options
     let r = spectral_magnitudes(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode)?
-    spectral_mean(r.s, spectral_frequencies(o.freq, o.sr, r)?)?
+    spectral_mean(r.s, spectral_totals(r.s)?, spectral_grid(o.freq, o.sr, r)?)
 }
 
-priv fn spectral_mean(s: librosa.Array, freq: librosa.Array) -> librosa.Array fails { librosa.Error } {
-    let p = spectral_unit_columns(s)?
-    let (ps, fs) = (p.data.view_of(), freq.data.view_of())
-    spectral_sum(s.shape, { i => fs[i] * ps[i] })
+/// The mean of `freq` over each column, weighted by `s / totals`.
+priv fn spectral_mean(s: librosa.Array, totals: librosa.Array, freq: SpectralGrid) -> librosa.Array {
+    let f = Vec.filled<f64>(s.cols(), 0.0)
+    spectral_sum(s.shape, { i, mut sums =>
+        freq.load(i, mut f)
+        let (row, total) = (s.row(i), totals.row(i / s.rows()))
+        for t in 0..row.len() { sums[t] += f[t] * (row[t] / total[t]) }
+    })
 }
 
 pub struct SpectralBandwidthOptions {
@@ -109,18 +142,28 @@ pub fn spectral_bandwidth(
     let o = options
     if o.p == 0.0 { fail spectral_bad("p must not be zero") }
     let r = spectral_magnitudes(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode)?
-    let freq = spectral_frequencies(o.freq, o.sr, r)?
+    let freq = spectral_grid(o.freq, o.sr, r)?
+    let s = move r.s
+    let ones = librosa.Array.filled(spectral_shape(s.shape, 1), 1.0)
+    let totals = if o.norm || o.centroid.is_none() { spectral_totals(s)? } else { ones.clone() }
     let middle = match o.centroid {
-        .Some(c) => librosa.util.broadcast_to(c, r.s.shape)?
-        .None => librosa.util.broadcast_to(spectral_mean(r.s, freq)?, r.s.shape)?
+        .Some(c) => librosa.util.broadcast_to(c, s.shape)?
+        .None => spectral_mean(s, totals, freq)
     }
-    let s = if o.norm { spectral_unit_columns(r.s)? } else { r.s.clone() }
-    let (ss, fs, ms, p) = (s.data.view_of(), freq.data.view_of(), middle.data.view_of(), o.p)
-    let sum = if p == 2.0 {
-        spectral_sum(s.shape, { i => ss[i] * (fs[i] - ms[i]) * (fs[i] - ms[i]) })
-    } else {
-        spectral_sum(s.shape, { i => ss[i] * (fs[i] - ms[i]).abs().pow(p) })
-    }
+    if !o.norm { totals = move ones }
+    let p = o.p
+    let f = Vec.filled<f64>(s.cols(), 0.0)
+    // A given centroid may differ from bin to bin.
+    let each = middle.rows() == s.rows()
+    let sum = spectral_sum(s.shape, { i, mut sums =>
+        freq.load(i, mut f)
+        let (row, total, m) = (s.row(i), totals.row(i / s.rows()), middle.row(if each { i } else { i / s.rows() }))
+        if p == 2.0 {
+            for t in 0..row.len() { sums[t] += row[t] / total[t] * (f[t] - m[t]) * (f[t] - m[t]) }
+        } else {
+            for t in 0..row.len() { sums[t] += row[t] / total[t] * (f[t] - m[t]).abs().pow(p) }
+        }
+    })
     for x in mut sum.data { x = x.pow(1.0 / p) }
     sum
 }
@@ -235,17 +278,29 @@ pub fn spectral_rolloff(
         fail spectral_bad("roll_percent must lie in the range (0, 1)")
     }
     let r = spectral_magnitudes(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode)?
-    let freq = spectral_frequencies(o.freq, o.sr, r)?
+    let freq = spectral_grid(o.freq, o.sr, r)?
     let (bins, cols) = (r.s.rows(), r.s.cols())
     let out = librosa.Array.filled(spectral_shape(r.s.shape, 1), std.f64.NAN)
+    let f = Vec.filled<f64>(cols, 0.0)
     for b in 0..r.s.batches() {
-        let at = b * bins * cols
-        for i in at + cols..at + bins * cols { r.s.data[i] += r.s.data[i - cols] }
-        for i in at..at + bins * cols {
-            let t = i % cols
-            if r.s.data[i] < o.roll_percent * r.s.data[at + (bins - 1) * cols + t] { continue }
-            let best = out.data[b * cols + t]
-            if best.is_nan() || freq.data[i] < best { out.data[b * cols + t] = freq.data[i] }
+        let sums = Vec.filled<f64>(cols, 0.0)
+        for i in b * bins..(b + 1) * bins {
+            let row = r.s.data.slice_mut(i * cols, (i + 1) * cols)
+            for t in 0..cols {
+                sums[t] += row[t]
+                row[t] = sums[t]
+            }
+        }
+        for t in 0..cols { sums[t] *= o.roll_percent }
+        let best = out.data.slice_mut(b * cols, (b + 1) * cols)
+        for i in b * bins..(b + 1) * bins {
+            freq.load(i, mut f)
+            let row = r.s.row(i)
+            // NaN counts as reaching the threshold, as in NumPy.
+            for t in 0..cols {
+                let better = !(row[t] < sums[t]) && (best[t].is_nan() || f[t] < best[t])
+                best[t] = if better { f[t] } else { best[t] }
+            }
         }
     }
     out
@@ -273,25 +328,118 @@ pub fn spectral_flatness(
     if !(o.amin > 0.0) { fail spectral_bad("amin must be strictly positive") }
     let r = spectral_magnitudes(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode)?
     for x in mut r.s.data { x = o.amin.maximum(if o.power == 2.0 { x * x } else { x.pow(o.power) }) }
-    let xs = r.s.data.view_of()
-    let logs = spectral_sum(r.s.shape, { i => xs[i].ln() })
-    let sums = spectral_sum(r.s.shape, { i => xs[i] })
+    let logs = spectral_log_sums(r.s)
+    let sums = spectral_sum(r.s.shape, { i, mut sums =>
+        let row = r.s.row(i)
+        for t in 0..row.len() { sums[t] += row[t] }
+    })
     let n = r.s.rows().to_f64()
     librosa.Array.new(logs.shape.clone(), [(logs.data[t] / n).exp() / (sums.data[t] / n) for t in 0..logs.len()])
+}
+
+priv const SPECTRAL_FRACTION: u64 = (1 << 52) - 1
+priv const SPECTRAL_ONE: u64 = 1023 << 52
+
+/// The sum of the logarithms of each column of `s`, whose elements are positive or NaN: `(.., 1, n_frames)`.
+priv fn spectral_log_sums(s: librosa.Array) -> librosa.Array {
+    for x in s.data {
+        if !(x >= librosa.util.tiny() && x.is_finite()) {
+            return spectral_sum(s.shape, { i, mut sums =>
+                let row = s.row(i)
+                for t in 0..row.len() { sums[t] += row[t].ln() }
+            })
+        }
+    }
+    // One logarithm per column: that of the product of the mantissas, which lie in [1, 2). The exponents are summed.
+    let (bins, cols) = (s.rows(), s.cols())
+    let (product, exponent) = (Vec.filled<f64>(cols, 1.0), Vec.filled<u64>(cols, 0))
+    spectral_sum(s.shape, { i, mut sums =>
+        let row = s.row(i)
+        for t in 0..cols {
+            let bits = row[t].to_bits()
+            exponent[t] = exponent[t].wrapping_add(bits >> 52)
+            product[t] *= std.f64.from_bits(bits & SPECTRAL_FRACTION | SPECTRAL_ONE)
+        }
+        let k = i % bins + 1
+        // The product of 1000 mantissas is below 2^1000.
+        if k % 1000 == 0 || k == bins {
+            for t in 0..cols {
+                sums[t] += product[t].ln()
+                product[t] = 1.0
+            }
+        }
+        if k == bins {
+            for t in 0..cols {
+                sums[t] += (exponent[t].to_f64() - 1023.0 * bins.to_f64()) * 0.6931471805599453
+                exponent[t] = 0
+            }
+        }
+    })
 }
 
 /// Frame lengths above this are refused, which keeps index arithmetic from overflowing.
 priv const SPECTRAL_MAX_FRAME: u64 = 1 << 40
 
-/// The frames `(.., frame_length, n_frames)` of a signal, padded by half a frame on both sides if `center`.
+/// Refuses sizes of a filter bank or a transform for which no result fits in memory.
+fn spectral_size(name: str, n: u64) fails { librosa.Error } {
+    if n > 1 << 24 { fail spectral_bad("$name=$n is too large") }
+}
+
+/// The frames of a signal. Frame `t` of channel `b` is `y.row(b)[t * hop..t * hop + size]`.
+priv struct SpectralFrames {
+    /// The signal, padded by half a frame on both sides if it is centred.
+    y: librosa.Array
+    size: u64
+    hop: u64
+    /// Frames per channel.
+    count: u64
+    /// The shape `(.., 1, n_frames)` of a feature.
+    shape: Vec<u64>
+}
+
 priv fn spectral_frames(
     y: librosa.Array, frame_length: u64, hop_length: u64, center: bool, mode: librosa.util.PadMode
-) -> librosa.Array fails { librosa.Error } {
+) -> SpectralFrames fails { librosa.Error } {
     librosa.util.valid_audio(y)?
     if frame_length > SPECTRAL_MAX_FRAME { fail spectral_bad("frame_length=$frame_length is too large") }
-    if !center { return librosa.util.frame(y, frame_length, hop_length)? }
-    let padded = librosa.util.pad(y, frame_length / 2, frame_length / 2, .{ mode })?
-    librosa.util.frame(padded, frame_length, hop_length)?
+    let half = if center { frame_length / 2 } else { 0 }
+    if frame_length == 0 || y.cols() + 2 * half < frame_length {
+        fail spectral_bad("Input is too short (n=${y.cols()}) for frame_length=$frame_length")
+    }
+    if hop_length == 0 { fail spectral_bad("Invalid hop_length: 0") }
+    let padded = if center { librosa.util.pad(y, half, half, .{ mode })? } else { y.clone() }
+    let count = 1 + (padded.cols() - frame_length) / hop_length
+    let shape = y.shape.clone()
+    shape[shape.len() - 1] = 1
+    shape.push(count)
+    SpectralFrames { y: move padded, size: frame_length, hop: hop_length, count, shape: move shape }
+}
+
+/// `f` of every frame.
+priv fn SpectralFrames.map(x: SpectralFrames, f: [f64] -> f64 from { f }) -> librosa.Array {
+    let out: Vec<f64> = Vec.with_capacity(librosa.shape_size(x.shape))
+    for b in 0..librosa.shape_size(x.shape.view_of()[..x.shape.len() - 2]) {
+        let row = x.y.row(b)
+        for t in 0..x.count { out.push(f(row[t * x.hop..t * x.hop + x.size])) }
+    }
+    librosa.Array.new(x.shape.clone(), move out)
+}
+
+/// The sum of the squares of `xs`.
+priv fn spectral_energy(xs: [f64]) -> f64 {
+    // Eight running sums let the compiler use vector instructions.
+    let sums: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let whole = xs.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        let part = xs[i..i + 8]
+        for k in 0u64..8 { sums[k] += part[k] * part[k] }
+        i += 8
+    }
+    let sum = 0.0
+    for v in sums { sum += v }
+    for x in xs[whole..] { sum += x * x }
+    sum
 }
 
 @derive(Copy)
@@ -311,10 +459,7 @@ pub fn rms(source: librosa.SpectrogramSource, options: RmsOptions = .{}) -> libr
     let out = match source {
         .Audio(y) => {
             let x = spectral_frames(y, n, options.hop_length, options.center, options.pad_mode)?
-            let xs = x.data.view_of()
-            let sum = spectral_sum(x.shape, { i => xs[i] * xs[i] })
-            for v in mut sum.data { v /= n.to_f64() }
-            move sum
+            x.map({ xs => spectral_energy(xs) / n.to_f64() })
         }
         .Spectrogram(s) => {
             if s.ndim() < 2 { fail spectral_bad("a spectrogram must have at least two axes") }
@@ -322,15 +467,19 @@ pub fn rms(source: librosa.SpectrogramSource, options: RmsOptions = .{}) -> libr
             if n == 0 || bins != n / 2 + 1 {
                 fail spectral_bad("frame_length=$n does not match a spectrogram with $bins bins")
             }
-            let x = s.map({ v => v * v })
-            for i in 0..x.len() {
-                // The first bin, and for even frames the last, stand for one frequency and not for a pair.
-                let k = i / s.cols() % bins
-                if k == 0 || (n % 2 == 0 && k == bins - 1) { x.data[i] *= 0.5 }
+            let sum = librosa.Array.zeros(spectral_shape(s.shape, 1))
+            let cols = s.cols()
+            let scale = 2.0 / (n.to_f64() * n.to_f64())
+            for b in 0..s.batches() {
+                let sums = sum.data.slice_mut(b * cols, (b + 1) * cols)
+                for k in 0..bins {
+                    let row = s.row(b * bins + k)
+                    // The first bin, and for even frames the last, stand for one frequency and not for a pair.
+                    let w = if k == 0 || (n % 2 == 0 && k == bins - 1) { 0.5 } else { 1.0 }
+                    for t in 0..cols { sums[t] += w * (row[t] * row[t]) }
+                }
             }
-            let xs = x.data.view_of()
-            let sum = spectral_sum(s.shape, { i => xs[i] })
-            for v in mut sum.data { v = 2.0 * v / (n.to_f64() * n.to_f64()) }
+            for v in mut sum.data { v *= scale }
             move sum
         }
     }
@@ -362,13 +511,12 @@ pub fn poly_features(
     let (bins, cols) = (r.s.rows(), r.s.cols())
     if o.order > 1000 { fail spectral_bad("order=${o.order} is too large") }
     if o.freq is .Some(f) && !f.data.all({ x => x.is_finite() }) { fail spectral_bad("freq must be finite") }
-    if !(o.freq is .Some(f) && f.ndim() != 1) {
-        let freq = spectral_axis(o.freq, o.sr, r.n_fft)?
-        if freq.len() != bins { fail spectral_bad("got ${freq.len()} frequencies for $bins bins") }
-        if !freq.all({ x => x.is_finite() }) { fail spectral_bad("sr=${o.sr} must be finite") }
-        return spectral_project(librosa.linalg.polyfit_matrix(freq, o.order)?, r.s)?
+    let freq = if o.freq is .Some(f) && f.ndim() != 1 { librosa.util.broadcast_to(f, r.s.shape)? } else {
+        let f = spectral_axis(o.freq, o.sr, r.n_fft)?
+        if f.len() != bins { fail spectral_bad("got ${f.len()} frequencies for $bins bins") }
+        if !f.all({ x => x.is_finite() }) { fail spectral_bad("sr=${o.sr} must be finite") }
+        return spectral_project(librosa.linalg.polyfit_matrix(f, o.order)?, r.s)?
     }
-    let freq = spectral_frequencies(o.freq, o.sr, r)?
     let out = librosa.Array.zeros(spectral_shape(r.s.shape, o.order + 1))
     for b in 0..r.s.batches() {
         for t in 0..cols {
@@ -399,13 +547,28 @@ pub fn zero_crossing_rate(
     y: librosa.Array, options: ZeroCrossingRateOptions = .{}
 ) -> librosa.Array fails { librosa.Error } {
     let o = options
-    let frames = spectral_frames(y, o.frame_length, o.hop_length, o.center, .Edge)?.transpose()
-    let hits = librosa.zero_crossings(frames, .{
-        threshold: o.threshold, ref_magnitude: o.ref_magnitude, pad: o.pad, zero_pos: o.zero_pos
+    let x = spectral_frames(y, o.frame_length, o.hop_length, o.center, .Edge)?
+    if x.y.len() == 0 { return librosa.Array.zeros(x.shape.clone()) }
+    // Any other reference than a number counts a sample once for every frame that it is in.
+    let reference = if o.ref_magnitude is .Value(v) { v } else {
+        let all: Vec<f64> = Vec.with_capacity(librosa.shape_size(x.shape) * x.size)
+        x.map({ xs =>
+            for v in xs { all.push(v.abs()) }
+            0.0
+        })
+        match o.ref_magnitude {
+            .Value(v) => v
+            .Max => all[librosa.util.argmax(all)?]
+            .Mean => spectral_average(all)
+            .Median => librosa.util.median(all)
+        }
+    }
+    let hits = librosa.zero_crossings(x.y, .{
+        threshold: o.threshold, ref_magnitude: .Value(reference), pad: false, zero_pos: o.zero_pos
     })?
-    let shape = y.shape.clone()
-    let count = hits.rows()
-    shape[shape.len() - 1] = 1
-    shape.push(count)
-    librosa.util.reduce_axis(hits, -1, spectral_average)?.reshape(move shape)
+    // The first sample of a frame has no predecessor in it; `pad` says what it counts as.
+    let first = if o.pad { 1.0 } else { 0.0 }
+    let counted = SpectralFrames { y: move hits, size: x.size, hop: x.hop, count: x.count, shape: x.shape.clone() }
+    // Every sample is 0 or 1, and so its own square.
+    counted.map({ xs => (first - xs[0] + spectral_energy(xs)) / xs.len().to_f64() })
 }

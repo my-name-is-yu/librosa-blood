@@ -147,7 +147,8 @@ pub struct ConvolveNdOptions {
 }
 
 /// `scipy.ndimage.convolve` with a kernel that spans at most the last two axes: each matrix of
-/// `x` is convolved with `kernel`, whose leading axes must have size 1.
+/// `x` is convolved with `kernel`, whose leading axes must have size 1. As in SciPy, weights that are NaN
+/// or no larger than the machine epsilon do not count, not even against NaN or infinity in `x`.
 pub fn convolve_nd(x: librosa.Array, kernel: librosa.Array, opts: ConvolveNdOptions = .{}) -> librosa.Array fails { librosa.Error } {
     require_samples(x)?
     let (kr, kc) = (kernel.rows(), kernel.cols())
@@ -157,6 +158,10 @@ pub fn convolve_nd(x: librosa.Array, kernel: librosa.Array, opts: ConvolveNdOpti
     if kr > 1 && x.ndim() < 2 { fail bad_parameter("the kernel has more dimensions than the input") }
     let w = kernel.data.clone()
     w.reverse()
+    for v in mut w { if !(v.abs() > std.f64.EPSILON) { v = 0.0 } }
+    // The part of each kernel row that holds its weights: rotated kernels are mostly zero.
+    let spans = [kernel_span(w.view_of()[k * kc..(k + 1) * kc]) for k in 0..kr]
+    let plain = opts.cval.is_finite() && x.data.all({ v => v.is_finite() })
     let (rows, cols) = (x.rows(), x.cols())
     // One output row needs `kr` extended input rows; a fill row is all `cval`.
     let (top, left) = (kernel_reach(kr, opts.origin_rows)?, kernel_reach(kc, opts.origin_cols)?)
@@ -170,11 +175,18 @@ pub fn convolve_nd(x: librosa.Array, kernel: librosa.Array, opts: ConvolveNdOpti
         for r in 0..rows {
             let dst = out.data.slice_mut((b * rows + r) * cols, (b * rows + r + 1) * cols)
             for k in 0..kr {
-                let row = w.view_of()[k * kc..(k + 1) * kc]
+                let (lo, hi) = spans[k]
+                if lo == hi { continue }
+                let row = w.view_of()[k * kc + lo..k * kc + hi]
                 match opts.mode.index((r + k).to_i64() - top.to_i64(), rows) {
                     .Some(s) => {
-                        let src = ext.view_of()[s * width..(s + 1) * width]
-                        for c in 0..cols { dst[c] += dot(src[c..c + kc], row) }
+                        let src = ext.view_of()[s * width + lo..s * width + hi + cols - 1]
+                        for j in 0..row.len() {
+                            let v = row[j]
+                            if v == 0.0 && !plain { continue }
+                            let from = src[j..j + cols]
+                            for c in 0..cols { dst[c] += v * from[c] }
+                        }
                     }
                     .None => {
                         let fill = opts.cval * total(row)
@@ -185,6 +197,14 @@ pub fn convolve_nd(x: librosa.Array, kernel: librosa.Array, opts: ConvolveNdOpti
         }
     }
     out
+}
+
+/// The range between the first and the last non-zero element.
+priv fn kernel_span(row: [f64]) -> (u64, u64) {
+    let (lo, hi) = (0u64, row.len())
+    while hi > 0 && row[hi - 1] == 0.0 { hi -= 1 }
+    while lo < hi && row[lo] == 0.0 { lo += 1 }
+    (lo, hi)
 }
 
 /// How many samples before the current one a kernel of `size` covers.
