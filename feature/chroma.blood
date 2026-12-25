@@ -86,7 +86,7 @@ pub fn chroma_cqt(
                 sr: o.sr, hop_length: o.hop_length, fmin: o.fmin, n_bins: .Some(chroma_bins(o.n_octaves, bins_per_octave)?)
                 bins_per_octave, tuning: o.tuning
             }
-            (match o.cqt_mode { .Full => librosa.cqt(y, cq)?, .Hybrid => fail .Unsupported { message: "TODO" } }).abs()
+            match o.cqt_mode { .Full => librosa.cqt(y, cq)?.abs(), .Hybrid => librosa.hybrid_cqt(y, cq)? }
         }
     }
     let folding = librosa.filters.PitchToChromaOptions {
