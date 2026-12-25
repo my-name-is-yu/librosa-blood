@@ -3,6 +3,10 @@ namespace librosa.tests
 priv fn cqt_fix(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
     librosa.testkit.real("cqt/$name")?
 }
+/// The first channel of the test signal.
+priv fn cqt_y() -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.Array.from_slice(cqt_fix("y2")?.row(0))
+}
 /// Python rounds its wavelets to complex64, which leaves errors of about 1e-7. The fixtures named `f32_*` are
 /// its real output; the others come from a Python made not to round, so that they can be compared more closely.
 priv fn cqt_cdiff(
@@ -12,9 +16,16 @@ priv fn cqt_cdiff(
     if d.is_empty() { "" } else { "$name: $d" }
 }
 
+priv fn cqt_diff(
+    got: librosa.Array, name: str, rtol: f64 = 1e-9, atol: f64 = 1e-10
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, cqt_fix(name)?, rtol, atol)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+
 test "cqt matches librosa" {
     provide { std.sys.Host } {
-        let (y, y2) = (cqt_fix("y")?, cqt_fix("y2")?)
+        let (y, y2) = (cqt_y()?, cqt_fix("y2")?)
         let base = librosa.CqtOptions { sr: 8000.0, hop_length: 256, res_type: .Fft }
         assert cqt_cdiff(librosa.cqt(y, .{ n_bins: .Some(72), ..base.clone() })?, "cqt_plain")? == ""
         let r = librosa.cqt(y, .{ n_bins: .Some(72), res_type: .Polyphase, ..base.clone() })?
@@ -49,19 +60,21 @@ test "cqt matches librosa" {
             n_bins: .Some(13), fmin: .Some(150.0), norm: .None, sparsity: 0.0, pad_mode: .Edge, ..base.clone()
         })?
         assert cqt_cdiff(r, "cqt_nonorm")? == ""
+        r = librosa.cqt(y, .{ n_bins: .Some(20), fmin: .Some(200.0), tuning: .None, ..base.clone() })?
+        assert cqt_cdiff(r, "cqt_tuned")? == ""
     }
 }
 
 test "the default resampler of cqt comes close to soxr" {
     provide { std.sys.Host } {
-        let r = librosa.cqt(cqt_fix("y")?, .{ sr: 8000.0, hop_length: 256, n_bins: .Some(72) })?
+        let r = librosa.cqt(cqt_y()?, .{ sr: 8000.0, hop_length: 256, n_bins: .Some(72) })?
         assert cqt_cdiff(r, "cqt_soxr", 0.0, 1e-3)? == ""
     }
 }
 
 test "vqt matches librosa" {
     provide { std.sys.Host } {
-        let y = cqt_fix("y")?
+        let y = cqt_y()?
         let base = librosa.VqtOptions { sr: 8000.0, hop_length: 256, res_type: .Fft }
         let r = librosa.vqt(y, .{ n_bins: .Some(60), fmin: .Some(50.0), ..base.clone() })?
         assert cqt_cdiff(r, "vqt_erb")? == ""
@@ -78,5 +91,219 @@ test "vqt matches librosa" {
             n_bins: .Some(9), fmin: .Some(200.0), intervals: .Ratios([1.0, 1.5, 1.25, 1.75]), gamma: .Some(0.0), ..base.clone()
         })?
         assert cqt_cdiff(r, "vqt_ratios")? == ""
+    }
+}
+
+test "pseudo_cqt and hybrid_cqt match librosa" {
+    provide { std.sys.Host } {
+        let (y, y2) = (cqt_y()?, cqt_fix("y2")?)
+        let base = librosa.CqtOptions { sr: 8000.0, hop_length: 256, res_type: .Fft }
+        let r = librosa.pseudo_cqt(y, .{ n_bins: .Some(30), fmin: .Some(150.0), ..base.clone() })?
+        assert cqt_diff(r, "pseudo_plain")? == ""
+        r = librosa.pseudo_cqt(y2, .{
+            n_bins: .None
+            fmin: .Some(300.0)
+            bins_per_octave: 9
+            scale: false
+            tuning: .Some(0.2)
+            hop_length: 500
+            norm: .Some(2.0)
+            ..base.clone()
+        })?
+        assert cqt_diff(r, "pseudo_stereo")? == ""
+        r = librosa.pseudo_cqt(y, .{
+            n_bins: .Some(1)
+            fmin: .Some(200.0)
+            sparsity: 0.1
+            window: .Hamming
+            pad_mode: .Reflect
+            filter_scale: 0.7
+            ..base.clone()
+        })?
+        assert cqt_diff(r, "pseudo_one")? == ""
+        r = librosa.hybrid_cqt(y2, .{ n_bins: .Some(50), fmin: .Some(100.0), tuning: .Some(0.2), ..base.clone() })?
+        assert cqt_diff(r, "hybrid_both")? == ""
+        r = librosa.hybrid_cqt(y, .{ n_bins: .None, fmin: .Some(100.0), scale: false, sparsity: 0.05, ..base.clone() })?
+        assert cqt_diff(r, "hybrid_raw")? == ""
+        r = librosa.hybrid_cqt(y, .{ n_bins: .Some(10), fmin: .Some(100.0), hop_length: 100, ..base.clone() })?
+        assert cqt_diff(r, "hybrid_full")? == ""
+        r = librosa.hybrid_cqt(y, .{ n_bins: .Some(10), fmin: .Some(800.0), tuning: .None, ..base.clone() })?
+        assert cqt_diff(r, "hybrid_pseudo")? == ""
+    }
+}
+
+test "icqt matches librosa" {
+    provide { std.sys.Host } {
+        let c = librosa.testkit.complex("cqt/c")?
+        let base = librosa.IcqtOptions { sr: 8000.0, hop_length: 256, fmin: .Some(60.0), res_type: .Fft }
+        let r = librosa.icqt(c, base)?
+        assert cqt_diff(r, "icqt_plain")? == ""
+        assert cqt_diff(librosa.icqt(c.batch(1), base)?, "f32_icqt", 0.0, 1e-6)? == ""
+        r = librosa.icqt(c.batch(1), .{ length: .Some(2900), res_type: .Polyphase, ..base.clone() })?
+        assert cqt_diff(r, "icqt_length")? == ""
+        r = librosa.icqt(c.batch(0), .{ length: .Some(700), scale: false, ..base.clone() })?
+        assert cqt_diff(r, "icqt_short")? == ""
+        r = librosa.icqt(c.batch(0), .{
+            bins_per_octave: 15
+            tuning: 0.3
+            filter_scale: 0.6
+            norm: .Some(2.0)
+            sparsity: 0.1
+            window: .Hamming
+            hop_length: 146
+            ..base.clone()
+        })?
+        assert cqt_diff(r, "icqt_opts")? == ""
+        let top = librosa.CArray.new([1, c.cols()], c.row(0).to_vec())
+        r = librosa.icqt(top, .{ length: .Some(0), ..base.clone() })?
+        assert cqt_diff(r, "icqt_zero")? == ""
+        // The package has its own sinc resampler in place of soxr. They ring differently where the octaves
+        // start and stop abruptly.
+        r = librosa.icqt(c.batch(0), .{ res_type: .SoxrHq, ..base.clone() })?
+        assert cqt_diff(r, "icqt_soxr", 0.0, 0.05)? == ""
+        let inner = librosa.Array.from_slice(r.data.view_of()[150..r.len() - 150])
+        let want = librosa.Array.from_slice(cqt_fix("icqt_soxr")?.data.view_of()[150..r.len() - 150])
+        assert librosa.testkit.diff(inner, want, 0.0, 2e-4) == ""
+    }
+}
+
+test "griffinlim_cqt matches librosa from zero phases" {
+    provide { std.sys.Host } {
+        let m = librosa.testkit.complex("cqt/c")?.abs()
+        let base = librosa.GriffinLimCqtOptions {
+            n_iter: 3, sr: 8000.0, hop_length: 256, fmin: .Some(60.0), res_type: .Fft, init: .Zero
+        }
+        // Python keeps the phases in complex64.
+        assert cqt_diff(librosa.griffinlim_cqt(m.batch(1), base)?, "gl_zero", 0.0, 1e-5)? == ""
+        let r = librosa.griffinlim_cqt(m.batch(0), .{
+            n_iter: 2, momentum: 0.0, length: .Some(2816), pad_mode: .Reflect, scale: false, ..base.clone()
+        })?
+        assert cqt_diff(r, "gl_plain", 0.0, 1e-5)? == ""
+        r = librosa.griffinlim_cqt(m.batch(0), .{ n_iter: 0, tuning: 0.1, ..base.clone() })?
+        assert cqt_diff(r, "gl_none")? == ""
+        // Random phases depend on the seed alone.
+        let random = librosa.GriffinLimCqtOptions { init: .Random, seed: 5, ..base.clone() }
+        r = librosa.griffinlim_cqt(m, random)?
+        assert r == librosa.griffinlim_cqt(m, random)?
+        assert r != librosa.griffinlim_cqt(m, .{ seed: 6, ..random.clone() })?
+    }
+}
+
+test "icqt undoes cqt in the middle of the signal" {
+    let sr = 16000.0
+    let phase = 0.0
+    let samples: Vec<f64> = []
+    // A sweep from C2 to C4 within a second and a half.
+    for i in 0..24000u64 {
+        phase += 2.0 * std.f64.PI * 65.4 * (2.0 * i.to_f64() / 24000.0).exp2() / sr
+        samples.push(phase.sin())
+    }
+    let y = librosa.Array.from_vec(move samples)
+    for (scale, hop_length) in [(true, 384u64), (false, 512u64)] {
+        let c = librosa.cqt(y, .{ sr, hop_length, scale })?
+        let back = librosa.icqt(c, .{ sr, hop_length, scale, length: .Some(24000) })?
+        assert back.shape == y.shape
+        let sum = 0.0
+        for i in 8000..16000u64 { sum += (y.data[i] - back.data[i]).pow(2.0) }
+        assert (sum / 8000.0).sqrt() < 0.06
+    }
+}
+
+test "constant-Q transforms refuse bad arguments" {
+    let y = librosa.Array.filled([3000], 0.5)
+    let nan = std.f64.NAN
+    let inf = std.f64.INFINITY
+    let max = std.u64.MAX
+    let base = librosa.CqtOptions { sr: 8000.0, n_bins: .Some(24) }
+    let bad: Vec<librosa.CqtOptions> = [
+        .{ hop_length: 0, ..base.clone() },
+        .{ hop_length: max, ..base.clone() },
+        .{ sr: 0.0, ..base.clone() },
+        .{ sr: nan, ..base.clone() },
+        .{ sr: inf, ..base.clone() },
+        .{ fmin: .Some(0.0), ..base.clone() },
+        .{ fmin: .Some(-5.0), ..base.clone() },
+        .{ fmin: .Some(nan), ..base.clone() },
+        .{ fmin: .Some(inf), ..base.clone() },
+        .{ fmin: .Some(4000.0), ..base.clone() },
+        .{ fmin: .Some(1500.0), ..base.clone() },
+        .{ fmin: .Some(3999.0), n_bins: .None, bins_per_octave: 1, ..base.clone() },
+        .{ fmin: .Some(1e-300), ..base.clone() },
+        .{ fmin: .Some(1e-300), n_bins: .None, ..base.clone() },
+        .{ n_bins: .Some(0), ..base.clone() },
+        .{ n_bins: .Some(max), ..base.clone() },
+        .{ bins_per_octave: 0, ..base.clone() },
+        .{ bins_per_octave: 0, tuning: .None, ..base.clone() },
+        .{ bins_per_octave: max, ..base.clone() },
+        .{ tuning: .Some(nan), ..base.clone() },
+        .{ tuning: .Some(inf), ..base.clone() },
+        .{ tuning: .Some(-inf), ..base.clone() },
+        .{ filter_scale: 0.0, ..base.clone() },
+        .{ filter_scale: nan, ..base.clone() },
+        .{ filter_scale: inf, ..base.clone() },
+        .{ filter_scale: 1e-9, ..base.clone() },
+        .{ sparsity: 1.0, ..base.clone() },
+        .{ sparsity: nan, ..base.clone() },
+        .{ norm: .Some(-1.0), ..base.clone() },
+        .{ pad_mode: .Wrap, ..base.clone() },
+        .{ window: .Custom([1.0, 2.0]), ..base.clone() },
+    ]
+    for i in 0..bad.len() {
+        assert is_parameter_error(try librosa.cqt(y, bad[i])) || "cqt $i" == ""
+        assert is_parameter_error(try librosa.pseudo_cqt(y, bad[i])) || "pseudo_cqt $i" == ""
+        assert is_parameter_error(try librosa.hybrid_cqt(y, bad[i])) || "hybrid_cqt $i" == ""
+    }
+    for gamma in [-1.0f64, nan, inf] { assert is_parameter_error(try librosa.vqt(y, .{ gamma: .Some(gamma) })) }
+    assert is_parameter_error(try librosa.vqt(y, .{ intervals: .Ratios([]) }))
+    assert is_parameter_error(try librosa.vqt(y, .{ intervals: .Ratios([1.0, nan]) }))
+    assert is_parameter_error(try librosa.cqt(librosa.Array.from_vec([0.0, nan]), base))
+    assert is_parameter_error(try librosa.cqt(librosa.Array.new([], [1.0]), base))
+    // Too short for the rate to be reduced before the first octave.
+    assert is_parameter_error(try librosa.cqt(librosa.Array.zeros([2]), .{ sr: 44100.0, n_bins: .Some(12) }))
+}
+
+test "inverse constant-Q transforms refuse bad arguments" {
+    let c = librosa.CArray.zeros([24, 5])
+    let (nan, inf, max) = (std.f64.NAN, std.f64.INFINITY, std.u64.MAX)
+    let base = librosa.IcqtOptions { sr: 8000.0 }
+    let bad: Vec<librosa.IcqtOptions> = [
+        .{ hop_length: 0, ..base.clone() },
+        .{ hop_length: max, ..base.clone() },
+        .{ sr: -1.0, ..base.clone() },
+        .{ sr: inf, ..base.clone() },
+        .{ fmin: .Some(0.0), ..base.clone() },
+        .{ fmin: .Some(1e-300), ..base.clone() },
+        .{ bins_per_octave: 0, ..base.clone() },
+        .{ tuning: nan, ..base.clone() },
+        .{ tuning: inf, ..base.clone() },
+        .{ filter_scale: -1.0, ..base.clone() },
+        .{ filter_scale: 1e-9, ..base.clone() },
+        .{ sparsity: 1.0, ..base.clone() },
+        .{ norm: .Some(nan), ..base.clone() },
+        .{ length: .Some(max), ..base.clone() },
+    ]
+    for i in 0..bad.len() { assert is_parameter_error(try librosa.icqt(c, bad[i])) || "icqt $i" == "" }
+    assert is_parameter_error(try librosa.icqt(librosa.CArray.zeros([5]), base))
+    assert is_parameter_error(try librosa.icqt(librosa.CArray.zeros([0, 5]), base))
+    assert is_parameter_error(try librosa.icqt(librosa.CArray.zeros([24, 0]), base))
+    let m = librosa.Array.zeros([24, 5])
+    for momentum in [-1.0f64, nan, inf] { assert is_parameter_error(try librosa.griffinlim_cqt(m, .{ momentum })) }
+    assert is_parameter_error(try librosa.griffinlim_cqt(librosa.Array.zeros([5])))
+    // A second of signal has more frames than were given.
+    assert is_parameter_error(try librosa.griffinlim_cqt(m, .{ n_iter: 1, length: .Some(22050) }))
+    // Bins above the Nyquist frequency can be inverted but not analysed again.
+    assert librosa.icqt(c, .{ sr: 8000.0, fmin: .Some(3000.0) })?.shape == [2048]
+    assert is_parameter_error(try librosa.griffinlim_cqt(m, .{ sr: 8000.0, fmin: .Some(3000.0), n_iter: 1 }))
+}
+
+test "resampling in blocks matches the plain filter at every length and ratio" {
+    let ratios: Vec<(u64, u64)> = [(1, 2), (2, 1), (3, 2), (5, 7), (7, 5), (16, 1), (1, 16), (40, 3)]
+    for (up, down) in ratios {
+        for n in [1u64, 20, 63, 340, 341, 2000, 3001] {
+            let y = librosa.Array.from_vec(Vec.from_fn(n) { i => (i * i % 97).to_f64() - 48.0 })
+            let got = librosa.resample(y, .{ orig_sr: down.to_f64(), target_sr: up.to_f64(), res_type: .Polyphase })?
+            let want = librosa.signal.resample_poly(y, up, down)?
+            assert librosa.testkit.diff(got, want, 0.0, 1e-10) == "" || "$up/$down of $n" == ""
+        }
     }
 }
