@@ -297,18 +297,18 @@ priv fn squared_error(x: Strips, kk: u64, w: [f64], h: [Part]) -> f64 {
         let lanes = w[s * kk * STRIP..(s + 1) * kk * STRIP]
         for p in 0..x.wide {
             let product = Part.zero()
-            let (left, panel): (u64, u64) = (0, 0)
-            while left < kk {
-                let width = panel_width(kk - left)
-                let u = h[panel * x.wide + p].v[..STRIP * width]
-                let v = lanes[left * STRIP..(left + width) * STRIP]
-                for q in 0..3u64 {
-                    let sums = [std.simd.f64x4.splat(0.0); 12]
-                    for c in 0..width { step_12(u, 4 * q * width + c, width, v, c * STRIP, mut sums) }
-                    finish_12(sums, mut product.v[48 * q..48 * q + 48])
+            for q in 0..3u64 {
+                let sums = [std.simd.f64x4.splat(0.0); 12]
+                let (left, panel): (u64, u64) = (0, 0)
+                while left < kk {
+                    let width = panel_width(kk - left)
+                    let u = h[panel * x.wide + p].v[4 * q * width..4 * (q + 1) * width]
+                    let v = lanes[left * STRIP..(left + width) * STRIP]
+                    for c in 0..width { step_12(u, c, width, v, c * STRIP, mut sums) }
+                    left += width
+                    panel += 1
                 }
-                left += width
-                panel += 1
+                finish_12(sums, mut product.v[48 * q..48 * q + 48])
             }
             let sum = std.simd.f64x4.splat(0.0)
             for i in 0..36u64 {
