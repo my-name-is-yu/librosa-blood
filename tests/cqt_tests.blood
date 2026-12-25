@@ -3,6 +3,10 @@ namespace librosa.tests
 priv fn cqt_fix(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
     librosa.testkit.real("cqt/$name")?
 }
+/// The first channel of the test signal.
+priv fn cqt_y() -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.Array.from_slice(cqt_fix("y2")?.row(0))
+}
 /// Python rounds its wavelets to complex64, which leaves errors of about 1e-7. The fixtures named `f32_*` are
 /// its real output; the others come from a Python made not to round, so that they can be compared more closely.
 priv fn cqt_cdiff(
@@ -21,7 +25,7 @@ priv fn cqt_diff(
 
 test "cqt matches librosa" {
     provide { std.sys.Host } {
-        let (y, y2) = (cqt_fix("y")?, cqt_fix("y2")?)
+        let (y, y2) = (cqt_y()?, cqt_fix("y2")?)
         let base = librosa.CqtOptions { sr: 8000.0, hop_length: 256, res_type: .Fft }
         assert cqt_cdiff(librosa.cqt(y, .{ n_bins: .Some(72), ..base.clone() })?, "cqt_plain")? == ""
         let r = librosa.cqt(y, .{ n_bins: .Some(72), res_type: .Polyphase, ..base.clone() })?
@@ -63,14 +67,14 @@ test "cqt matches librosa" {
 
 test "the default resampler of cqt comes close to soxr" {
     provide { std.sys.Host } {
-        let r = librosa.cqt(cqt_fix("y")?, .{ sr: 8000.0, hop_length: 256, n_bins: .Some(72) })?
+        let r = librosa.cqt(cqt_y()?, .{ sr: 8000.0, hop_length: 256, n_bins: .Some(72) })?
         assert cqt_cdiff(r, "cqt_soxr", 0.0, 1e-3)? == ""
     }
 }
 
 test "vqt matches librosa" {
     provide { std.sys.Host } {
-        let y = cqt_fix("y")?
+        let y = cqt_y()?
         let base = librosa.VqtOptions { sr: 8000.0, hop_length: 256, res_type: .Fft }
         let r = librosa.vqt(y, .{ n_bins: .Some(60), fmin: .Some(50.0), ..base.clone() })?
         assert cqt_cdiff(r, "vqt_erb")? == ""
@@ -92,7 +96,7 @@ test "vqt matches librosa" {
 
 test "pseudo_cqt and hybrid_cqt match librosa" {
     provide { std.sys.Host } {
-        let (y, y2) = (cqt_fix("y")?, cqt_fix("y2")?)
+        let (y, y2) = (cqt_y()?, cqt_fix("y2")?)
         let base = librosa.CqtOptions { sr: 8000.0, hop_length: 256, res_type: .Fft }
         let r = librosa.pseudo_cqt(y, .{ n_bins: .Some(30), fmin: .Some(150.0), ..base.clone() })?
         assert cqt_diff(r, "pseudo_plain")? == ""
@@ -134,8 +138,8 @@ test "icqt matches librosa" {
         let base = librosa.IcqtOptions { sr: 8000.0, hop_length: 256, fmin: .Some(60.0), res_type: .Fft }
         let r = librosa.icqt(c, base)?
         assert cqt_diff(r, "icqt_plain")? == ""
-        assert cqt_diff(r, "f32_icqt", 0.0, 1e-6)? == ""
-        r = librosa.icqt(c, .{ length: .Some(2900), res_type: .Polyphase, ..base.clone() })?
+        assert cqt_diff(librosa.icqt(c.batch(1), base)?, "f32_icqt", 0.0, 1e-6)? == ""
+        r = librosa.icqt(c.batch(1), .{ length: .Some(2900), res_type: .Polyphase, ..base.clone() })?
         assert cqt_diff(r, "icqt_length")? == ""
         r = librosa.icqt(c.batch(0), .{ length: .Some(700), scale: false, ..base.clone() })?
         assert cqt_diff(r, "icqt_short")? == ""
@@ -170,7 +174,7 @@ test "griffinlim_cqt matches librosa from zero phases" {
             n_iter: 3, sr: 8000.0, hop_length: 256, fmin: .Some(60.0), res_type: .Fft, init: .Zero
         }
         // Python keeps the phases in complex64.
-        assert cqt_diff(librosa.griffinlim_cqt(m, base)?, "gl_zero", 0.0, 1e-5)? == ""
+        assert cqt_diff(librosa.griffinlim_cqt(m.batch(1), base)?, "gl_zero", 0.0, 1e-5)? == ""
         let r = librosa.griffinlim_cqt(m.batch(0), .{
             n_iter: 2, momentum: 0.0, length: .Some(2816), pad_mode: .Reflect, scale: false, ..base.clone()
         })?
