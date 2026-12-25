@@ -489,12 +489,12 @@ test "iirt matches librosa" {
         assert spectrum_diff(r, "iirt_left", 1e-6, 1e-8)? == ""
         // The soxr resampler of Python is only approximated.
         r = librosa.iirt(y, .{ sr, pad_mode: .Mean, hop_length: .Some(700), filterbank: iirt_bands() })?
-        assert spectrum_diff(r, "iirt_reflect", 1e-3, 1e-3)? == ""
+        assert spectrum_diff(r, "iirt_reflect", 1e-4, 1e-4)? == ""
         let back = y.data.clone()
         back.reverse()
         let both = librosa.util.stack([y.clone(), librosa.Array.from_vec(move back)])?
         r = librosa.iirt(both, .{ sr, hop_length: .Some(1700), tuning: 0.2 })?
-        assert spectrum_diff(r, "iirt_default", 1e-3, 1e-3)? == ""
+        assert spectrum_diff(r, "iirt_default", 1e-4, 1e-4)? == ""
 
         assert is_parameter_error(try librosa.iirt(y, .{ hop_length: .Some(0) }))
         assert is_parameter_error(try librosa.iirt(y, .{ win_length: 0 }))

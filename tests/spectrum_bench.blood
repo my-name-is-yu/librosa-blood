@@ -1,0 +1,35 @@
+namespace librosa.tests
+
+/// Thirty seconds at 22050 Hz.
+priv fn bench_signal() -> librosa.Array {
+    librosa.Array.from_vec(Vec.from_fn(661500) { i => (i.to_f64() * 0.1).sin() })
+}
+
+pub fn bench_stft(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.stft(y)) is .Ok(d) { n = n.wrapping_add(d.len()) } }
+    n
+}
+pub fn bench_stft_400(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let options = librosa.StftOptions { n_fft: 400, hop_length: .Some(160) }
+    let n: u64 = 0
+    while b.step() { if (try librosa.stft(y, options)) is .Ok(d) { n = n.wrapping_add(d.len()) } }
+    n
+}
+pub fn bench_istft(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(y) else { return 0 }
+    while b.step() { if (try librosa.istft(d)) is .Ok(x) { n = n.wrapping_add(x.len()) } }
+    n
+}
+pub fn bench_griffinlim_4(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    let .Ok(d) = try librosa.stft(y) else { return 0 }
+    let s = d.abs()
+    while b.step() { if (try librosa.griffinlim(s, .{ n_iter: 4 })) is .Ok(x) { n = n.wrapping_add(x.len()) } }
+    n
+}
