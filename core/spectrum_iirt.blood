@@ -1,0 +1,83 @@
+namespace librosa
+
+/// How the filters of `iirt` are applied.
+@derive(Copy, Eq, Show)
+pub enum FilterLayout {
+    /// As second-order sections.
+    Sos
+    /// As one numerator and denominator, which is less accurate.
+    Ba
+}
+
+pub struct IirtOptions {
+    pub sr: f64 = 22050.0
+    pub win_length: u64 = 2048
+    /// `win_length / 4` by default.
+    pub hop_length: Option<u64> = .None
+    pub center: bool = true
+    /// Shifts the default bands by this fraction of a semitone.
+    pub tuning: f64 = 0.0
+    pub pad_mode: librosa.util.PadMode = .Constant
+    pub flayout: FilterLayout = .Sos
+    pub res_type: ResampleType = .SoxrHq
+    /// The filters to use: Python's extra keyword arguments. Its `tuning` is replaced by the one above.
+    pub filterbank: librosa.filters.SemitoneFilterbankOptions = librosa.filters.SemitoneFilterbankOptions {}
+}
+
+/// Short-time power in each of a bank of semitone bandpass filters, of shape `(.., n_bands, n_frames)`. Each
+/// filter runs forward and backward on the signal resampled to a rate that suits its band.
+pub fn iirt(y: Array, options: IirtOptions = IirtOptions {}) -> Array fails { Error } {
+    librosa.util.valid_audio(y)?
+    let (sr, win) = (options.sr, options.win_length)
+    if win > SPECTRUM_MAX { fail spectrum_bad("win_length=$win is too large") }
+    let hop = spectrum_hop(options.hop_length, win)?
+    let half = if options.center { win / 2 } else { 0 }
+    let padded = librosa.util.pad(y, half, half, .{ mode: options.pad_mode })?
+    if padded.cols() < win { fail spectrum_bad("win_length=$win is too large for a signal of length=${y.cols()}") }
+    let frames = 1 + (padded.cols() - win) / hop
+    let given = options.filterbank
+    let bank = librosa.filters.semitone_filterbank(.{
+        bands: given.bands.clone()
+        tuning: options.tuning
+        q: given.q
+        passband_ripple: given.passband_ripple
+        stopband_attenuation: given.stopband_attenuation
+        family: given.family
+    })?
+
+    let shape = y.shape.clone()
+    let bands = bank.filters.len()
+    shape[shape.len() - 1] = bands
+    shape.push(frames)
+    let out = Array.zeros(move shape)
+    let rates: Vec<f64> = []
+    let signals: Vec<Array> = []
+    for band in 0..bands {
+        let rate = bank.sample_rates[band]
+        let which = rates.find_index({ r => r == rate }) ?? rates.len()
+        if which == rates.len() {
+            signals.push(resample(padded, .{ orig_sr: sr, target_sr: rate, res_type: options.res_type })?)
+            rates.push(rate)
+        }
+        let filtered = if options.flayout == .Sos {
+            librosa.signal.sosfiltfilt(bank.filters[band].to_sos()?, signals[which])?
+        } else {
+            let f = bank.filters[band].to_ba()
+            librosa.signal.filtfilt(f.b, f.a, signals[which])?
+        }
+        let factor = sr / rate
+        let (step, width) = (hop.to_f64() / factor, (win.to_f64() / factor).round_ties_even().to_u64())
+        // The window positions are rounded one by one, so that errors do not add up. Beyond the end of the
+        // signal, windows are silent.
+        for c in 0..filtered.batches() * filtered.rows() {
+            let x = filtered.row(c)
+            for t in 0..frames {
+                let start = (t.to_f64() * step).round_ties_even().to_u64()
+                let sum: f64 = 0.0
+                for i in start..std.num.min(start + width, x.len()) { sum += x[i] * x[i] }
+                out.data[(c * bands + band) * frames + t] = factor * sum
+            }
+        }
+    }
+    out
+}

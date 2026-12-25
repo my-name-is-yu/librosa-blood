@@ -1,0 +1,137 @@
+namespace librosa
+
+/// The magnitudes of `d`, raised to `power`, and its phases as complex numbers of magnitude 1, so that
+/// `d = magnitude * phase` for `power == 1`. The phase of 0 is 1.
+pub fn magphase(d: CArray, power: f64 = 1.0) -> (Array, CArray) {
+    let mag = d.abs()
+    let phase = CArray.zeros(d.shape.clone())
+    for i in 0..d.len() {
+        let (z, m) = (d.data[i], mag.data[i])
+        phase.data[i] = if m == 0.0 { Complex { re: 1.0, im: 0.0 } } else { Complex { re: z.re / m, im: z.im / m } }
+    }
+    if power != 1.0 { for m in mut mag.data { m = m.pow(power) } }
+    (move mag, move phase)
+}
+
+/// Where the output frames of `phase_vocoder` lie, in input frames.
+pub enum VocoderTimes {
+    /// Every `rate` frames: above 1 speeds up, below 1 slows down.
+    Rate(f64)
+    /// At these positions, each at least 0 and less than the number of frames.
+    At(Vec<f64>)
+}
+
+/// Resamples the spectrogram `d`, of shape `(.., n_bins, n_frames)`, in time without changing its pitch.
+/// Magnitudes are interpolated as `kind` says and phases advance as in the nearest earlier input frame.
+pub fn phase_vocoder(
+    d: CArray, times: VocoderTimes, kind: librosa.util.InterpKind = .Linear
+) -> CArray fails { Error } {
+    if d.ndim() == 0 { fail spectrum_bad("the input of phase_vocoder must have at least one axis") }
+    let n = d.cols()
+    let t_out = spectrum_vocoder_times(times, n)?
+    for t in t_out {
+        if !(t >= 0.0 && t < n.to_f64()) { fail spectrum_bad("t_out values must be in the range [0, $n)") }
+    }
+    if t_out.is_empty() { fail spectrum_bad("there are no output frames") }
+    let mag = librosa.util.interp1d([k.to_f64() for k in 0..n], d.abs(), Array.from_slice(t_out), .{
+        kind
+        fill_value: .Extrapolate
+        assume_sorted: true
+    })?
+    let m = t_out.len()
+    let phase = Array.zeros(mag.shape.clone())
+    let first = [t.to_u64() for t in t_out]
+    for r in 0..phase.len() / m {
+        let row = d.row(r)
+        let ph = [z.angle() for z in row]
+        let sum = ph[first[0]]
+        for j in 0..m {
+            phase.data[r * m + j] = sum
+            sum += ph[std.num.min(first[j] + 1, n - 1)] - ph[first[j]]
+        }
+    }
+    librosa.util.phasor(phase, .Some(move mag))?
+}
+
+priv fn spectrum_vocoder_times(times: VocoderTimes, n: u64) -> Vec<f64> fails { Error } {
+    match times {
+        .At(t) => t.clone()
+        .Rate(rate) => {
+            if !(rate > 0.0 && rate.is_finite()) { fail spectrum_bad("rate=$rate must be a positive number") }
+            let count = (n.to_f64() / rate).ceil()
+            if count > 1e12 { fail spectrum_bad("rate=$rate gives too many frames") }
+            [i.to_f64() * rate for i in 0..count.to_u64()]
+        }
+    }
+}
+
+/// The phases that `griffinlim` starts from.
+@derive(Copy, Eq, Show)
+pub enum PhaseInit {
+    /// Uniform random phases.
+    Random
+    /// All zero, as with Python's `init=None`.
+    Zero
+}
+
+pub struct GriffinLimOptions {
+    pub n_iter: u64 = 32
+    pub hop_length: Option<u64> = .None
+    pub win_length: Option<u64> = .None
+    /// `2 * (n_bins - 1)` by default.
+    pub n_fft: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub length: Option<u64> = .None
+    pub pad_mode: librosa.util.PadMode = .Constant
+    /// 0 is the original algorithm; values up to 1 converge faster, and larger ones may diverge.
+    pub momentum: f64 = 0.99
+    pub init: PhaseInit = .Random
+    /// Seeds the random phases. They differ from NumPy's for the same seed.
+    pub seed: u64 = 0
+}
+
+/// A signal whose `stft` has about the magnitudes `s`, found by the fast Griffin-Lim iteration.
+pub fn griffinlim(s: Array, options: GriffinLimOptions = GriffinLimOptions {}) -> Array fails { Error } {
+    if !(options.momentum >= 0.0 && options.momentum.is_finite()) {
+        fail spectrum_bad("griffinlim() called with momentum=${options.momentum} < 0")
+    }
+    if options.center && options.pad_mode is .Wrap | .Maximum | .Mean | .Median | .Minimum {
+        fail spectrum_bad("pad_mode=${options.pad_mode} is not supported by librosa.stft")
+    }
+    let synthesis = spectrum_synthesis(s.shape, IstftOptions {
+        hop_length: options.hop_length
+        win_length: options.win_length
+        n_fft: options.n_fft
+        window: options.window.clone()
+        center: options.center
+        length: options.length
+    })?
+    let y = Array.zeros(synthesis.shape.clone())
+    let angles = CArray.zeros(s.shape.clone())
+    let rng = std.rand.seeded(options.seed)
+    for i in 0..s.len() {
+        let phase = if options.init == .Random { 2.0 * std.f64.PI * rng.unit() } else { 0.0 }
+        angles.data[i] = Complex.from_polar(s.data[i], phase)
+    }
+    if options.n_iter > 0 && (spectrum_frame_count(synthesis.e, y.cols())? != s.cols() || synthesis.e.plan.bins() != s.rows()) {
+        fail spectrum_bad("the spectrogram of the reconstructed signal has another shape than the input")
+    }
+    let rebuilt = CArray.zeros(s.shape.clone())
+    let previous = CArray.zeros(s.shape.clone())
+    let pull = options.momentum / (1.0 + options.momentum)
+    for _ in 0..options.n_iter {
+        spectrum_inverse_all(mut synthesis, angles, mut y)
+        librosa.util.valid_audio(y)?
+        spectrum_forward_all(mut synthesis.e, y, options.pad_mode, mut rebuilt)?
+        for i in 0..s.len() {
+            // `previous` is zero in the first iteration.
+            let z = rebuilt.data[i].sub(previous.data[i].scale(pull))
+            angles.data[i] = z.scale(1.0 / (z.abs() + std.f64.MIN_POSITIVE)).scale(s.data[i])
+        }
+        std.mem.swap(mut rebuilt, mut previous)
+        for v in mut y.data { v = 0.0 }
+    }
+    spectrum_inverse_all(mut synthesis, angles, mut y)
+    y
+}

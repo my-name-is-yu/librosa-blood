@@ -1,0 +1,80 @@
+namespace librosa
+
+@derive(Copy)
+pub struct FmtOptions {
+    /// The shortest time spacing, in samples.
+    pub t_min: f64 = 0.5
+    /// The number of resampled points. By default it is chosen so that nothing between `t_min` and the end of
+    /// the signal is undersampled.
+    pub n_fmt: Option<u64> = .None
+    /// The interpolation used for resampling.
+    pub kind: librosa.util.InterpKind = .Cubic
+    /// 0.5 makes the magnitudes invariant to stretching with the energy kept, 0 with the amplitude kept.
+    pub beta: f64 = 0.5
+    /// At least 1 unless `n_fmt` is given.
+    pub over_sample: f64 = 1.0
+    pub axis: i64 = -1
+}
+
+/// The fast Mellin transform of `y`: the Fourier transform of the signal resampled at exponentially spaced
+/// times. `axis` becomes `1 + n_fmt / 2` scale bins.
+pub fn fmt(y: Array, options: FmtOptions = FmtOptions {}) -> CArray fails { Error } {
+    let (t_min, over) = (options.t_min, options.over_sample)
+    let axis = librosa.util.axis_index(options.axis, y.ndim())?
+    let n = y.shape[axis]
+    if n < 3 { fail spectrum_bad("y.shape[$axis]==$n < 3") }
+    if !(t_min > 0.0 && t_min.is_finite()) { fail spectrum_bad("t_min=$t_min must be a positive number") }
+    if !(over > 0.0 && over < 1e9) { fail spectrum_bad("over_sample=$over must be a positive number") }
+    let size = n.to_f64()
+    let (n_fmt, log_base) = (0u64, 0.0f64)
+    if options.n_fmt is .Some(count) {
+        if count < 3 { fail spectrum_bad("n_fmt==$count < 3") }
+        n_fmt = count
+        log_base = ((count - 1).to_f64().ln() - (count - 2).to_f64().ln()) / over
+    } else {
+        if over < 1.0 { fail spectrum_bad("over_sample=$over must be >= 1") }
+        // The last two samples are the furthest apart on the exponential grid.
+        log_base = (size - 1.0).ln() - (size - 2.0).ln()
+        n_fmt = (over * ((size - 1.0).ln() - t_min.ln()) / log_base).ceil().to_u64()
+        if n_fmt == 0 { fail spectrum_bad("t_min=$t_min is too large for a signal of length $n") }
+    }
+    if n_fmt > SPECTRUM_MAX { fail spectrum_bad("n_fmt=$n_fmt is too large") }
+    for v in y.data { if !v.is_finite() { fail spectrum_bad("y must be finite everywhere") } }
+
+    let step = 1.0 / size
+    let x = [k.to_f64() * step for k in 0..n]
+    let base = log_base.exp()
+    let start = (t_min.ln() - size.ln()) / log_base
+    let points = n_fmt.to_f64() + over.ceil()
+    // Clipping only undoes rounding errors, but the interpolation accepts no points outside the signal.
+    let (low, high) = (t_min / size, x[n - 1])
+    let grid = [base.pow(start + i.to_f64() * (0.0 - start / points)).maximum(low).minimum(high) for i in 0..n_fmt]
+    for i in 1..n_fmt {
+        if grid[i] == grid[i - 1] { fail spectrum_bad("Redundant sample positions in Mellin transform") }
+    }
+    let resampled = librosa.util.interp1d(x, y, Array.from_slice(grid), .{
+        axis: axis.to_i64()
+        kind: options.kind
+        assume_sorted: true
+    })?
+
+    let scale = size.sqrt() / n_fmt.to_f64()
+    let window = [v.pow(options.beta) * scale for v in grid]
+    let l = librosa.util.lanes(resampled.shape, axis.to_i64())?
+    let plan = librosa.fft.RealPlan.new(n_fmt)
+    let work = plan.work(1)
+    let bins = plan.bins()
+    let shape = resampled.shape.clone()
+    shape[axis] = bins
+    let out = CArray.zeros(move shape)
+    let lane = Vec.filled<f64>(n_fmt, 0.0)
+    for o in 0..l.outer {
+        for i in 0..l.inner {
+            for k in 0..n_fmt { lane[k] = resampled.data[(o * n_fmt + k) * l.inner + i] }
+            plan.load(mut work, lane, 0, 1, window)
+            plan.forward(mut work)
+            for k in 0..bins { out.data[(o * bins + k) * l.inner + i] = Complex { re: work.re[k], im: work.im[k] } }
+        }
+    }
+    out
+}

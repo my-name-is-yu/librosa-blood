@@ -1,0 +1,157 @@
+namespace librosa
+
+/// The level that counts as 0 dB, or a power threshold: a fixed value or one computed from the data.
+@derive(Copy)
+pub enum Reference {
+    Value(f64)
+    Max
+    Min
+    Mean
+    Median
+    /// Any other statistic of the elements in C order.
+    Custom(fn([f64]) -> f64)
+}
+
+/// The axes that `ref` and `top_db` look at together. Every combination of the other axes gets its own level.
+pub enum ReferenceAxes {
+    /// The last two axes, or the only one.
+    Auto
+    /// The whole array.
+    All
+    /// Negative numbers count from the end.
+    Axes(Vec<i64>)
+}
+
+pub struct PowerToDbOptions {
+    pub ref: Reference = .Value(1.0)
+    /// The smallest power told apart from zero.
+    pub amin: f64 = 1e-10
+    /// Clips the output this many dB below its peak.
+    pub top_db: Option<f64> = .Some(80.0)
+    pub axes: ReferenceAxes = .Auto
+}
+
+pub struct AmplitudeToDbOptions {
+    pub ref: Reference = .Value(1.0)
+    /// The smallest amplitude told apart from zero.
+    pub amin: f64 = 1e-5
+    pub top_db: Option<f64> = .Some(80.0)
+    pub axes: ReferenceAxes = .Auto
+}
+
+priv fn spectrum_reference(xs: [f64], ref: Reference) -> f64 fails { Error } {
+    if ref is .Value(v) { return v.abs() }
+    if xs.is_empty() { fail spectrum_bad("the reference level of an empty array is undefined") }
+    match ref {
+        .Value(v) => v
+        .Max => Array.from_slice(xs).max()
+        .Min => Array.from_slice(xs).min()
+        .Mean => {
+            let sum: f64 = 0.0
+            for x in xs { sum += x }
+            sum / xs.len().to_f64()
+        }
+        .Median => librosa.util.median(xs)
+        .Custom(f) => f(xs)
+    }
+}
+
+/// The group of each element, and how many groups there are, when `axes` are reduced together.
+priv fn spectrum_groups(shape: [u64], axes: ReferenceAxes) -> (Vec<u64>, u64) fails { Error } {
+    let d = shape.len()
+    let reduced = Vec.filled<bool>(d, false)
+    match axes {
+        .Auto => { for k in 0..d { reduced[k] = k + 2 >= d } }
+        .All => { for k in 0..d { reduced[k] = true } }
+        .Axes(list) => {
+            for a in list {
+                let k = librosa.util.axis_index(a, d)?
+                if reduced[k] { fail spectrum_bad("duplicate value in axes") }
+                reduced[k] = true
+            }
+        }
+    }
+    let of: Vec<u64> = [0]
+    let count: u64 = 1
+    for k in 0..d {
+        let next: Vec<u64> = Vec.with_capacity(of.len() * shape[k])
+        for g in of { for i in 0..shape[k] { next.push(if reduced[k] { g } else { g * shape[k] + i }) } }
+        if !reduced[k] { count *= shape[k] }
+        of = move next
+    }
+    (move of, count)
+}
+
+/// `10 * log10(max(amin, s) / max(amin, ref))` for the powers `s`, at most `top_db` below the peak.
+/// Take the squared magnitude of a complex spectrogram first.
+pub fn power_to_db(s: Array, options: PowerToDbOptions = PowerToDbOptions {}) -> Array fails { Error } {
+    spectrum_to_db(s, { x => x }, options.ref, options.amin, options.top_db, options.axes)?
+}
+
+/// `power_to_db` of the squares of the amplitudes `s`, which may be negative. `ref` is an amplitude, computed
+/// from the absolute values.
+pub fn amplitude_to_db(s: Array, options: AmplitudeToDbOptions = AmplitudeToDbOptions {}) -> Array fails { Error } {
+    let amin = options.amin * options.amin
+    // Python only notices a non-positive `amin` after squaring it.
+    spectrum_to_db(s.map({ x => x.abs() }), { x => x * x }, options.ref, amin, options.top_db, options.axes)?
+}
+
+@inline
+priv fn spectrum_level(power: f64, amin: f64) -> f64 { 10.0 * amin.maximum(power).log10() }
+
+/// `power` turns the elements of `s`, and the reference computed from them, into powers.
+priv fn spectrum_to_db(
+    s: Array, power: f64 -> f64, ref: Reference, amin: f64, top_db: Option<f64>, axes: ReferenceAxes
+) -> Array fails { Error } {
+    if !(amin > 0.0) { fail spectrum_bad("amin must be strictly positive") }
+    if top_db is .Some(t) && !(t >= 0.0) { fail spectrum_bad("top_db must be non-negative") }
+    let out = s.map({ x => spectrum_level(power(x), amin) })
+    let (group, count) = spectrum_groups(s.shape, axes)?
+    if ref is .Value(v) {
+        let r = spectrum_level(power(v.abs()), amin)
+        for x in mut out.data { x -= r }
+    } else {
+        let members = Vec.from_fn(count) { _ => Vec.new<f64>() }
+        for i in 0..s.len() { members[group[i]].push(s.data[i]) }
+        let refs: Vec<f64> = Vec.with_capacity(count)
+        for g in 0..count { refs.push(spectrum_level(power(spectrum_reference(members[g], ref)?), amin)) }
+        for i in 0..s.len() { out.data[i] -= refs[group[i]] }
+    }
+    if top_db is .Some(range) {
+        if s.len() == 0 && count > 0 { fail spectrum_bad("the peak of an empty array is undefined") }
+        let peak = Vec.filled<f64>(count, 0.0 - std.f64.INFINITY)
+        for i in 0..s.len() { peak[group[i]] = peak[group[i]].maximum(out.data[i]) }
+        for i in 0..s.len() { out.data[i] = out.data[i].maximum(peak[group[i]] - range) }
+    }
+    out
+}
+
+/// `ref * 10^(s_db / 10)`, the powers of a spectrogram in dB.
+pub fn db_to_power(s_db: Array, ref: f64 = 1.0) -> Array { s_db.map({ x => ref * 10.0f64.pow(x * 0.1) }) }
+
+/// `|ref| * 10^(s_db / 20)`, the amplitudes of a spectrogram in dB.
+pub fn db_to_amplitude(s_db: Array, ref: f64 = 1.0) -> Array {
+    s_db.map({ x => (ref * ref * 10.0f64.pow(x * 0.1)).sqrt() })
+}
+
+pub struct PerceptualWeightingOptions {
+    pub kind: Weighting = .A
+    /// How the powers are converted to dB before weighting.
+    pub db: PowerToDbOptions = PowerToDbOptions {}
+}
+
+/// The power spectrogram `s`, of shape `(.., n_bins, n_frames)`, in dB, with a weight added to each bin according
+/// to its frequency in Hz.
+pub fn perceptual_weighting(
+    s: Array, frequencies: [f64], options: PerceptualWeightingOptions = PerceptualWeightingOptions {}
+) -> Array fails { Error } {
+    if s.ndim() < 2 || s.rows() != frequencies.len() {
+        fail spectrum_bad("got ${frequencies.len()} frequencies for a spectrogram with ${s.rows()} bins")
+    }
+    let weights = frequency_weighting_all(frequencies, FrequencyWeightingOptions { kind: options.kind })
+    let out = power_to_db(s, options.db)?
+    let cols = s.cols()
+    if cols == 0 { return out }
+    for i in 0..out.len() { out.data[i] += weights[i / cols % weights.len()] }
+    out
+}

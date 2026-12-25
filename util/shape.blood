@@ -13,6 +13,13 @@ pub enum PadMode {
     Symmetric
     /// Taken from the opposite end.
     Wrap
+    /// Falling evenly from the edge value to 0 at the outermost position.
+    LinearRamp
+    /// One statistic of the whole lane. `Maximum`, `Median` and `Minimum` do not apply to complex arrays.
+    Maximum
+    Mean
+    Median
+    Minimum
 }
 
 @derive(Copy)
@@ -47,9 +54,44 @@ priv fn pad_indices(n: u64, before: u64, after: u64, mode: PadMode) -> Vec<u64> 
                 let q = ((p % period) + period) % period
                 (if q < m { q } else { period - q }).to_u64()
             }
+            _ => AXIS_FILL
         })
     }
     out
+}
+
+/// Replaces the padding of `out`, whose axis has `n` original positions after `before` new ones, by values
+/// computed from each lane.
+priv fn pad_computed(mut out: librosa.Array, before: u64, n: u64, options: PadOptions) fails { librosa.Error } {
+    if options.mode is .Constant | .Edge | .Reflect | .Symmetric | .Wrap { return }
+    let l = lanes(out.shape, options.axis)?
+    let after = l.n - before - n
+    for o in 0..l.outer {
+        for i in 0..l.inner {
+            let lane = [out.data[(o * l.n + before + k) * l.inner + i] for k in 0..n]
+            if lane.is_empty() { continue }
+            let level = match options.mode {
+                .Maximum => librosa.Array.from_slice(lane).max()
+                .Minimum => librosa.Array.from_slice(lane).min()
+                .Median => median(lane)
+                .Mean => {
+                    let sum: f64 = 0.0
+                    for v in lane { sum += v }
+                    sum / n.to_f64()
+                }
+                _ => 0.0
+            }
+            let ramp = options.mode == .LinearRamp
+            let (up, down) = (lane[0] / before.to_f64(), lane[n - 1] / after.to_f64())
+            for k in 0..before {
+                out.data[(o * l.n + k) * l.inner + i] = if ramp { k.to_f64() * up } else { level }
+            }
+            for k in 0..after {
+                let at = (o * l.n + before + n + k) * l.inner + i
+                out.data[at] = if ramp { (after - 1 - k).to_f64() * down } else { level }
+            }
+        }
+    }
 }
 
 /// `x` with `before` and `after` extra positions along one axis.
@@ -59,13 +101,22 @@ pub fn pad(
     let l = lanes(x.shape, options.axis)?
     let index = pad_indices(l.n, before, after, options.mode)?
     let shape = axis_resized(x.shape, axis_index(options.axis, x.ndim())?, index.len())
-    librosa.Array.new(move shape, axis_select(x.data, l, index, options.constant_value))
+    let out = librosa.Array.new(move shape, axis_select(x.data, l, index, options.constant_value))
+    pad_computed(mut out, before, l.n, options)?
+    out
 }
 
 /// `pad` for complex arrays.
 pub fn pad_complex(
     x: librosa.CArray, before: u64, after: u64, options: PadOptions = .{}
 ) -> librosa.CArray fails { librosa.Error } {
+    if options.mode is .Maximum | .Median | .Minimum { fail util_bad("complex values cannot be ordered") }
+    if options.mode is .LinearRamp | .Mean {
+        let re = pad(librosa.Array.new(x.shape.clone(), [z.re for z in x.data]), before, after, options)?
+        let im = pad(librosa.Array.new(x.shape.clone(), [z.im for z in x.data]), before, after, options)?
+        let data = [librosa.Complex.new(re.data[k], im.data[k]) for k in 0..re.len()]
+        return librosa.CArray.new(re.shape.clone(), move data)
+    }
     let l = lanes(x.shape, options.axis)?
     let index = pad_indices(l.n, before, after, options.mode)?
     let shape = axis_resized(x.shape, axis_index(options.axis, x.ndim())?, index.len())

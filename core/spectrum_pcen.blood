@@ -1,0 +1,109 @@
+namespace librosa
+
+pub struct PcenOptions {
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    /// How much of the smoothed level is divided out, typically a little below 1.
+    pub gain: f64 = 0.98
+    /// The nonlinear compression happens around this level.
+    pub bias: f64 = 2.0
+    /// The compression exponent; 0 gives a logarithm.
+    pub power: f64 = 0.5
+    /// The time constant of the smoothing in seconds, used when `b` is not given.
+    pub time_constant: f64 = 0.4
+    /// Keeps silence from being amplified.
+    pub eps: f64 = 1e-6
+    /// The coefficient of the smoothing filter, between 0 and 1.
+    pub b: Option<f64> = .None
+    /// The width in bins of a maximum filter over frequency, applied before smoothing.
+    pub max_size: u64 = 1
+    /// The magnitudes to smooth, in the shape of the input. By default the input, or its maximum filter.
+    pub s_ref: Option<Array> = .None
+    /// The time axis.
+    pub axis: i64 = -1
+    /// The frequency axis, which is found by itself only for a two-dimensional input.
+    pub max_axis: Option<i64> = .None
+    /// The initial state of the filter: the shape of the input with 1 on the time axis, or a single value.
+    /// By default, the state that a constant input of 1 settles to.
+    pub zi: Option<Array> = .None
+}
+
+/// The result of `pcen_with_state`.
+pub struct Pcen {
+    pub s: Array
+    /// The final state of the filter, to be passed as `zi` for the frames that follow.
+    pub zf: Array
+}
+
+/// Per-channel energy normalisation: `s` divided by its own smoothed past, then compressed.
+/// Python's `return_zf` is `pcen_with_state`.
+pub fn pcen(s: Array, options: PcenOptions = PcenOptions {}) -> Array fails { Error } {
+    let Pcen { s: out, .. } = pcen_with_state(s, options)?
+    out
+}
+
+pub fn pcen_with_state(s: Array, options: PcenOptions = PcenOptions {}) -> Pcen fails { Error } {
+    let (gain, bias, power, eps) = (options.gain, options.bias, options.power, options.eps)
+    if !(power >= 0.0) { fail spectrum_bad("power=$power must be nonnegative") }
+    if !(gain >= 0.0) { fail spectrum_bad("gain=$gain must be non-negative") }
+    if !(bias >= 0.0) { fail spectrum_bad("bias=$bias must be non-negative") }
+    if !(eps > 0.0) { fail spectrum_bad("eps=$eps must be strictly positive") }
+    if !(options.time_constant > 0.0) {
+        fail spectrum_bad("time_constant=${options.time_constant} must be strictly positive")
+    }
+    if options.max_size == 0 { fail spectrum_bad("max_size=0 must be a positive integer") }
+    if options.b.is_none() && options.hop_length == 0 { fail spectrum_bad("hop_length=0 must be a positive integer") }
+    let frames = options.time_constant * options.sr / options.hop_length.to_f64()
+    let b = options.b ?? ((1.0 + 4.0 * frames * frames).sqrt() - 1.0) / (2.0 * frames * frames)
+    if !(b >= 0.0 && b <= 1.0) { fail spectrum_bad("b=$b must be between 0 and 1") }
+
+    let axis = librosa.util.axis_index(options.axis, s.ndim())?
+    let level = spectrum_pcen_reference(s, axis, options)?
+    let l = librosa.util.lanes(s.shape, axis.to_i64())?
+    let state_shape = s.shape.clone()
+    state_shape[axis] = 1
+    let zf = Array.zeros(move state_shape)
+    if options.zi is .Some(zi) {
+        if zi.len() != 1 && zi.shape != zf.shape { fail spectrum_bad("zi must hold one value, or one for each lane") }
+        for i in 0..zf.len() { zf.data[i] = zi.data[if zi.len() == 1 { 0 } else { i }] }
+    } else {
+        if b == 0.0 { fail spectrum_bad("b=0 has no steady state, so it needs zi") }
+        for v in mut zf.data { v = 1.0 - b }
+    }
+
+    let out = Array.zeros(s.shape.clone())
+    let log_eps = eps.ln()
+    for o in 0..l.outer {
+        for k in 0..l.n {
+            for i in 0..l.inner {
+                let at = (o * l.n + k) * l.inner + i
+                let smooth = b * level.data[at] + zf.data[o * l.inner + i]
+                zf.data[o * l.inner + i] = (1.0 - b) * smooth
+                // Working with logarithms avoids overflow.
+                let weight = (0.0 - gain * (log_eps + (smooth / eps).log1p())).exp()
+                let v = s.data[at]
+                out.data[at] = if power == 0.0 { (v * weight).log1p() }
+                    else if bias == 0.0 { (power * (v.ln() + weight.ln())).exp() }
+                    else { bias.pow(power) * (power * (v * weight / bias).log1p()).expm1() }
+            }
+        }
+    }
+    Pcen { s: move out, zf: move zf }
+}
+
+/// The magnitudes that are smoothed.
+priv fn spectrum_pcen_reference(s: Array, axis: u64, options: PcenOptions) -> Array fails { Error } {
+    if options.s_ref is .Some(given) {
+        if given.shape != s.shape { fail spectrum_bad("s_ref must have the shape of the input") }
+        return given.clone()
+    }
+    if options.max_size == 1 { return s.clone() }
+    if s.ndim() == 1 { fail spectrum_bad("Max-filtering cannot be applied to 1-dimensional input") }
+    let over = 1 - axis.to_i64()
+    if options.max_axis is .Some(a) { over = a } else {
+        if s.ndim() != 2 {
+            fail spectrum_bad("Max-filtering a ${s.ndim()}-dimensional spectrogram requires you to specify max_axis")
+        }
+    }
+    librosa.signal.maximum_filter1d(s, options.max_size, .{ axis: over })?
+}

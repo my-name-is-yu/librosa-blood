@@ -1,0 +1,118 @@
+namespace librosa
+
+pub struct ReassignedOptions {
+    pub sr: f64 = 22050.0
+    /// The STFT of `y` with the same settings, if it is known already.
+    pub s: Option<CArray> = .None
+    pub n_fft: u64 = 2048
+    /// `win_length / 4` by default.
+    pub hop_length: Option<u64> = .None
+    /// `n_fft` by default.
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    /// Without this, `freqs` holds the frequencies of the bins.
+    pub reassign_frequencies: bool = true
+    /// Without this, `times` holds the times of the frames.
+    pub reassign_times: bool = true
+    /// Estimates for bins with less power than this are unreliable and become NaN. A statistic is computed
+    /// from the whole power spectrogram.
+    pub ref_power: Reference = .Value(1e-6)
+    /// Replace NaN by the bin frequency or frame time.
+    pub fill_nan: bool = false
+    /// Limit estimates to `0 .. sr / 2` and to the duration of the signal.
+    pub clip: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+}
+
+/// Three arrays of shape `(.., 1 + n_fft / 2, n_frames)`.
+pub struct Reassigned {
+    /// In Hz.
+    pub freqs: Array
+    /// In seconds.
+    pub times: Array
+    pub mags: Array
+}
+
+/// A spectrogram whose bins are moved to the instantaneous frequency and group delay of the energy in them.
+pub fn reassigned_spectrogram(y: Array, options: ReassignedOptions = ReassignedOptions {}) -> Reassigned fails { Error } {
+    if options.ref_power is .Value(v) && !(v >= 0.0) { fail spectrum_bad("ref_power must be non-negative or callable.") }
+    if !options.reassign_frequencies && !options.reassign_times {
+        fail spectrum_bad("reassign_frequencies or reassign_times must be True.")
+    }
+    let sr = options.sr
+    if !(sr > 0.0 && sr.is_finite()) { fail spectrum_bad("sr=$sr must be a positive number") }
+    let (n_fft, win_length) = (options.n_fft, options.win_length ?? options.n_fft)
+    let window = spectrum_window(options.window, win_length, n_fft)?
+    let hop = spectrum_hop(options.hop_length, win_length)?
+    let s = if options.s is .Some(given) { given.clone() } else { spectrum_reassign_stft(y, window, hop, options)? }
+    let mags = s.abs()
+    let ref_p = spectrum_reference([m * m for m in mags.data], options.ref_power)?
+    let limit = ref_p.sqrt()
+
+    let (rows, cols) = (s.rows(), s.cols())
+    let bin_freqs = fft_frequencies(FftFrequenciesOptions { sr, n_fft })
+    let offset = if options.center { 0 } else { n_fft / 2 }
+    let frame_times = [(t * hop + offset).to_f64() / sr for t in 0..cols]
+    if rows != bin_freqs.len() || s.ndim() != y.ndim() + 1 {
+        fail spectrum_bad("S does not have the shape of the STFT of y")
+    }
+    let freqs = Array.zeros(s.shape.clone())
+    let times = Array.zeros(s.shape.clone())
+    for i in 0..s.len() {
+        freqs.data[i] = bin_freqs[i / cols % rows]
+        times.data[i] = frame_times[i % cols]
+    }
+    if options.reassign_frequencies {
+        let derivative = librosa.util.cyclic_gradient(Array.from_slice(window))?
+        let d = spectrum_reassign_stft(y, derivative.data, hop, options)?
+        if d.shape != s.shape { fail spectrum_bad("S does not have the shape of the STFT of y") }
+        for i in 0..s.len() {
+            let v = freqs.data[i] - spectrum_ratio(d.data[i], s.data[i]).im * (0.5 * sr / std.f64.PI)
+            freqs.data[i] = spectrum_estimate(v, freqs.data[i], mags.data[i] < limit, sr / 2.0, options)
+        }
+    }
+    if options.reassign_times {
+        let middle = if n_fft % 2 == 1 { (n_fft / 2).to_f64() } else { (n_fft / 2).to_f64() - 0.5 }
+        let weighted = [window[k] * (k.to_f64() - middle) for k in 0..n_fft]
+        let d = spectrum_reassign_stft(y, weighted, hop, options)?
+        if d.shape != s.shape { fail spectrum_bad("S does not have the shape of the STFT of y") }
+        let duration = y.cols().to_f64() / sr
+        for i in 0..s.len() {
+            let v = times.data[i] + spectrum_ratio(d.data[i], s.data[i]).re / sr
+            times.data[i] = spectrum_estimate(v, times.data[i], mags.data[i] < limit, duration, options)
+        }
+    }
+    Reassigned { freqs: move freqs, times: move times, mags: move mags }
+}
+
+priv fn spectrum_reassign_stft(y: Array, window: [f64], hop: u64, options: ReassignedOptions) -> CArray fails { Error } {
+    stft(y, StftOptions {
+        n_fft: options.n_fft
+        hop_length: .Some(hop)
+        window: .Custom(window.to_vec())
+        center: options.center
+        pad_mode: options.pad_mode
+    })?
+}
+
+/// Applies the power threshold, `fill_nan` and `clip` to one estimate.
+priv fn spectrum_estimate(value: f64, center: f64, weak: bool, top: f64, options: ReassignedOptions) -> f64 {
+    let v = if weak { std.f64.NAN } else { value }
+    if v.is_nan() && options.fill_nan { v = center }
+    if !options.clip || v.is_nan() { return v }
+    if v < 0.0 { 0.0 } else if v > top { top } else { v }
+}
+
+/// Division as NumPy does it: scaled against overflow, and with infinities for a zero divisor.
+priv fn spectrum_ratio(a: Complex, b: Complex) -> Complex {
+    if b.re == 0.0 && b.im == 0.0 { return Complex { re: a.re / b.re.abs(), im: a.im / b.re.abs() } }
+    if b.re.abs() >= b.im.abs() {
+        let r = b.im / b.re
+        let d = b.re + b.im * r
+        return Complex { re: (a.re + a.im * r) / d, im: (a.im - a.re * r) / d }
+    }
+    let r = b.re / b.im
+    let d = b.im + b.re * r
+    Complex { re: (a.re * r + a.im) / d, im: (a.im * r - a.re) / d }
+}
