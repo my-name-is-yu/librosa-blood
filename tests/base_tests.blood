@@ -20,6 +20,31 @@ test "fft matches numpy" {
     }
 }
 
+test "fft of lengths with other factors equals the sum it stands for" {
+    let rng = std.rand.seeded(7)
+    for n in [5u64, 11, 13, 14, 22, 26, 39, 49, 77, 91, 121, 143, 169, 1001, 2002, 17, 34, 4913, 6006, 15015, 20480, 44100, 65536, 66150] {
+        let x = [librosa.Complex.new(rng.unit() - 0.5, rng.unit() - 0.5) for _ in 0..n]
+        let f = librosa.fft.fft(x)
+        let half = librosa.fft.rfft([z.re for z in x], n)
+        assert half[0].im == 0.0 && (n % 2 == 1 || half[n / 2].im == 0.0) || "$n: not real" == ""
+        let error: f64 = 0.0
+        for k in [0u64, 1, 2, n / 3, n / 2, n - 1] {
+            let (sum, real) = (librosa.Complex.new(0.0, 0.0), librosa.Complex.new(0.0, 0.0))
+            for i in 0..n {
+                let (sin, cos) = (-2.0 * std.f64.PI * (i * k % n).to_f64() / n.to_f64()).sin_cos()
+                let w = librosa.Complex.new(cos, sin)
+                sum = sum.add(x[i].mul(w))
+                real = real.add(w.scale(x[i].re))
+            }
+            error = error.maximum(f[k].sub(sum).abs())
+            if k <= n / 2 { error = error.maximum(half[k].sub(real).abs()) }
+        }
+        let back = librosa.fft.ifft(f)
+        for i in 0..n { error = error.maximum(back[i].sub(x[i]).abs()) }
+        assert error < 1e-13 * n.to_f64().sqrt() + 1e-14 || "$n: $error" == ""
+    }
+}
+
 test "npy reads integers and round-trips floats" {
     provide { std.sys.Host } {
         let a = librosa.testkit.real("base/ints")?

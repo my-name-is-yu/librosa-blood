@@ -355,6 +355,19 @@ test "decibel conversions match librosa" {
     }
 }
 
+test "decibels equal those of the scalar logarithm" {
+    let rng = std.rand.seeded(8)
+    let xs = [10.0f64.pow(k.to_f64() - 30.0) for k in 0..60]
+    for _ in 0..3000 { xs.push((600.0 * rng.unit() - 300.0).exp()) }
+    for _ in 0..1000 { xs.push(1.0 + 1e-3 * (rng.unit() - 0.5)) }
+    let got = librosa.power_to_db(librosa.Array.from_slice(xs), .{ amin: 1e-200, top_db: .None })?
+    for i in 0..xs.len() { assert got.data[i] == 10.0 * xs[i].log10() || (got.data[i] - 10.0 * xs[i].log10()).abs() < 1e-15 * got.data[i].abs() }
+    // Infinities, NaN and subnormal thresholds take the scalar way.
+    let odd = librosa.Array.from_vec([std.f64.INFINITY, 1e-310, -1.0])
+    let r = librosa.power_to_db(odd, .{ amin: 1e-309, top_db: .None })?.data
+    assert r[0] == std.f64.INFINITY && r[1] == 10.0 * 1e-309f64.log10() && r[2] == r[1]
+}
+
 test "decibel conversions of odd inputs" {
     let one = librosa.Array.new([], [100.0])
     assert librosa.power_to_db(one)?.data[0] == 20.0
@@ -520,5 +533,150 @@ test "spectrogram takes a signal or a spectrogram" {
         let a = librosa.spectrogram(.Audio(y), .{ n_fft: .Some(64), power: 2.0 })?
         let b = librosa.stft(y, .{ n_fft: 64, hop_length: .Some(512) })?.abs2()
         assert a.s == b
+    }
+}
+
+test "pcen without its filter is a plain power" {
+    let rng = std.rand.seeded(3)
+    let s = librosa.Array.new([9, 30], [rng.unit() * 3.0 for _ in 0..270])
+    for power in [0.5f64, 1.0, 2.0] {
+        let p = librosa.pcen(s, .{ gain: 0.0, bias: 0.0, power, b: .Some(1.0), time_constant: 0.5 })?
+        assert librosa.testkit.diff(p, s.map({ x => x.pow(power) })) == ""
+    }
+    let ones = librosa.pcen(s, .{ gain: 1.0, bias: 0.0, power: 1.0, b: .Some(1.0), eps: 1e-20 })?
+    assert librosa.testkit.diff(ones, librosa.Array.filled([9, 30], 1.0)) == ""
+    // Without gain control, only the compression of the range is left, and it can be undone.
+    for power in [1e-3f64, 0.5] {
+        let p = librosa.pcen(s, .{ gain: 0.0, bias: 1.0, power, eps: 1e-20 })?
+        assert librosa.testkit.diff(p.map({ x => (x.log1p() / power).expm1() }), s, 1e-9, 1e-9) == ""
+        p = librosa.pcen(s, .{ gain: 0.0, bias: 0.0, power, eps: 1e-20 })?
+        assert librosa.testkit.diff(p.map({ x => (x.ln() / power).exp() }), s, 1e-9, 1e-9) == ""
+    }
+    let p = librosa.pcen(s, .{ gain: 0.0, bias: 1.0, power: 0.0, eps: 1e-20 })?
+    assert librosa.testkit.diff(p.map({ x => x.expm1() }), s) == ""
+}
+
+/// The part `from..to` of a 3-D array along axis `k`.
+priv fn spectrum_part(a: librosa.Array, k: u64, from: u64, to: u64) -> librosa.Array {
+    let data: Vec<f64> = []
+    let at: [u64; 3] = [0, 0, 0]
+    for i in 0..a.len() {
+        at = [i / (a.shape[1] * a.shape[2]), i / a.shape[2] % a.shape[1], i % a.shape[2]]
+        if at[k] >= from && at[k] < to { data.push(a.data[i]) }
+    }
+    let shape = a.shape.clone()
+    shape[k] = to - from
+    librosa.Array.new(move shape, move data)
+}
+
+test "pcen can be computed in parts along any axis" {
+    let rng = std.rand.seeded(5)
+    let s = librosa.Array.new([14, 15, 16], [rng.unit() for _ in 0..3360])
+    for (axis, k) in [(0i64, 0u64), (1, 1), (2, 2), (-2, 1), (-1, 2)] {
+        let whole = librosa.pcen(s, .{ axis })?
+        let first = librosa.pcen_with_state(spectrum_part(s, k, 0, 5), .{ axis })?
+        let rest = librosa.pcen(spectrum_part(s, k, 5, s.shape[k]), .{ axis, zi: .Some(first.zf.clone()) })?
+        assert librosa.testkit.diff(first.s, spectrum_part(whole, k, 0, 5)) == ""
+        assert librosa.testkit.diff(rest, spectrum_part(whole, k, 5, s.shape[k])) == ""
+    }
+}
+
+test "pcen repeats an initial state along axes of length one" {
+    let rng = std.rand.seeded(6)
+    let s = librosa.Array.new([2, 3, 5], [rng.unit() for _ in 0..30])
+    let full = librosa.Array.new([2, 3, 1], [0.1, 0.2, 0.3, 0.1, 0.2, 0.3])
+    let rows = librosa.pcen(s, .{ zi: .Some(librosa.Array.new([1, 3, 1], [0.1, 0.2, 0.3])) })?
+    assert rows == librosa.pcen(s, .{ zi: .Some(move full) })?
+    let other = librosa.Array.new([2, 3, 1], [0.4, 0.4, 0.4, 0.5, 0.5, 0.5])
+    let channels = librosa.pcen(s, .{ zi: .Some(librosa.Array.new([2, 1, 1], [0.4, 0.5])) })?
+    assert channels == librosa.pcen(s, .{ zi: .Some(move other) })?
+    assert is_parameter_error(try librosa.pcen(s, .{ zi: .Some(librosa.Array.zeros([3, 1])) }))
+}
+
+test "reassignment finds the tones and the impulses" {
+    for sr in [256.0f64, 512.0, 2000.0, 2048.0] {
+        let y = librosa.Array.from_vec([(2.0 * std.f64.PI * 17.0 * i.to_f64() / sr).sin() + (2.0 * std.f64.PI * 103.0 * i.to_f64() / sr).sin() for i in 0..5 * sr.to_u64()])
+        for n_fft in [128u64, 255, 256, 512, 1280] {
+            let r = librosa.reassigned_spectrogram(y, .{
+                sr, n_fft, hop_length: .Some(n_fft), center: false, reassign_times: false, ref_power: .Value(0.0), clip: false
+            })?
+            let db = librosa.amplitude_to_db(r.mags, .{ ref: .Max })?
+            for i in 0..db.len() {
+                let f = r.freqs.data[i]
+                if !(db.data[i] > -30.0 && f > 0.0 && f < sr / 2.0) { continue }
+                assert (f - if f < 60.0 { 17.0 } else { 103.0 }).abs() <= 3.0 + 1.1e-3 || "$sr $n_fft: $f" == ""
+            }
+        }
+    }
+    let clicks = librosa.Array.zeros([4096])
+    for i in [263u64, 2633] { clicks.data[i] = 1.0 }
+    for rate in [1.0f64, 2048.0, 22050.0] { for n_fft in [128u64, 256, 1024, 2099] {
+        let r = librosa.reassigned_spectrogram(clicks, .{
+            sr: rate, n_fft, hop_length: .Some(n_fft), center: false, reassign_frequencies: false, clip: false
+        })?
+        let frames = r.times.cols()
+        for i in 0..r.times.len() {
+            let t = r.times.data[i]
+            let frame = i % frames
+            // The second impulse lies beyond the last whole frame of the longest window.
+            let at = if frame == 263 / n_fft { 263.0 } else if frame == 2633 / n_fft { 2633.0 } else { std.f64.NAN }
+            assert (t.is_nan() && at.is_nan()) || (t - at / rate).abs() < 0.005 * n_fft.to_f64() / rate || "$n_fft: $t" == ""
+        }
+    } }
+}
+
+test "the first bin of a frame of any length is real" {
+    let rng = std.rand.seeded(9)
+    let y = librosa.Array.from_vec([rng.unit() - 0.5 for _ in 0..3000])
+    for n_fft in [51u64, 255, 256, 2099] {
+        let d = librosa.stft(y, .{ n_fft })?
+        for t in 0..d.cols() { assert d.row(0)[t].im == 0.0 }
+        let r = librosa.reassigned_spectrogram(y, .{ n_fft, reassign_times: false })?
+        for t in 0..d.cols() { assert r.freqs.row(0)[t] == 0.0 }
+    }
+}
+
+test "istft undoes stft" {
+    let phase = 0.0
+    let samples: Vec<f64> = []
+    for i in 0..22050u64 {
+        phase += 2.0 * std.f64.PI * 32.0 * (8.0 * i.to_f64() / 22050.0).exp2() / 22050.0
+        samples.push(phase.sin())
+    }
+    let y = librosa.Array.from_vec(move samples)
+    for n_fft in [1024u64, 1025, 2048, 4096] { for hop in [128u64, 256, 512] {
+        for window in [librosa.signal.Window.Hann, .BlackmanHarris] {
+            let d = librosa.stft(y, .{ n_fft, hop_length: .Some(hop), window: window.clone() })?
+            let back = librosa.istft(d, .{ n_fft: .Some(n_fft), hop_length: .Some(hop), window: window.clone(), length: .Some(22050) })?
+            assert librosa.testkit.diff(back, y, 0.0, 1e-6) == "" || "$n_fft $hop" == ""
+        }
+    } }
+}
+
+test "iirt bands peak at the clicks" {
+    let fs = 4000u64
+    let x = librosa.Array.zeros([60 * fs])
+    let clicks = [10u64, 30, 50]
+    for c in clicks { x.data[c * fs] = 1.0 }
+    let r = librosa.iirt(x, .{
+        sr: 4000.0, win_length: 200, hop_length: .Some(50)
+        filterbank: .{ bands: .Some(librosa.filters.MrFrequencies {
+            center_freqs: [440.0 * ((m.to_f64() - 69.0) / 12.0).exp2() for m in 40..95u64]
+            sample_rates: [if m < 46 { 1000.0 } else if m < 80 { 1750.0 } else { 4000.0 } for m in 40..95u64]
+        }) }
+    })?
+    assert r.rows() == 55
+    for b in 0..r.rows() {
+        let row = r.row(b)
+        for c in clicks {
+            // The loudest frame within nine seconds of each click.
+            let (from, best) = (((c - 9) * fs / 50), 0u64)
+            for t in 0..18 * fs / 50 { if from + t < row.len() && row[from + t] > row[from + best] { best = t } }
+            assert ((from + best).to_f64() * 50.0 / 4000.0 - c.to_f64()).abs() < 0.1 || "band $b" == ""
+        }
+    }
+    // Centred frames do not depend on the window's length.
+    for k in 1..6u64 {
+        assert librosa.iirt(librosa.Array.zeros([22050]), .{ win_length: 512 * k, hop_length: .Some(512) })?.cols() == 44
     }
 }

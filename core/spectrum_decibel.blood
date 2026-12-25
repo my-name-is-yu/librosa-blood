@@ -56,8 +56,16 @@ priv fn spectrum_reference(xs: [f64], ref: Reference) -> f64 fails { Error } {
     }
 }
 
-/// The group of each element, and how many groups there are, when `axes` are reduced together.
-priv fn spectrum_groups(shape: [u64], axes: ReferenceAxes) -> (Vec<u64>, u64) fails { Error } {
+/// How the elements of an array fall into the groups that share a level.
+priv struct SpectrumGroups {
+    count: u64
+    /// The group of each element; empty when each group is a run of `size` successive elements.
+    of: Vec<u64>
+    size: u64
+}
+
+/// The groups of an array when `axes` are reduced together.
+priv fn spectrum_groups(shape: [u64], axes: ReferenceAxes) -> SpectrumGroups fails { Error } {
     let d = shape.len()
     let reduced = Vec.filled<bool>(d, false)
     match axes {
@@ -71,21 +79,27 @@ priv fn spectrum_groups(shape: [u64], axes: ReferenceAxes) -> (Vec<u64>, u64) fa
             }
         }
     }
+    let (count, size, runs) = (1u64, 1u64, true)
+    for k in 0..d {
+        if reduced[k] { size *= shape[k] } else {
+            count *= shape[k]
+            if size > 1 { runs = false }
+        }
+    }
+    if runs { return SpectrumGroups { count, of: [], size } }
     let of: Vec<u64> = [0]
-    let count: u64 = 1
     for k in 0..d {
         let next: Vec<u64> = Vec.with_capacity(of.len() * shape[k])
         for g in of { for i in 0..shape[k] { next.push(if reduced[k] { g } else { g * shape[k] + i }) } }
-        if !reduced[k] { count *= shape[k] }
         of = move next
     }
-    (move of, count)
+    SpectrumGroups { count, of: move of, size }
 }
 
 /// `10 * log10(max(amin, s) / max(amin, ref))` for the powers `s`, at most `top_db` below the peak.
 /// Take the squared magnitude of a complex spectrogram first.
 pub fn power_to_db(s: Array, options: PowerToDbOptions = PowerToDbOptions {}) -> Array fails { Error } {
-    spectrum_to_db(s, { x => x }, options.ref, options.amin, options.top_db, options.axes)?
+    spectrum_to_db(s, false, options.ref, options.amin, options.top_db, options.axes)?
 }
 
 /// `power_to_db` of the squares of the amplitudes `s`, which may be negative. `ref` is an amplitude, computed
@@ -93,37 +107,100 @@ pub fn power_to_db(s: Array, options: PowerToDbOptions = PowerToDbOptions {}) ->
 pub fn amplitude_to_db(s: Array, options: AmplitudeToDbOptions = AmplitudeToDbOptions {}) -> Array fails { Error } {
     let amin = options.amin * options.amin
     // Python only notices a non-positive `amin` after squaring it.
-    spectrum_to_db(s.map({ x => x.abs() }), { x => x * x }, options.ref, amin, options.top_db, options.axes)?
+    spectrum_to_db(s.map({ x => x.abs() }), true, options.ref, amin, options.top_db, options.axes)?
 }
 
-@inline
-priv fn spectrum_level(power: f64, amin: f64) -> f64 { 10.0 * amin.maximum(power).log10() }
+/// `10 log10` of the elements of `xs`, or of their squares, that are at least `amin`, and of `amin` for the others.
+priv fn spectrum_levels(xs: [f64], squared: bool, amin: f64) -> Vec<f64> {
+    let out = Vec.filled<f64>(xs.len(), 0.0)
+    let top: f64 = 0.0
+    for i in 0..xs.len() {
+        let p = if squared { xs[i] * xs[i] } else { xs[i] }
+        out[i] = p
+        top = top.maximum(p)
+    }
+    if amin >= std.f64.MIN_POSITIVE && top <= std.f64.MAX {
+        spectrum_log10(mut out, amin)
+        return out
+    }
+    for v in mut out { v = 10.0 * amin.maximum(v).log10() }
+    out
+}
 
-/// `power` turns the elements of `s`, and the reference computed from them, into powers.
+/// Replaces each finite `x` by `10 log10(max(x, amin))`, for a normal `amin`. The steps are those of `std.f64.log10`
+/// without its special cases, so that the compiler can work on several elements at a time.
+@overflow(wrap)
+priv fn spectrum_log10(mut xs: [f64], amin: f64) {
+    for v in mut xs {
+        let x = if v > amin { v } else { amin }
+        // `x = m * 2^k` with `m` between the square roots of 1/2 and 2.
+        let raised = x.to_bits() + 0x0009_5f61_9980_c432
+        let power = (raised - 0x3ff0_0000_0000_0000) & 0xfff0_0000_0000_0000
+        let f = std.f64.from_bits(x.to_bits() - power) - 1.0
+        // The bits of 2^52 with the exponent below them, which converts it to a float.
+        let k = std.f64.from_bits((raised >> 52) | 0x4330_0000_0000_0000) - 4503599627371519.0
+        let s = f / (2.0 + f)
+        let z = s * s
+        let even = 0.6666666666666735 + z * z * (0.2857142874366239 + z * z * (0.1818357216161805 + z * z * 0.14798198605116586))
+        let odd = 0.3999999999940942 + z * z * (0.22222198432149784 + z * z * 0.15313837699209373)
+        let half = 0.5 * f * f
+        let tail = s * (half + z * (even + z * odd))
+        let hi = std.f64.from_bits((f - half).to_bits() & 0xffff_ffff_0000_0000)
+        let lo = (f - hi) - half + tail
+        let (big, small) = (k * 0.30102999566361177, k * 3.694239077158931e-13 + (lo + hi) * 2.5082946711645275e-11 + lo * 0.4342944818781689)
+        let sum = big + hi * 0.4342944818781689
+        v = 10.0 * (small + ((big - sum) + hi * 0.4342944818781689) + sum)
+    }
+}
+
+/// `squared` turns the elements of `s`, and the reference computed from them, into powers.
 priv fn spectrum_to_db(
-    s: Array, power: f64 -> f64, ref: Reference, amin: f64, top_db: Option<f64>, axes: ReferenceAxes
+    s: Array, squared: bool, ref: Reference, amin: f64, top_db: Option<f64>, axes: ReferenceAxes
 ) -> Array fails { Error } {
     if !(amin > 0.0) { fail spectrum_bad("amin must be strictly positive") }
     if top_db is .Some(t) && !(t >= 0.0) { fail spectrum_bad("top_db must be non-negative") }
-    let out = s.map({ x => spectrum_level(power(x), amin) })
-    let (group, count) = spectrum_groups(s.shape, axes)?
-    if ref is .Value(v) {
-        let r = spectrum_level(power(v.abs()), amin)
-        for x in mut out.data { x -= r }
+    let groups = spectrum_groups(s.shape, axes)?
+    let (count, runs) = (groups.count, groups.of.is_empty())
+    if top_db.is_some() && s.len() == 0 && count > 0 { fail spectrum_bad("the peak of an empty array is undefined") }
+    let refs: Vec<f64> = Vec.with_capacity(count)
+    if ref is .Value(v) { refs = Vec.filled<f64>(count, v.abs()) } else if runs {
+        for g in 0..count { refs.push(spectrum_reference(s.data.view_of()[g * groups.size..(g + 1) * groups.size], ref)?) }
     } else {
         let members = Vec.from_fn(count) { _ => Vec.new<f64>() }
-        for i in 0..s.len() { members[group[i]].push(s.data[i]) }
-        let refs: Vec<f64> = Vec.with_capacity(count)
-        for g in 0..count { refs.push(spectrum_level(power(spectrum_reference(members[g], ref)?), amin)) }
-        for i in 0..s.len() { out.data[i] -= refs[group[i]] }
+        for i in 0..s.len() { members[groups.of[i]].push(s.data[i]) }
+        for g in 0..count { refs.push(spectrum_reference(members[g], ref)?) }
+    }
+    let base = spectrum_levels(refs, squared, amin)
+    let out = Array { shape: s.shape.clone(), data: spectrum_levels(s.data, squared, amin) }
+    if runs {
+        for g in 0..count {
+            spectrum_shift(mut out.data.slice_mut(g * groups.size, (g + 1) * groups.size), base[g], top_db)
+        }
+        return out
+    }
+    let peak = Vec.filled<f64>(count, 0.0 - std.f64.INFINITY)
+    for i in 0..s.len() {
+        let g = groups.of[i]
+        out.data[i] -= base[g]
+        peak[g] = peak[g].maximum(out.data[i])
     }
     if top_db is .Some(range) {
-        if s.len() == 0 && count > 0 { fail spectrum_bad("the peak of an empty array is undefined") }
-        let peak = Vec.filled<f64>(count, 0.0 - std.f64.INFINITY)
-        for i in 0..s.len() { peak[group[i]] = peak[group[i]].maximum(out.data[i]) }
-        for i in 0..s.len() { out.data[i] = out.data[i].maximum(peak[group[i]] - range) }
+        for i in 0..s.len() { out.data[i] = out.data[i].maximum(peak[groups.of[i]] - range) }
     }
     out
+}
+
+/// Subtracts `base` from levels and lifts them to at most `top_db` below their peak.
+priv fn spectrum_shift(mut xs: [f64], base: f64, top_db: Option<f64>) {
+    let (peak, missing) = (0.0 - std.f64.INFINITY, false)
+    for v in mut xs {
+        v -= base
+        if v > peak { peak = v }
+        if v != v { missing = true }
+    }
+    let .Some(range) = top_db else { return }
+    let floor = if missing { std.f64.NAN } else { peak - range }
+    for v in mut xs { v = v.maximum(floor) }
 }
 
 /// `ref * 10^(s_db / 10)`, the powers of a spectrogram in dB.

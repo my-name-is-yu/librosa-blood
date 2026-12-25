@@ -1,0 +1,50 @@
+namespace librosa.tests
+
+pub fn bench_resample_halve(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.resample(y, .{ orig_sr: 2.0, target_sr: 1.0 })) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_resample_double(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.resample(y, .{ orig_sr: 1.0, target_sr: 2.0 })) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_resample_16000(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.resample(y, .{ orig_sr: 22050.0, target_sr: 16000.0 })) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_resample_fractional(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.resample(y, .{ orig_sr: 44100.0, target_sr: 22050.5 })) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_resample_polyphase(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.resample(y, .{ orig_sr: 22050.0, target_sr: 16000.0, res_type: .Polyphase })) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_resample_fft(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.resample(y, .{ orig_sr: 22050.0, target_sr: 16000.0, res_type: .Fft })) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}
+
+pub fn bench_resample_qq(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.resample(y, .{ orig_sr: 22050.0, target_sr: 16000.0, res_type: .SoxrQq })) is .Ok(r) { n = n.wrapping_add(r.data.len()) } }
+    n
+}

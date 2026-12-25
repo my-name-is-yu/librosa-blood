@@ -135,14 +135,12 @@ pub fn Csr.matmul(m: Csr, x: librosa.Array) -> librosa.Array fails { librosa.Err
     let (shape, n) = sparse_product_shape(m.rows, m.cols, x.shape)?
     let out = librosa.Array.zeros(move shape)
     let xs = x.data.view_of()
-    let ys = out.data.view_of_mut()
     for b in 0..x.batches() {
         for r in 0..m.rows {
             let to = (b * m.rows + r) * n
             for e in m.indptr[r]..m.indptr[r + 1] {
                 let from = (b * m.cols + m.indices[e]) * n
-                let v = m.data[e]
-                for j in 0..n { ys[to + j] += v * xs[from + j] }
+                sparse_add(mut out.data.slice_mut(to, to + n), m.data[e], xs[from..from + n])
             }
         }
     }
@@ -190,19 +188,27 @@ pub fn CCsr.transpose(m: CCsr) -> CCsr {
 /// The element-wise conjugate.
 pub fn CCsr.conj(m: CCsr) -> CCsr { CCsr { data: [z.conj() for z in m.data], ..m.clone() } }
 
+/// Adds `v * xs` to `ys`.
+priv fn sparse_add(mut ys: [f64], v: f64, xs: [f64]) {
+    let from = xs[..ys.len()]
+    for j in 0..ys.len() { ys[j] += v * from[j] }
+}
+priv fn sparse_add_complex(mut ys: [librosa.Complex], v: librosa.Complex, xs: [librosa.Complex]) {
+    let from = xs[..ys.len()]
+    for j in 0..ys.len() { ys[j] = ys[j].add(v.mul(from[j])) }
+}
+
 /// `m @ x` for a vector `(cols)` or a stack of matrices `(.., cols, n)`.
 pub fn CCsr.matmul(m: CCsr, x: librosa.CArray) -> librosa.CArray fails { librosa.Error } {
     let (shape, n) = sparse_product_shape(m.rows, m.cols, x.shape)?
     let out = librosa.CArray.zeros(move shape)
     let xs = x.data.view_of()
-    let ys = out.data.view_of_mut()
     for b in 0..x.batches() {
         for r in 0..m.rows {
             let to = (b * m.rows + r) * n
             for e in m.indptr[r]..m.indptr[r + 1] {
                 let from = (b * m.cols + m.indices[e]) * n
-                let v = m.data[e]
-                for j in 0..n { ys[to + j] = ys[to + j].add(v.mul(xs[from + j])) }
+                sparse_add_complex(mut out.data.slice_mut(to, to + n), m.data[e], xs[from..from + n])
             }
         }
     }

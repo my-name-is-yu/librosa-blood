@@ -64,8 +64,23 @@ pub fn pcen_with_state(s: Array, options: PcenOptions = PcenOptions {}) -> Pcen 
     state_shape[axis] = 1
     let zf = Array.zeros(move state_shape)
     if options.zi is .Some(zi) {
-        if zi.len() != 1 && zi.shape != zf.shape { fail spectrum_bad("zi must hold one value, or one for each lane") }
-        for i in 0..zf.len() { zf.data[i] = zi.data[if zi.len() == 1 { 0 } else { i }] }
+        let d = zf.ndim()
+        let fits = zi.len() == 1 || zi.ndim() == d
+        if fits && zi.len() != 1 { for k in 0..d { if zi.shape[k] != zf.shape[k] && zi.shape[k] != 1 { fits = false } } }
+        if !fits { fail spectrum_bad("zi must hold one value, or one for each lane") }
+        for i in 0..zf.len() {
+            // Axes of length one are repeated.
+            let (at, step, left) = (0u64, 1u64, i)
+            if zi.len() != 1 {
+                for j in 0..d {
+                    let k = d - 1 - j
+                    if zi.shape[k] != 1 { at += left % zf.shape[k] * step }
+                    left /= zf.shape[k]
+                    step *= zi.shape[k]
+                }
+            }
+            zf.data[i] = zi.data[at]
+        }
     } else {
         if b == 0.0 { fail spectrum_bad("b=0 has no steady state, so it needs zi") }
         for v in mut zf.data { v = 1.0 - b }
@@ -73,6 +88,7 @@ pub fn pcen_with_state(s: Array, options: PcenOptions = PcenOptions {}) -> Pcen 
 
     let out = Array.zeros(s.shape.clone())
     let log_eps = eps.ln()
+    let outer = bias.pow(power)
     for o in 0..l.outer {
         for k in 0..l.n {
             for i in 0..l.inner {
@@ -84,11 +100,17 @@ pub fn pcen_with_state(s: Array, options: PcenOptions = PcenOptions {}) -> Pcen 
                 let v = s.data[at]
                 out.data[at] = if power == 0.0 { (v * weight).log1p() }
                     else if bias == 0.0 { (power * (v.ln() + weight.ln())).exp() }
-                    else { bias.pow(power) * (power * (v * weight / bias).log1p()).expm1() }
+                    else { outer * spectrum_compress(v * weight / bias, power) }
             }
         }
     }
     Pcen { s: move out, zf: move zf }
+}
+
+/// `(1 + x)^power - 1` without a loss of precision for small `x`.
+@inline
+priv fn spectrum_compress(x: f64, power: f64) -> f64 {
+    if power == 0.5 && x < std.f64.INFINITY { x / ((1.0 + x).sqrt() + 1.0) } else { (power * x.log1p()).expm1() }
 }
 
 /// The magnitudes that are smoothed.

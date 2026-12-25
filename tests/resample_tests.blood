@@ -1,0 +1,42 @@
+namespace librosa
+
+test "resampling long signals in blocks matches the plain filter" {
+    let rates: Vec<(f64, f64)> = [(2.0, 1.0), (1.0, 2.0), (22050.0, 16000.0), (16000.0, 22050.0), (5.0, 1.0), (1000.5, 1234.7), (44100.0, 22050.5), (44100.0, 11111.1), (1.0, 1.9999), (1.0, 7.3)]
+    let n: u64 = 45000
+    let rng = std.rand.seeded(4)
+    let y = Array.new([2, n], [rng.unit() - 0.5 for _ in 0..2 * n])
+    for i in 0..rates.len() {
+        let (orig_sr, target_sr) = rates[i]
+        for m in [(ResampleType.SoxrVhq, 0u64), (.SoxrHq, 1), (.SoxrMq, 2), (.SoxrLq, 3)] {
+            if m.1 > 1 && i > 2 { continue }
+            let limit: f64 = if m.1 == 0 { 1e-8 } else if m.1 == 1 { 1e-6 } else { 2e-5 }
+            for fix in [true, false] {
+                let got = resample(y, .{ orig_sr, target_sr, res_type: m.0, fix })?
+                let k = resample_soxr_kernel(m.0, orig_sr, target_sr)?
+                for c in 0..2 {
+                    // The one sample that rounding up can add is zero.
+                    let row = got.row(c)[..std.num.min(got.cols(), resample_soxr_len(n, orig_sr, target_sr))]
+                    let bad: u64 = 0
+                    let at: u64 = 0
+                    while at < row.len() {
+                        if (row[at] - resample_at(k, y.row(c), 0, at)).abs() > limit { bad += 1 }
+                        at += if at < 500 || at + 500 > row.len() { 1 } else { 7 }
+                    }
+                    assert bad == 0 || "$orig_sr to $target_sr, ${m.0}: $bad differ" == ""
+                }
+            }
+        }
+    }
+}
+
+test "zeros around a signal do not change what it is resampled to" {
+    let rng = std.rand.seeded(2)
+    let y = Array.from_vec([rng.unit() - 0.5 for _ in 0..600])
+    let wide = Array.zeros([1200])
+    for i in 0..600u64 { wide.data[300 + i] = y.data[i] }
+    for factor in [2u64, 3, 8, 16] {
+        let options = ResampleOptions { orig_sr: 1.0, target_sr: factor.to_f64(), fix: false }
+        let (r, w) = (resample(y, options)?, resample(wide, options)?)
+        for i in 0..r.len() { assert (r.data[i] - w.data[300 * factor + i]).abs() < 1e-7 || "$factor: $i" == "" }
+    }
+}
