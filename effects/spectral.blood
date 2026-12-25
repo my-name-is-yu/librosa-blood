@@ -1,0 +1,250 @@
+/// Audio effects on signals of shape `(.., n)`, and tools for cutting them up.
+namespace librosa.effects
+
+priv fn bad(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
+priv fn check_positive(name: str, x: f64) fails { librosa.Error } {
+    if !(x > 0.0 && x.is_finite()) { fail bad("$name=$x must be a positive number") }
+}
+
+pub struct HpssOptions {
+    pub kernel_size: librosa.decompose.PerSide<u64> = .Both(31)
+    pub power: f64 = 2.0
+    /// Resynthesise the masks themselves, as if they were spectrograms.
+    pub mask: bool = false
+    pub margin: librosa.decompose.PerSide<f64> = .Both(1.0)
+    /// From here on, see `librosa.StftOptions`.
+    pub n_fft: u64 = 2048
+    pub hop_length: Option<u64> = .None
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+}
+
+/// The harmonic and percussive parts of `y`: `librosa.decompose.hpss` of its spectrogram, turned back into signals.
+pub fn hpss(y: librosa.Array, options: HpssOptions = .{}) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
+    let (h, p) = separate(y, options)?
+    let back = synthesis(analysis(options), y.cols())
+    (librosa.istft(h, back)?, librosa.istft(p, back)?)
+}
+/// The first part of `hpss`.
+pub fn harmonic(y: librosa.Array, options: HpssOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    librosa.istft(separate(y, options)?.0, synthesis(analysis(options), y.cols()))?
+}
+/// The second part of `hpss`.
+pub fn percussive(y: librosa.Array, options: HpssOptions = .{}) -> librosa.Array fails { librosa.Error } {
+    librosa.istft(separate(y, options)?.1, synthesis(analysis(options), y.cols()))?
+}
+
+priv fn separate(y: librosa.Array, o: HpssOptions) -> (librosa.CArray, librosa.CArray) fails { librosa.Error } {
+    librosa.decompose.hpss_complex(librosa.stft(y, analysis(o))?, .{
+        kernel_size: o.kernel_size
+        power: o.power
+        mask: o.mask
+        margin: o.margin
+    })?
+}
+priv fn analysis(o: HpssOptions) -> librosa.StftOptions {
+    librosa.StftOptions {
+        n_fft: o.n_fft
+        hop_length: o.hop_length
+        win_length: o.win_length
+        window: o.window.clone()
+        center: o.center
+        pad_mode: o.pad_mode
+    }
+}
+
+/// The options that undo an `stft`, for a signal of `length` samples.
+priv fn synthesis(o: librosa.StftOptions, length: u64) -> librosa.IstftOptions {
+    librosa.IstftOptions {
+        hop_length: o.hop_length
+        win_length: o.win_length
+        n_fft: .Some(o.n_fft)
+        window: o.window.clone()
+        center: o.center
+        length: .Some(length)
+    }
+}
+
+pub struct TimeStretchOptions {
+    /// Above 1 speeds the signal up, below 1 slows it down.
+    pub rate: f64
+    /// From here on, see `librosa.StftOptions`.
+    pub n_fft: u64 = 2048
+    pub hop_length: Option<u64> = .None
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+}
+
+/// Longer results of stretching are refused.
+priv const LONGEST_SIGNAL: f64 = 4294967296.0
+
+/// `y` with its speed but not its pitch changed, `round(n / rate)` samples long.
+pub fn time_stretch(y: librosa.Array, options: TimeStretchOptions) -> librosa.Array fails { librosa.Error } {
+    let rate = options.rate
+    check_positive("rate", rate)?
+    let analysis = librosa.StftOptions {
+        n_fft: options.n_fft
+        hop_length: options.hop_length
+        win_length: options.win_length
+        window: options.window.clone()
+        center: options.center
+        pad_mode: options.pad_mode
+    }
+    let d = librosa.stft(y, analysis)?
+    if y.cols().to_f64() / rate > LONGEST_SIGNAL || d.cols().to_f64() / rate > LONGEST_SIGNAL {
+        fail bad("rate=$rate stretches the signal too much")
+    }
+    let length = (y.cols().to_f64() / rate).round_ties_even().to_u64()
+    librosa.istft(librosa.phase_vocoder(d, .Rate(rate))?, synthesis(analysis, length))?
+}
+
+pub struct PitchShiftOptions {
+    pub sr: f64
+    /// How far to shift; may be negative or fractional.
+    pub n_steps: f64
+    pub bins_per_octave: u64 = 12
+    pub res_type: librosa.ResampleType = .SoxrHq
+    /// Keep the total energy about equal when resampling.
+    pub scale: bool = false
+    /// From here on, see `librosa.StftOptions`.
+    pub n_fft: u64 = 2048
+    pub hop_length: Option<u64> = .None
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+}
+
+/// `y` with its pitch but not its length changed, by stretching and resampling it.
+pub fn pitch_shift(y: librosa.Array, options: PitchShiftOptions) -> librosa.Array fails { librosa.Error } {
+    if options.bins_per_octave == 0 { fail bad("bins_per_octave=0 must be a positive integer.") }
+    check_positive("sr", options.sr)?
+    let rate = (-options.n_steps / options.bins_per_octave.to_f64()).exp2()
+    if !(rate > 0.0 && rate.is_finite()) { fail bad("n_steps=${options.n_steps} is out of range") }
+    let stretched = time_stretch(y, .{
+        rate
+        n_fft: options.n_fft
+        hop_length: options.hop_length
+        win_length: options.win_length
+        window: options.window.clone()
+        center: options.center
+        pad_mode: options.pad_mode
+    })?
+    let shifted = librosa.resample(stretched, .{
+        orig_sr: options.sr / rate
+        target_sr: options.sr
+        res_type: options.res_type
+        scale: options.scale
+    })?
+    librosa.util.fix_length(shifted, y.cols())?
+}
+
+/// The shape of a low-frequency oscillation. Phase 0 is the middle of the rise of `Sine`, the lowest point of
+/// `Triangle`, and the start of the high half of `Square`.
+@derive(Copy, Eq, Show)
+pub enum Oscillator { Sine, Triangle, Square }
+
+/// Values in [-1, 1] at the phases `angle`.
+priv fn oscillate(angle: [f64], mode: Oscillator) -> Vec<f64> {
+    match mode {
+        .Sine => [a.sin() for a in angle]
+        .Triangle => librosa.signal.sawtooth(angle, 0.5)
+        .Square => librosa.signal.square(angle)
+    }
+}
+
+@derive(Copy)
+pub struct TremoloOptions {
+    pub sr: f64
+    /// How often per second the volume goes down and up.
+    pub rate: f64 = 5.0
+    /// From 0, no effect, to 1, silence at the lowest points.
+    pub depth: f64 = 0.5
+    pub mode: Oscillator = .Sine
+    /// Where the oscillation starts, in radians.
+    pub phase: f64 = 0.0
+}
+
+/// `y` with an oscillating volume.
+pub fn tremolo(y: librosa.Array, options: TremoloOptions) -> librosa.Array fails { librosa.Error } {
+    librosa.util.valid_audio(y)?
+    check_positive("sr", options.sr)?
+    check_positive("rate", options.rate)?
+    if !(options.depth >= 0.0 && options.depth <= 1.0) { fail bad("depth must be between 0.0 and 1.0") }
+    if !options.phase.is_finite() { fail bad("phase must be finite") }
+    let n = y.cols()
+    let speed = 2.0 * std.f64.PI * options.rate
+    let gain = oscillate([speed * (i.to_f64() / options.sr) + options.phase for i in 0..n], options.mode)
+    for g in mut gain { g = 1.0 - options.depth * (1.0 - 0.5 * (1.0 + g)) }
+    let out = y.clone()
+    for i in 0..out.len() { out.data[i] *= gain[i % n] }
+    out
+}
+
+pub struct VibratoOptions {
+    pub sr: f64
+    /// How often per second the pitch goes up and down.
+    pub rate: f64 = 5.0
+    /// The largest deviation in semitones.
+    pub depth: f64 = 0.5
+    /// `Square` is not available.
+    pub mode: Oscillator = .Sine
+    /// Where the oscillation starts, in radians.
+    pub phase: f64 = 0.0
+    /// How samples are interpolated when the timing is restored.
+    pub kind: librosa.util.InterpKind = .Linear
+    /// From here on, see `librosa.StftOptions`.
+    pub n_fft: u64 = 2048
+    pub hop_length: Option<u64> = .None
+    pub win_length: Option<u64> = .None
+    pub window: librosa.signal.Window = .Hann
+    pub center: bool = true
+    pub pad_mode: librosa.util.PadMode = .Constant
+}
+
+/// `y` with an oscillating pitch. Signals with fewer than two frames come back unchanged.
+pub fn vibrato(y: librosa.Array, options: VibratoOptions) -> librosa.Array fails { librosa.Error } {
+    librosa.util.valid_audio(y)?
+    check_positive("sr", options.sr)?
+    check_positive("rate", options.rate)?
+    if !(options.depth >= 0.0 && options.depth.is_finite()) { fail bad("depth must be non-negative") }
+    if options.mode == .Square { fail bad("Invalid mode='square'. Must be 'sine' or 'triangle'.") }
+    if !options.phase.is_finite() { fail bad("phase must be finite") }
+    if options.depth == 0.0 { return y.clone() }
+    let analysis = librosa.StftOptions {
+        n_fft: options.n_fft
+        hop_length: options.hop_length
+        win_length: options.win_length
+        window: options.window.clone()
+        center: options.center
+        pad_mode: options.pad_mode
+    }
+    let d = librosa.stft(y, analysis)?
+    let frames = d.cols()
+    if frames < 2 { return y.clone() }
+    let hop = (options.hop_length ?? (options.win_length ?? options.n_fft) / 4).to_f64()
+    let speed = 2.0 * std.f64.PI * options.rate
+    let lfo = oscillate([speed * (t.to_f64() * hop / options.sr) + options.phase for t in 0..frames], options.mode)
+    // Where each output frame is read, scaled so that the last one stays in place.
+    let steps = [(options.depth * v / 12.0).exp2() for v in lfo]
+    let at = librosa.util.cumsum(steps)
+    for v in mut at { v -= steps[0] }
+    let (end, last) = (at[frames - 1], (frames - 1).to_f64())
+    if !(end > 0.0 && end.is_finite()) { fail bad("depth=${options.depth} is too large") }
+    for v in mut at { v = v / end * last }
+    let warped = librosa.istft(librosa.phase_vocoder(d, .At(at.clone()))?, synthesis(analysis, y.cols()))?
+    // Read the result faster where the vocoder slowed down, which restores the timing and moves the pitch.
+    let grid = librosa.util.linspace(0.0, 1.0, y.cols())
+    for v in mut at { v /= last }
+    let warp = librosa.util.interp1d(
+        librosa.util.linspace(0.0, 1.0, frames), librosa.Array.from_vec(move at), librosa.Array.from_slice(grid),
+        .{ fill_value: .Extrapolate }
+    )?
+    let out = librosa.util.interp1d(grid, warped, warp, .{ kind: options.kind, fill_value: .Extrapolate })?
+    for v in mut out.data { if v.is_nan() { v = 0.0 } }
+    out
+}

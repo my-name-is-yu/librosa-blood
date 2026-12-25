@@ -16,9 +16,28 @@ pub enum NmfInit {
     Custom { w: librosa.Array, h: librosa.Array }
 }
 
-/// Parameters of scikit-learn's `NMF` for the coordinate-descent solver and Frobenius loss.
+@derive(Copy, Eq, Show)
+pub enum NmfSolver { CoordinateDescent, MultiplicativeUpdate }
+
+/// The beta-divergence between the data and the product of the factors that `nmf` minimises.
+@derive(Copy, Eq, Show)
+pub enum BetaLoss {
+    /// `beta = 2`.
+    Frobenius
+    /// `beta = 1`.
+    KullbackLeibler
+    /// `beta = 0`.
+    ItakuraSaito
+    /// For `beta <= 0` the data must not contain zeros.
+    Beta { beta: f64 }
+}
+
+/// Parameters of scikit-learn's `NMF`.
 pub struct NmfOptions {
     pub init: NmfInit = .Auto
+    pub solver: NmfSolver = .CoordinateDescent
+    /// Coordinate descent only handles `Frobenius`.
+    pub beta_loss: BetaLoss = .Frobenius
     pub tol: f64 = 1e-4
     pub max_iter: u64 = 200
     /// Seeds the random parts of the initialisation and of `shuffle`.
@@ -27,7 +46,7 @@ pub struct NmfOptions {
     /// `.None` means the same as `alpha_w`.
     pub alpha_h: Option<f64> = .None
     pub l1_ratio: f64 = 0.0
-    /// Visit the components in random order.
+    /// Visit the components in random order; coordinate descent only.
     pub shuffle: bool = false
 }
 
@@ -37,24 +56,21 @@ pub struct Nmf {
     /// `(n_components, n_features)`: scikit-learn's `components_`.
     pub h: librosa.Array
     pub n_iter: u64
-    /// Frobenius norm of `x - w @ h`.
+    /// `sqrt(2 * d)` for the divergence `d`: for `BetaLoss.Frobenius`, the norm of `x - w @ h`.
     pub reconstruction_err: f64
 }
 
 /// Factors the non-negative `(n_samples, n_features)` matrix `x` into `w @ h` with non-negative
-/// factors, following scikit-learn's `NMF(solver="cd")`. Random numbers come from another generator
+/// factors, following scikit-learn's `NMF`. Random numbers come from another generator
 /// than NumPy's, so results that depend on them differ from Python for the same seed.
 pub fn nmf(x: librosa.Array, n_components: u64, options: NmfOptions) -> Nmf fails { librosa.Error } {
-    let (m, n) = check_nmf_input(x, n_components, options)?
+    check_nmf_input(x, n_components, options)?
     let rng = std.rand.seeded(options.seed)
     let (w, h) = nmf_start(x, n_components, options.init, mut rng)?
     let ht = h.transpose()
-    let n_iter = coordinate_descent(x, mut w, mut ht, options, true, mut rng)
-    let h_out = ht.transpose()
-    let fit = matmul(w, h_out)?
-    let err = 0.0
-    for i in 0..m * n { err += (x.data[i] - fit.data[i]) * (x.data[i] - fit.data[i]) }
-    Nmf { w: move w, h: move h_out, n_iter, reconstruction_err: err.sqrt() }
+    let n_iter = nmf_iterate(x, mut w, mut ht, options, true, mut rng)
+    let reconstruction_err = beta_divergence(x, w, ht, mu_beta(options.beta_loss))
+    Nmf { w: move w, h: ht.transpose(), n_iter, reconstruction_err }
 }
 
 /// The non-negative `(n_samples, n_components)` activations of `x` for fixed components `h`, as
@@ -64,10 +80,12 @@ pub fn nmf_transform(x: librosa.Array, h: librosa.Array, options: NmfOptions) ->
     let (m, n) = check_nmf_input(x, k, options)?
     if nh != n { fail bad("h has $nh features but x has $n") }
     check_factor(h, "h")?
-    let w = librosa.Array.zeros([m, k])
+    // Multiplicative updates cannot leave zero.
+    let level = if options.solver == .MultiplicativeUpdate { (mean(x.data) / k.to_f64()).sqrt() } else { 0.0 }
+    let w = librosa.Array.filled([m, k], level)
     let ht = h.transpose()
     let rng = std.rand.seeded(options.seed)
-    let _ = coordinate_descent(x, mut w, mut ht, options, false, mut rng)
+    let _ = nmf_iterate(x, mut w, mut ht, options, false, mut rng)
     w
 }
 
@@ -81,11 +99,25 @@ priv fn check_nmf_input(x: librosa.Array, k: u64, o: NmfOptions) -> (u64, u64) f
     if !(o.l1_ratio >= 0.0 && o.l1_ratio <= 1.0) { fail bad("l1_ratio must lie in [0, 1]") }
     if !all_finite(x.data) { fail bad("x must be finite") }
     if x.min() < 0.0 { fail bad("x must not be negative") }
+    let beta = mu_beta(o.beta_loss)
+    if !beta.is_finite() { fail bad("beta_loss=$beta must be finite") }
+    if o.solver == .CoordinateDescent && beta != 2.0 { fail bad("coordinate descent does not handle beta_loss=$beta") }
+    if beta <= 0.0 && x.min() == 0.0 { fail bad("x must not contain zeros when beta_loss <= 0") }
     (m, n)
 }
 priv fn check_factor(a: librosa.Array, what: str) fails { librosa.Error } {
     if !all_finite(a.data) || a.min() < 0.0 { fail bad("initial $what must be finite and non-negative") }
     if a.max() == 0.0 { fail bad("initial $what must not be all zeros") }
+}
+
+/// Runs the chosen solver from `w` and `ht`, which changes only when `update_h` is set. Returns the number of iterations.
+priv fn nmf_iterate(
+    x: librosa.Array, mut w: librosa.Array, mut ht: librosa.Array, o: NmfOptions, update_h: bool, mut rng: std.rand.Rng
+) -> u64 {
+    match o.solver {
+        .CoordinateDescent => coordinate_descent(x, mut w, mut ht, o, update_h, mut rng)
+        .MultiplicativeUpdate => multiplicative_updates(x, mut w, mut ht, o, update_h)
+    }
 }
 
 /// Alternates updates of `w` and, when `update_h` is set, of `ht`. Returns the number of iterations.

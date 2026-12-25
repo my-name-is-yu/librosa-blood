@@ -1,0 +1,85 @@
+namespace librosa.decompose
+
+/// A setting for the harmonic and the percussive side.
+@derive(Copy)
+pub enum PerSide<T> {
+    Both { value: T }
+    Each { harmonic: T, percussive: T }
+}
+
+@derive(Copy)
+pub struct HpssOptions {
+    /// Lengths of the median filters, in frames for the harmonic and in bins for the percussive side.
+    pub kernel_size: PerSide<u64> = .Both(31)
+    /// Exponent of the Wiener filter; infinity gives masks of 0 and 1.
+    pub power: f64 = 2.0
+    /// Return the masks in place of the components.
+    pub mask: bool = false
+    /// How many times larger than the other a side must be, at least 1. Above 1 the parts leave a residual.
+    pub margin: PerSide<f64> = .Both(1.0)
+}
+
+/// Longer kernels are refused.
+priv const LONGEST_KERNEL: u64 = 1 << 32
+
+/// The harmonic and percussive components, or their masks, of a magnitude spectrogram `(.., n_bins, n_frames)`.
+///
+/// Results differ from Python's when a kernel is at least 8 times as long as an axis of even size: SciPy's median filter
+/// then takes some samples for zeros.
+pub fn hpss(s: librosa.Array, options: HpssOptions = .{}) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
+    let (harmonic, percussive) = masks(s, options)?
+    if options.mask { return (move harmonic, move percussive) }
+    for i in 0..s.len() {
+        harmonic.data[i] *= s.data[i]
+        percussive.data[i] *= s.data[i]
+    }
+    (move harmonic, move percussive)
+}
+
+/// `hpss` of a complex spectrogram. The components keep its phases; masks are real but returned as complex numbers.
+pub fn hpss_complex(
+    s: librosa.CArray, options: HpssOptions = .{}
+) -> (librosa.CArray, librosa.CArray) fails { librosa.Error } {
+    let (harmonic, percussive) = masks(s.abs(), options)?
+    let of = if options.mask { Option<view librosa.CArray>.None } else { Option<view librosa.CArray>.Some(s) }
+    (masked(of, harmonic), masked(of, percussive))
+}
+
+/// `mask` times `s`, or the mask itself.
+priv fn masked(s: Option<view librosa.CArray>, mask: librosa.Array) -> librosa.CArray {
+    let out = librosa.CArray.zeros(mask.shape.clone())
+    for i in 0..mask.len() {
+        out.data[i] = if s is .Some(z) { z.data[i].scale(mask.data[i]) } else { librosa.Complex.new(mask.data[i], 0.0) }
+    }
+    out
+}
+
+priv fn masks(s: librosa.Array, o: HpssOptions) -> (librosa.Array, librosa.Array) fails { librosa.Error } {
+    if s.ndim() < 2 { fail bad("the input must have at least two axes") }
+    let (win_harm, win_perc) = match o.kernel_size {
+        .Both(k) => (k, k)
+        .Each { harmonic, percussive } => (harmonic, percussive)
+    }
+    if win_harm > LONGEST_KERNEL || win_perc > LONGEST_KERNEL { fail bad("kernel_size must be at most $LONGEST_KERNEL") }
+    let (margin_harm, margin_perc) = match o.margin {
+        .Both(m) => (m, m)
+        .Each { harmonic, percussive } => (harmonic, percussive)
+    }
+    if !(margin_harm >= 1.0 && margin_perc >= 1.0) {
+        fail bad("Margins must be >= 1.0. A typical range is between 1 and 10.")
+    }
+    if s.len() == 0 { return (s.clone(), s.clone()) }
+    let harm = librosa.signal.median_filter(s, win_harm, .{ axis: -1 })?
+    let perc = librosa.signal.median_filter(s, win_perc, .{ axis: -2 })?
+    let split_zeros = margin_harm == 1.0 && margin_perc == 1.0
+    let how = librosa.util.SoftmaskOptions { power: o.power, split_zeros }
+    let mask_harm = librosa.util.softmask(harm, scaled(perc, margin_harm), how)?
+    let mask_perc = if split_zeros && o.power.is_finite() {
+        mask_harm.map({ m => 1.0 - m })
+    } else {
+        librosa.util.softmask(perc, scaled(harm, margin_perc), how)?
+    }
+    (move mask_harm, move mask_perc)
+}
+
+priv fn scaled(a: librosa.Array, k: f64) -> librosa.Array { a.map({ x => x * k }) }

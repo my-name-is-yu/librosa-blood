@@ -1,0 +1,422 @@
+namespace librosa.tests
+
+priv fn fx_load(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.testkit.real("effects/$name")?
+}
+priv fn fx_diff(
+    got: librosa.Array, name: str, rtol: f64 = 1e-9, atol: f64 = 1e-9
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, fx_load(name)?, rtol, atol)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+/// Compares with the fixtures `<name>_0` and `<name>_1`.
+priv fn fx_pair(
+    got: (librosa.Array, librosa.Array), name: str, rtol: f64 = 1e-9, atol: f64 = 1e-9
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = fx_diff(got.0, "${name}_0", rtol, atol)?
+    if d.is_empty() { fx_diff(got.1, "${name}_1", rtol, atol)? } else { d }
+}
+priv fn fx_state(got: librosa.signal.Filtered, name: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    fx_pair((got.y.clone(), got.zf.clone()), name)?
+}
+priv fn fx_pairs(got: [(u64, u64)]) -> librosa.Array {
+    let out: Vec<f64> = []
+    for p in got {
+        out.push(p.0.to_f64())
+        out.push(p.1.to_f64())
+    }
+    librosa.Array.new([got.len(), 2], move out)
+}
+priv fn fx_columns(y: librosa.Array, n: u64) -> librosa.Array fails { librosa.Error } {
+    librosa.util.take(y, [i for i in 0..n])?
+}
+priv fn check_parameter<T>(r: Result<T, librosa.Error>) -> bool { r is .Err(.Parameter(_)) }
+
+test "decompose with coordinate descent" {
+    provide { std.sys.Host } {
+        let (x, x3, c0, c3) = (fx_load("dec_x")?, fx_load("dec_x3")?, fx_load("dec_c0")?, fx_load("dec_c3")?)
+        assert fx_pair(librosa.decompose.decompose(x, .{ n_components: .Some(4) })?, "dec_default")? == ""
+        assert fx_pair(librosa.decompose.decompose(x, .{ n_components: .Some(4), sort: true })?, "dec_sort")? == ""
+        assert fx_pair(librosa.decompose.decompose(x, .{ components: .Some(c0.clone()) })?, "dec_init")? == ""
+        assert fx_pair(librosa.decompose.decompose(x, .{
+            components: .Some(c0.clone()), activations: .Some(fx_load("dec_a0")?),
+            transformer: .Nmf(librosa.linalg.NmfOptions { alpha_w: 0.01, l1_ratio: 0.5, tol: 1e-3 }),
+        })?, "dec_both")? == ""
+        assert fx_pair(librosa.decompose.decompose(x, .{ components: .Some(c0.clone()), fit: false })?, "dec_fixed")? == ""
+        assert fx_pair(librosa.decompose.decompose(x3, .{ n_components: .Some(3) })?, "dec_multi")? == ""
+        assert fx_pair(librosa.decompose.decompose(x3, .{ components: .Some(c3.batch(0)), fit: false })?, "dec_multi_flat")? == ""
+        assert fx_pair(librosa.decompose.decompose(x3, .{ components: .Some(c3.clone()) })?, "dec_multi_full")? == ""
+        assert fx_pair(librosa.decompose.decompose(librosa.Array.from_slice(x.row(0)), .{})?, "dec_vector")? == ""
+        assert librosa.decompose.decompose(x, .{})?.0.shape == [9, 9]
+    }
+}
+
+test "decompose with multiplicative updates" {
+    provide { std.sys.Host } {
+        let (x, c0, a0) = (fx_load("dec_x")?, fx_load("dec_c0")?, fx_load("dec_a0")?)
+        let losses: Vec<librosa.linalg.BetaLoss> = [
+            .Frobenius, .KullbackLeibler, .ItakuraSaito, .Beta(0.5), .Beta(1.5), .Beta(3.0), .Beta(-1.0),
+        ]
+        for i in 0..losses.len() {
+            let plain = librosa.linalg.NmfOptions { solver: .MultiplicativeUpdate, beta_loss: losses[i] }
+            let penalised = librosa.linalg.NmfOptions {
+                solver: .MultiplicativeUpdate, beta_loss: losses[i], tol: 0.0, max_iter: 13, alpha_w: 0.01,
+                alpha_h: .Some(0.03), l1_ratio: 0.4,
+            }
+            assert fx_pair(librosa.decompose.decompose(x, .{
+                components: .Some(c0.clone()), activations: .Some(a0.clone()), transformer: .Nmf(move plain),
+            })?, "dec_mu$i")? == ""
+            assert fx_pair(librosa.decompose.decompose(x, .{
+                components: .Some(c0.clone()), activations: .Some(a0.clone()), transformer: .Nmf(move penalised),
+            })?, "dec_pen$i")? == ""
+        }
+        assert fx_pair(librosa.decompose.decompose(x, .{
+            components: .Some(c0.clone()), fit: false,
+            transformer: .Nmf(librosa.linalg.NmfOptions { solver: .MultiplicativeUpdate, alpha_w: 0.02, l1_ratio: 0.3 }),
+        })?, "dec_fixed_mu")? == ""
+        assert fx_pair(librosa.decompose.decompose(x, .{
+            components: .Some(c0.clone()), fit: false,
+            transformer: .Nmf(librosa.linalg.NmfOptions { solver: .MultiplicativeUpdate, beta_loss: .KullbackLeibler }),
+        })?, "dec_fixed_kl")? == ""
+    }
+}
+
+/// One component per sample: the data itself times the identity.
+priv fn fx_copy_model(
+    x: librosa.Array, start: Option<librosa.decompose.Factors>
+) -> librosa.decompose.Factors {
+    if start is .Some(f) {
+        return librosa.decompose.Factors { activations: f.activations.clone(), components: f.components.clone() }
+    }
+    librosa.decompose.Factors { activations: librosa.linalg.eye(x.rows()), components: x.clone() }
+}
+
+test "decompose with other transformers" {
+    let x = librosa.Array.new([2, 3], [1.0, 5.0, 2.0, 4.0, 0.0, 3.0])
+    let (c, a) = librosa.decompose.decompose(x, .{ transformer: .Custom(fx_copy_model), sort: true })?
+    assert c.data == [1.0, 2.0, 5.0, 4.0, 3.0, 0.0] || c.data == [5.0, 1.0, 2.0, 0.0, 4.0, 3.0]
+    assert librosa.linalg.matmul(c, a)? == x
+    let basis = librosa.Array.new([2, 1], [7.0, 8.0])
+    let (kept, level) = librosa.decompose.decompose(x, .{
+        transformer: .Custom(fx_copy_model), components: .Some(basis.clone()),
+    })?
+    assert kept == basis && level.shape == [1, 3] && (level.data[0] - 2.5f64.sqrt()).abs() < 1e-12
+    let scale = 2.0
+    let (d, b) = librosa.decompose.decompose_with(x, .{ fit: false }) { v, start =>
+        assert start.is_none()
+        librosa.decompose.Factors {
+            activations: librosa.linalg.eye(v.rows()).map({ e => e * scale }), components: v.map({ e => e / scale }),
+        }
+    }?
+    assert librosa.linalg.matmul(d, b)? == x
+    assert check_parameter(try librosa.decompose.decompose_with(x, .{}, { v, _ =>
+        librosa.decompose.Factors { activations: v.clone(), components: v.clone() }
+    }))
+}
+
+priv fn fx_ones(move shape: Vec<u64>) -> Option<librosa.Array> { .Some(librosa.Array.filled(move shape, 1.0)) }
+
+test "decompose refuses invalid input" {
+    let x = librosa.Array.filled([4, 5], 1.0)
+    assert check_parameter(try librosa.decompose.decompose(librosa.Array.filled([2, 4, 5], 1.0), .{ sort: true }))
+    assert check_parameter(try librosa.decompose.decompose(x, .{ fit: false }))
+    assert check_parameter(try librosa.decompose.decompose(x, .{ components: fx_ones([3, 2]) }))
+    assert check_parameter(try librosa.decompose.decompose(x, .{ components: fx_ones([4, 2]), n_components: .Some(3) }))
+    assert check_parameter(try librosa.decompose.decompose(x, .{ components: fx_ones([4, 2]), activations: fx_ones([2, 4]) }))
+    assert check_parameter(try librosa.decompose.decompose(x, .{ components: fx_ones([4, 0]) }))
+    assert check_parameter(try librosa.decompose.decompose(x, .{ n_components: .Some(0) }))
+    assert check_parameter(try librosa.decompose.decompose(librosa.Array.zeros([]), .{}))
+    assert check_parameter(try librosa.decompose.decompose(librosa.Array.zeros([0, 5]), .{}))
+    assert check_parameter(try librosa.decompose.decompose(librosa.Array.zeros([4, 0]), .{ components: fx_ones([4, 2]) }))
+    assert check_parameter(try librosa.decompose.decompose(librosa.Array.zeros([4, 5]), .{ components: fx_ones([4, 2]) }))
+    for bad in [
+        librosa.linalg.NmfOptions { beta_loss: .KullbackLeibler },
+        librosa.linalg.NmfOptions { solver: .MultiplicativeUpdate, beta_loss: .Beta(std.f64.NAN) },
+    ] {
+        assert check_parameter(try librosa.linalg.nmf(x, 2, bad))
+    }
+    x.data[3] = 0.0
+    assert check_parameter(try librosa.linalg.nmf(x, 2, .{ solver: .MultiplicativeUpdate, beta_loss: .ItakuraSaito }))
+}
+
+test "pitch_nmf" {
+    provide { std.sys.Host } {
+        let s = fx_load("pit_s")?
+        let c3 = Option.Some(librosa.note_to_hz("C3")?)
+        // Shared settings of the fixtures: sr=4000, n_pitches=12, fmin="C3", n_residual=3, max_iter=30.
+        assert fx_pair(librosa.decompose.pitch_nmf(s, .{ sr: 4000.0, n_pitches: 12, fmin: c3, n_residual: 3, max_iter: 30 })?, "pit_default")? == ""
+        assert fx_pair(librosa.decompose.pitch_nmf(s, .{
+            sr: 4000.0, n_pitches: 12, fmin: c3, n_residual: 3, max_iter: 30, fit: false,
+        })?, "pit_fixed")? == ""
+        assert fx_pair(librosa.decompose.pitch_nmf(s, .{
+            sr: 4000.0, n_pitches: 12, fmin: c3, n_residual: 3, max_iter: 30, beta_loss: .KullbackLeibler, window: .Hann,
+            offset: 1e-3, norm: .Some(1.0), intervals: .Ji5, tol: 1e-2,
+        })?, "pit_kl")? == ""
+        assert fx_pair(librosa.decompose.pitch_nmf(s, .{
+            sr: 4000.0, n_pitches: 12, fmin: c3, n_residual: 3, max_iter: 30, solver: .CoordinateDescent,
+            harmonics: .Some([1.0, 2.0, 3.0]), harmonic_weights: .Some([1.0, 0.5, 0.2]),
+        })?, "pit_cd")? == ""
+        assert fx_pair(librosa.decompose.pitch_nmf(s, .{
+            sr: 4000.0, n_pitches: 12, fmin: c3, max_iter: 30, n_fft: .Some(4096), freq_in: .Some(fx_load("pit_freqs")?.data),
+            residual: .Some(librosa.Array.filled([65], 1.0)), tuning: 0.2,
+        })?, "pit_freq")? == ""
+        let flipped = librosa.util.take(s, [64 - i for i in 0u64..65], 0)?
+        let both = librosa.util.stack([s.clone(), move flipped])?
+        assert fx_pair(librosa.decompose.pitch_nmf(both, .{
+            sr: 4000.0, n_pitches: 12, fmin: c3, n_residual: 3, max_iter: 30,
+        })?, "pit_multi")? == ""
+        assert check_parameter(try librosa.decompose.pitch_nmf(librosa.Array.filled([1, 5], 1.0)))
+        assert check_parameter(try librosa.decompose.pitch_nmf(librosa.Array.filled([0, 5], 1.0)))
+        assert check_parameter(try librosa.decompose.pitch_nmf(librosa.Array.filled([5], 1.0)))
+        assert librosa.decompose.pitch_basis(.Fft { sr: 4000.0, n_fft: 128 }, .{ fmin: c3 })?.shape == [65, 89]
+    }
+}
+
+test "hpss of spectrograms" {
+    provide { std.sys.Host } {
+        let s = fx_load("hp_s")?
+        assert fx_pair(librosa.decompose.hpss(s)?, "hp_default")? == ""
+        let small = librosa.decompose.HpssOptions { kernel_size: .Each { harmonic: 5, percussive: 4 }, power: 1.0 }
+        let mask = librosa.decompose.HpssOptions { kernel_size: .Both(5), mask: true }
+        assert fx_pair(librosa.decompose.hpss(s, small)?, "hp_small")? == ""
+        assert fx_pair(librosa.decompose.hpss(s, mask)?, "hp_mask")? == ""
+        assert fx_pair(librosa.decompose.hpss(s, .{ kernel_size: .Both(7), margin: .Both(3.0) })?, "hp_margin")? == ""
+        assert fx_pair(librosa.decompose.hpss(s, .{
+            kernel_size: .Each { harmonic: 3, percussive: 9 }, margin: .Each { harmonic: 1.0, percussive: 5.0 }, power: 2.5,
+        })?, "hp_margins")? == ""
+        assert fx_pair(librosa.decompose.hpss(s, .{ kernel_size: .Both(5), power: std.f64.INFINITY })?, "hp_hard")? == ""
+        assert fx_pair(librosa.decompose.hpss(s, .{
+            kernel_size: .Both(5), power: std.f64.INFINITY, margin: .Each { harmonic: 2.0, percussive: 1.0 },
+        })?, "hp_hard_margin")? == ""
+        let z = librosa.testkit.complex("effects/hp_z")?
+        for (options, name) in [(move small, "small"), (move mask, "mask")] {
+            let (h, p) = librosa.decompose.hpss_complex(z, options)?
+            assert librosa.testkit.diff_complex(h, librosa.testkit.complex("effects/hpz_${name}_0")?) == ""
+            assert librosa.testkit.diff_complex(p, librosa.testkit.complex("effects/hpz_${name}_1")?) == ""
+        }
+        assert librosa.decompose.hpss(librosa.Array.zeros([3, 0]))?.0.shape == [3, 0]
+        assert check_parameter(try librosa.decompose.hpss(s, .{ margin: .Both(0.9) }))
+        assert check_parameter(try librosa.decompose.hpss(s, .{ margin: .Each { harmonic: 1.0, percussive: std.f64.NAN } }))
+        assert check_parameter(try librosa.decompose.hpss(s, .{ kernel_size: .Both(0) }))
+        assert check_parameter(try librosa.decompose.hpss(s, .{ kernel_size: .Both(std.u64.MAX) }))
+        assert check_parameter(try librosa.decompose.hpss(s, .{ power: 0.0 }))
+        assert check_parameter(try librosa.decompose.hpss(librosa.Array.filled([5], 1.0)))
+        assert check_parameter(try librosa.decompose.hpss(librosa.Array.filled([5, 5], -1.0)))
+    }
+}
+
+test "nn_filter" {
+    provide { std.sys.Host } {
+        let (x, r) = (fx_load("nn_x")?, fx_load("nn_r")?)
+        let kinds: Vec<(librosa.decompose.NeighborAggregate, str)> = [
+            (.Mean, "mean"), (.Average, "average"), (.Median, "median"), (.Max, "max"), (.Min, "min"), (.Sum, "sum"), (.Std, "std"),
+        ]
+        for (aggregate, name) in kinds {
+            assert fx_diff(librosa.decompose.nn_filter(x, .{ rec: .Dense(r.clone()), aggregate })?, "nn_$name")? == ""
+        }
+        assert fx_diff(librosa.decompose.nn_filter(x)?, "nn_compute")? == ""
+        assert fx_diff(librosa.decompose.nn_filter(x, .{
+            rec: .Compute(librosa.segment.RecurrenceOptions {
+                mode: .Affinity, metric: .Cosine, k: .Count(4), mutual: true, bandwidth: .GmeanK, include_self: true,
+            }),
+            aggregate: .Average,
+        })?, "nn_options")? == ""
+        let first = librosa.Array.zeros([30, 2, 4])
+        for i in 0..240u64 { first.data[i % 30 * 8 + i / 30] = x.data[i] }
+        let three = librosa.segment.RecurrenceOptions { k: .Count(3) }
+        assert fx_diff(librosa.decompose.nn_filter(first, .{ rec: .Compute(three.clone()), axis: 0, aggregate: .Median })?, "nn_axis")? == ""
+        assert fx_diff(librosa.decompose.nn_filter(x.transpose(), .{ rec: .Compute(move three), axis: 1 })?, "nn_middle")? == ""
+        let sparse = librosa.util.Csr.from_dense(r)?
+        for i in 0..sparse.nnz() { if i % 4 == 0 { sparse.data[i] = 0.0 } }
+        assert fx_diff(librosa.decompose.nn_filter(x, .{ rec: .Sparse(sparse.clone()) })?, "nn_stored")? == ""
+        let weighted = librosa.decompose.nn_filter_with(x, .{ rec: .Dense(r.clone()) }) { v, w =>
+            let sum = 0.0
+            let total = 0.0
+            for i in 0..v.len() {
+                sum += w[i] * v[i]
+                total += w[i]
+            }
+            sum / total
+        }?
+        assert fx_diff(weighted, "nn_average")? == ""
+        let z = librosa.testkit.complex("effects/nn_z")?
+        let got = librosa.decompose.nn_filter_complex(z, .{ rec: .Dense(r.clone()), aggregate: .Average })?
+        assert librosa.testkit.diff_complex(got, librosa.testkit.complex("effects/nn_z_average")?) == ""
+
+        assert check_parameter(try librosa.decompose.nn_filter_complex(z, .{}))
+        assert (try librosa.decompose.nn_filter_complex(z, .{ aggregate: .Max })) is .Err(.Unsupported(_))
+        assert check_parameter(try librosa.decompose.nn_filter(x, .{ rec: .Dense(librosa.Array.filled([30, 20], 1.0)) }))
+        assert check_parameter(try librosa.decompose.nn_filter(x, .{ rec: .Dense(librosa.Array.filled([20, 20], 1.0)) }))
+        assert check_parameter(try librosa.decompose.nn_filter(x, .{ rec: .Dense(librosa.Array.filled([30], 1.0)) }))
+        assert check_parameter(try librosa.decompose.nn_filter(x, .{ rec: .Dense(r.clone()), axis: 3 }))
+        for v in mut sparse.data { v = 0.0 }
+        assert check_parameter(try librosa.decompose.nn_filter(x, .{ rec: .Sparse(move sparse), aggregate: .Average }))
+    }
+}
+
+test "effects hpss" {
+    provide { std.sys.Host } {
+        let (y, y2) = (fx_load("y")?, fx_load("y2")?)
+        let odd = librosa.effects.HpssOptions {
+            kernel_size: .Each { harmonic: 9, percussive: 15 }, margin: .Each { harmonic: 1.0, percussive: 2.0 },
+            n_fft: 255, hop_length: .Some(50), win_length: .Some(201), window: .Hamming, pad_mode: .Reflect,
+        }
+        assert fx_pair(librosa.effects.hpss(y2, odd)?, "fx_hpss")? == ""
+        assert fx_diff(librosa.effects.harmonic(y2, odd)?, "fx_hpss_0")? == ""
+        assert fx_diff(librosa.effects.percussive(y2, odd)?, "fx_hpss_1")? == ""
+        assert fx_pair(librosa.effects.hpss(y, .{ mask: true, power: 1.0, n_fft: 256 })?, "fx_hpss_mask")? == ""
+        assert fx_pair(librosa.effects.hpss(y, .{ hop_length: .Some(100) })?, "fx_hpss_default")? == ""
+        assert fx_pair(librosa.effects.hpss(y, .{ center: false, n_fft: 256 })?, "fx_hpss_left")? == ""
+    }
+}
+
+test "time_stretch and pitch_shift" {
+    provide { std.sys.Host } {
+        let (y, y2) = (fx_load("y")?, fx_load("y2")?)
+        let rates = [0.7f64, 1.0, 1.9]
+        for i in 0..rates.len() {
+            assert fx_diff(librosa.effects.time_stretch(y2, .{ rate: rates[i], n_fft: 256 })?, "fx_stretch$i")? == ""
+        }
+        assert fx_diff(librosa.effects.time_stretch(y2, .{
+            rate: 1.3, n_fft: 255, hop_length: .Some(50), win_length: .Some(201), window: .Hamming, pad_mode: .Reflect,
+        })?, "fx_stretch_odd")? == ""
+        for rate in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY, 1e-300] {
+            assert check_parameter(try librosa.effects.time_stretch(y, .{ rate }))
+        }
+        assert fx_diff(librosa.effects.pitch_shift(y2, .{
+            sr: 8000.0, n_steps: 4.0, res_type: .Fft, n_fft: 256,
+        })?, "fx_shift_up")? == ""
+        assert fx_diff(librosa.effects.pitch_shift(y2, .{
+            sr: 8000.0, n_steps: -3.5, bins_per_octave: 24, scale: true, res_type: .Fft,
+            n_fft: 255, hop_length: .Some(50), win_length: .Some(201), window: .Hamming, pad_mode: .Reflect,
+        })?, "fx_shift_down")? == ""
+        // The resampling filter is not soxr's.
+        let soxr = librosa.effects.pitch_shift(fx_load("low")?, .{ sr: 8000.0, n_steps: 2.0, n_fft: 256 })?
+        assert fx_diff(soxr, "fx_shift_soxr", 0.0, 1e-5)? == ""
+        assert check_parameter(try librosa.effects.pitch_shift(y, .{ sr: 8000.0, n_steps: 1.0, bins_per_octave: 0 }))
+        assert check_parameter(try librosa.effects.pitch_shift(y, .{ sr: 0.0, n_steps: 1.0 }))
+        for n_steps in [std.f64.NAN, 1e9, -1e9] {
+            assert check_parameter(try librosa.effects.pitch_shift(y, .{ sr: 8000.0, n_steps }))
+        }
+    }
+}
+
+test "tremolo and vibrato" {
+    provide { std.sys.Host } {
+        let (y, y2) = (fx_load("y")?, fx_load("y2")?)
+        let short = fx_columns(y2, 400)?
+        let tremolos: Vec<librosa.effects.TremoloOptions> = [
+            .{ sr: 8000.0 }, .{ sr: 8000.0, rate: 7.3, depth: 1.0, phase: 1.0 },
+            .{ sr: 8000.0, mode: .Triangle, depth: 0.8, phase: -2.0 },
+            .{ sr: 8000.0, mode: .Square, depth: 0.3, rate: 21.7, phase: 4.0 },
+        ]
+        for i in 0..tremolos.len() { assert fx_diff(librosa.effects.tremolo(short, tremolos[i])?, "fx_tremolo$i")? == "" }
+        let vibratos: Vec<librosa.effects.VibratoOptions> = [
+            .{ sr: 8000.0, n_fft: 256 },
+            .{
+                sr: 8000.0, rate: 11.0, depth: 1.5, mode: .Triangle, phase: 0.4, kind: .Cubic,
+                n_fft: 255, hop_length: .Some(50), win_length: .Some(201), window: .Hamming, pad_mode: .Reflect,
+            },
+            .{ sr: 8000.0, depth: 2.0, phase: 2.0, kind: .Nearest, n_fft: 128, win_length: .Some(100) },
+            .{ sr: 8000.0, rate: 30.0, center: false, n_fft: 256 },
+        ]
+        for i in 0..vibratos.len() { assert fx_diff(librosa.effects.vibrato(y2, vibratos[i])?, "fx_vibrato$i")? == "" }
+        assert fx_diff(librosa.effects.vibrato(y, .{ sr: 8000.0 })?, "fx_vibrato_default")? == ""
+        assert librosa.effects.vibrato(y, .{ sr: 8000.0, depth: 0.0 })? == y
+        let few = fx_columns(y, 100)?
+        assert librosa.effects.vibrato(few, .{ sr: 8000.0 })? == few
+
+        for v in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+            assert check_parameter(try librosa.effects.tremolo(y, .{ sr: v }))
+            assert check_parameter(try librosa.effects.tremolo(y, .{ sr: 8000.0, rate: v }))
+            assert check_parameter(try librosa.effects.vibrato(y, .{ sr: v }))
+            assert check_parameter(try librosa.effects.vibrato(y, .{ sr: 8000.0, rate: v }))
+        }
+        assert check_parameter(try librosa.effects.tremolo(y, .{ sr: 8000.0, depth: 1.5 }))
+        assert check_parameter(try librosa.effects.tremolo(y, .{ sr: 8000.0, phase: std.f64.NAN }))
+        assert check_parameter(try librosa.effects.vibrato(y, .{ sr: 8000.0, depth: -0.1 }))
+        assert check_parameter(try librosa.effects.vibrato(y, .{ sr: 8000.0, depth: 1e9 }))
+        assert check_parameter(try librosa.effects.vibrato(y, .{ sr: 8000.0, mode: .Square }))
+        assert check_parameter(try librosa.effects.vibrato(librosa.Array.filled([4], std.f64.NAN), .{ sr: 8000.0 }))
+    }
+}
+
+test "remix" {
+    provide { std.sys.Host } {
+        let y2 = fx_load("y2")?
+        let cuts: Vec<(u64, u64)> = [(100, 200), (520, 640), (333, 333), (5, 90), (560, 2000), (80, 20), (1700, 1800)]
+        assert fx_diff(librosa.effects.remix(y2, cuts)?, "rm_aligned")? == ""
+        assert fx_diff(librosa.effects.remix(fx_load("y")?, cuts)?, "rm_mono")? == ""
+        assert fx_diff(librosa.effects.remix(y2, cuts, false)?, "rm_raw")? == ""
+        assert check_parameter(try librosa.effects.remix(y2, []))
+        assert check_parameter(try librosa.effects.remix(librosa.Array.zeros([]), cuts, false))
+    }
+}
+
+test "trim and split" {
+    provide { std.sys.Host } {
+        let (y, y3) = (fx_load("tr_y")?, fx_load("tr_y3")?)
+        let mono = librosa.Array.from_slice(y.row(0))
+        let table: Vec<(str, librosa.Array, librosa.effects.TrimOptions)> = [
+            ("default", y.clone(), .{}),
+            ("short", y.clone(), .{ frame_length: 64, hop_length: 16 }),
+            ("mono", mono.clone(), .{ top_db: 30.0, frame_length: 65, hop_length: 20 }),
+            ("ref", y.clone(), .{ ref: .Value(0.2), top_db: 6.0, frame_length: 64, hop_length: 16 }),
+            ("median", y3.clone(), .{ ref: .Median, top_db: 10.0, aggregate: .Median, frame_length: 64, hop_length: 16 }),
+            ("mean", y3.clone(), .{ ref: .Mean, top_db: 25.0, aggregate: .Mean, frame_length: 64, hop_length: 16 }),
+            ("min", y3.clone(), .{ top_db: 70.0, aggregate: .Min, frame_length: 64, hop_length: 16 }),
+            ("none", y.clone(), .{ ref: .Value(1e6), frame_length: 64, hop_length: 16 }),
+            ("negative", y.clone(), .{ ref: .Value(0.1), top_db: -3.0, frame_length: 64, hop_length: 16 }),
+        ]
+        for row in table {
+            let (name, x, options) = (row.0.clone(), row.1.clone(), row.2)
+            let (kept, (start, end)) = librosa.effects.trim(x, options)?
+            assert fx_diff(librosa.Array.from_vec([start.to_f64(), end.to_f64()]), "tr_${name}_index")? == ""
+            assert kept == librosa.util.take(x, [i for i in start..end])?
+            if name == "short" || name == "mono" { assert fx_diff(kept, "tr_$name")? == "" }
+            assert fx_diff(fx_pairs(librosa.effects.split(x, options)?), "sp_$name")? == ""
+        }
+        for size in [0u64, std.u64.MAX] {
+            assert check_parameter(try librosa.effects.trim(y, .{ frame_length: size }))
+            assert check_parameter(try librosa.effects.split(y, .{ hop_length: size }))
+        }
+        let (gone, span) = librosa.effects.trim(librosa.Array.zeros([1]), .{ ref: .Value(1.0) })?
+        assert gone.len() == 0 && span == (0, 0)
+        assert check_parameter(try librosa.effects.trim(librosa.Array.zeros([0]), .{ frame_length: 3 }))
+        assert check_parameter(try librosa.effects.trim(librosa.Array.zeros([])))
+    }
+}
+
+test "preemphasis and deemphasis" {
+    provide { std.sys.Host } {
+        let y2 = fx_load("y2")?
+        let y = fx_columns(y2, 300)?
+        let few = fx_columns(y2, 40)?
+        let mono = librosa.Array.from_slice(few.row(0))
+        let halves = librosa.effects.EmphasisOptions { coef: 0.5, zi: .Some(librosa.Array.new([2, 1], [0.3, -2.0])) }
+        let scalar = librosa.effects.EmphasisOptions { coef: 1.0, zi: .Some(librosa.Array.from_vec([0.7])) }
+        assert fx_state(librosa.effects.preemphasis_with_state(y)?, "pre_default")? == ""
+        assert fx_state(librosa.effects.preemphasis_with_state(few, halves)?, "pre_coef")? == ""
+        assert fx_state(librosa.effects.preemphasis_with_state(mono, scalar)?, "pre_scalar")? == ""
+        assert fx_state(librosa.effects.deemphasis_with_state(y)?, "de_default")? == ""
+        assert fx_state(librosa.effects.deemphasis_with_state(few, halves)?, "de_coef")? == ""
+        assert fx_state(librosa.effects.deemphasis_with_state(mono, scalar)?, "de_scalar")? == ""
+        assert librosa.testkit.diff(librosa.effects.deemphasis(librosa.effects.preemphasis(few)?)?, few) == ""
+        let negated = librosa.effects.EmphasisOptions { coef: 0.5, zi: .Some(librosa.Array.new([2, 1], [-0.3, 2.0])) }
+        let back = librosa.effects.deemphasis(librosa.effects.preemphasis(few, halves)?, negated)?
+        assert librosa.testkit.diff(back, few) == ""
+        for n in [0u64, 1] {
+            assert check_parameter(try librosa.effects.preemphasis(librosa.Array.zeros([n])))
+            assert check_parameter(try librosa.effects.preemphasis(librosa.Array.zeros([2, n])))
+        }
+        assert check_parameter(try librosa.effects.deemphasis(librosa.Array.zeros([1])))
+        assert check_parameter(try librosa.effects.preemphasis(librosa.Array.zeros([])))
+        let number = librosa.effects.EmphasisOptions { zi: .Some(librosa.Array.filled([], 0.5)) }
+        let none = librosa.effects.preemphasis_with_state(librosa.Array.zeros([2, 0]), number)?
+        assert none.y.shape == [2, 0] && none.zf == librosa.Array.filled([2, 1], 0.5)
+        let wrong = librosa.effects.EmphasisOptions { zi: .Some(librosa.Array.zeros([2, 1])) }
+        assert check_parameter(try librosa.effects.preemphasis(mono, wrong))
+        let wide = librosa.effects.EmphasisOptions { zi: .Some(librosa.Array.zeros([2])) }
+        assert check_parameter(try librosa.effects.preemphasis(few, wide))
+    }
+}
