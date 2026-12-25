@@ -175,3 +175,15 @@ for n, fx in dict(pre=E.preemphasis, de=E.deemphasis).items():
     pair(f"{n}_default", fx(y2[:, :300], return_zf=True))
     pair(f"{n}_coef", fx(y2[:, :40], coef=0.5, zi=np.array([[0.3], [-2.0]]), return_zf=True))
     pair(f"{n}_scalar", fx(y[:40], coef=1.0, zi=[0.7], return_zf=True))
+
+# Complex neighbours under every aggregate, and weights of both signs.
+for n in ("median", "max", "min", "std"):
+    save("nn_z_" + n, np.asarray(D.nn_filter(NZ, rec=R, aggregate=AGG[n]), dtype=complex))
+signed = np.where(rng.random((30, 30)) > 0.8, rng.normal(size=(30, 30)), 0)
+save("nn_signed_r", signed)
+save("nn_signed", D.nn_filter(N, rec=signed, aggregate=np.average))
+# Kernels longer than the axes, of even and odd size.
+pair("hp_long", D.hpss(S, kernel_size=(19, 40), power=3.0))
+# Rates that leave a single frame, and signals much shorter than a frame.
+for k, (rate, n) in enumerate(((3000.0, 640), (0.25, 5), (0.5, 1))):
+    save(f"fx_stretch_edge{k}", E.time_stretch(y[:n], rate=rate, n_fft=64))

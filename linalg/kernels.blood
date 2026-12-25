@@ -99,6 +99,7 @@ priv fn rotate(mut a: [f64], p: u64, q: u64, n: u64, c: f64, s: f64) {
 /// `c += op(a) * b` where `op(a)` is `m x k` with element `(i, p)` at `i * row + p * col`,
 /// `b` is `k x n` and `c` is `m x n`, both row-major.
 priv fn gemm(m: u64, n: u64, k: u64, a: [f64], row: u64, col: u64, b: [f64], mut c: [f64]) {
+    // Packing pays off for larger products, unless many zeros can be skipped.
     if m >= 4 && n >= 8 && k >= 4 && m * n * k >= 8192 && mostly_nonzero(a) && all_finite(b) {
         gemm_dense(m, n, k, a, row, col, b, mut c)
         return
@@ -131,7 +132,7 @@ priv fn gemm(m: u64, n: u64, k: u64, a: [f64], row: u64, col: u64, b: [f64], mut
     }
 }
 
-/// Judged by about four thousand elements.
+/// Whether at most half of `a` is zero, judged by about four thousand of its elements.
 priv fn mostly_nonzero(a: [f64]) -> bool {
     let step = a.len() / 4096 | 1
     let (seen, zeros, i): (u64, u64, u64) = (0, 0, 0)

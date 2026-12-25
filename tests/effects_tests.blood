@@ -194,6 +194,7 @@ test "hpss of spectrograms" {
             assert librosa.testkit.diff_complex(h, librosa.testkit.complex("effects/hpz_${name}_0")?) == ""
             assert librosa.testkit.diff_complex(p, librosa.testkit.complex("effects/hpz_${name}_1")?) == ""
         }
+        assert fx_pair(librosa.decompose.hpss(s, .{ kernel_size: .Each { harmonic: 19, percussive: 40 }, power: 3.0 })?, "hp_long")? == ""
         assert librosa.decompose.hpss(librosa.Array.zeros([3, 0]))?.0.shape == [3, 0]
         assert check_parameter(try librosa.decompose.hpss(s, .{ margin: .Both(0.9) }))
         assert check_parameter(try librosa.decompose.hpss(s, .{ margin: .Each { harmonic: 1.0, percussive: std.f64.NAN } }))
@@ -243,6 +244,13 @@ test "nn_filter" {
         let got = librosa.decompose.nn_filter_complex(z, .{ rec: .Dense(r.clone()), aggregate: .Average })?
         assert librosa.testkit.diff_complex(got, librosa.testkit.complex("effects/nn_z_average")?) == ""
 
+        let ordered: Vec<(librosa.decompose.NeighborAggregate, str)> = [(.Median, "median"), (.Max, "max"), (.Min, "min"), (.Std, "std")]
+        for (aggregate, name) in ordered {
+            let one = librosa.decompose.nn_filter_complex(z, .{ rec: .Dense(r.clone()), aggregate })?
+            assert librosa.testkit.diff_complex(one, librosa.testkit.complex("effects/nn_z_$name")?) == ""
+        }
+        let signed = librosa.decompose.nn_filter(x, .{ rec: .Dense(fx_load("nn_signed_r")?), aggregate: .Average })?
+        assert fx_diff(signed, "nn_signed")? == ""
         assert check_parameter(try librosa.decompose.nn_filter_complex(z, .{}))
         assert check_parameter(try librosa.decompose.nn_filter(x, .{ rec: .Dense(librosa.Array.filled([30, 20], 1.0)) }))
         assert check_parameter(try librosa.decompose.nn_filter(x, .{ rec: .Dense(librosa.Array.filled([20, 20], 1.0)) }))
@@ -279,6 +287,11 @@ test "time_stretch and pitch_shift" {
         assert fx_diff(librosa.effects.time_stretch(y2, .{
             rate: 1.3, n_fft: 255, hop_length: .Some(50), win_length: .Some(201), window: .Hamming, pad_mode: .Reflect,
         })?, "fx_stretch_odd")? == ""
+        let edges = [(3000.0f64, 640u64), (0.25, 5), (0.5, 1)]
+        for i in 0..edges.len() {
+            let short = librosa.effects.time_stretch(fx_columns(y, edges[i].1)?, .{ rate: edges[i].0, n_fft: 64 })?
+            assert fx_diff(short, "fx_stretch_edge$i")? == ""
+        }
         for rate in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY, 1e-300] {
             assert check_parameter(try librosa.effects.time_stretch(y, .{ rate }))
         }
@@ -289,9 +302,9 @@ test "time_stretch and pitch_shift" {
             sr: 8000.0, n_steps: -3.5, bins_per_octave: 24, scale: true, res_type: .Fft,
             n_fft: 255, hop_length: .Some(50), win_length: .Some(201), window: .Hamming, pad_mode: .Reflect,
         })?, "fx_shift_down")? == ""
-        // The resampling filter is not soxr's.
+        // The resampling filter is not soxr's, which works in single precision at this quality.
         let soxr = librosa.effects.pitch_shift(fx_load("low")?, .{ sr: 8000.0, n_steps: 2.0, n_fft: 256 })?
-        assert fx_diff(soxr, "fx_shift_soxr", 0.0, 1e-5)? == ""
+        assert fx_diff(soxr, "fx_shift_soxr", 0.0, 2e-6)? == ""
         assert check_parameter(try librosa.effects.pitch_shift(y, .{ sr: 8000.0, n_steps: 1.0, bins_per_octave: 0 }))
         assert check_parameter(try librosa.effects.pitch_shift(y, .{ sr: 0.0, n_steps: 1.0 }))
         for n_steps in [std.f64.NAN, 1e9, -1e9] {
@@ -419,5 +432,122 @@ test "preemphasis and deemphasis" {
         assert check_parameter(try librosa.effects.preemphasis(mono, wrong))
         let wide = librosa.effects.EmphasisOptions { zi: .Some(librosa.Array.zeros([2])) }
         assert check_parameter(try librosa.effects.preemphasis(few, wide))
+    }
+}
+
+/// Two channels of `n` samples of band-limited noise.
+priv fn fx_noise(n: u64) -> librosa.Array {
+    librosa.Array.new([2, n], Vec.from_fn(2 * n) { i => (i.to_f64() * 0.37).sin() + 0.5 * (((i * i) % 1013).to_f64() * 0.9).sin() })
+}
+
+test "effects treat channels alike" {
+    let y = fx_noise(3000)
+    let whole: Vec<librosa.Array> = [
+        librosa.effects.time_stretch(y, .{ rate: 1.7, n_fft: 256 })?,
+        librosa.effects.pitch_shift(y, .{ sr: 8000.0, n_steps: 3.0, n_fft: 256 })?,
+        librosa.effects.harmonic(y, .{ n_fft: 256 })?, librosa.effects.percussive(y, .{ n_fft: 256 })?,
+        librosa.effects.vibrato(y, .{ sr: 8000.0, n_fft: 256 })?, librosa.effects.tremolo(y, .{ sr: 8000.0 })?,
+        librosa.effects.preemphasis(y)?, librosa.effects.deemphasis(y)?,
+    ]
+    for c in 0..2u64 {
+        let x = librosa.Array.from_slice(y.row(c))
+        let alone: Vec<librosa.Array> = [
+            librosa.effects.time_stretch(x, .{ rate: 1.7, n_fft: 256 })?,
+            librosa.effects.pitch_shift(x, .{ sr: 8000.0, n_steps: 3.0, n_fft: 256 })?,
+            librosa.effects.harmonic(x, .{ n_fft: 256 })?, librosa.effects.percussive(x, .{ n_fft: 256 })?,
+            librosa.effects.vibrato(x, .{ sr: 8000.0, n_fft: 256 })?, librosa.effects.tremolo(x, .{ sr: 8000.0 })?,
+            librosa.effects.preemphasis(x)?, librosa.effects.deemphasis(x)?,
+        ]
+        for i in 0..alone.len() { assert alone[i].data.view_of() == whole[i].row(c) }
+    }
+}
+
+test "separated parts add up" {
+    let y = fx_noise(4000)
+    for window in [librosa.signal.Window.Hann, .Hamming] {
+        let (h, p) = librosa.effects.hpss(y, .{ n_fft: 256, window: window.clone() })?
+        let sum = librosa.Array.new([2, 4000], [h.data[i] + p.data[i] for i in 0..8000])
+        assert librosa.testkit.diff(sum, y, 0.0, 1e-9) == ""
+    }
+    let s = librosa.stft(y, .{ n_fft: 256 })?.abs()
+    for power in [1.0f64, 2.0] {
+        for margin in [1.0f64, 3.0] {
+            let (h, p) = librosa.decompose.hpss(s, .{ kernel_size: .Both(5), power, margin: .Both(margin), mask: true })?
+            for i in 0..s.len() {
+                let total = h.data[i] + p.data[i]
+                assert total <= 1.0 + 1e-12 && (margin > 1.0 || total > 1.0 - 1e-12)
+            }
+        }
+    }
+}
+
+test "remix reorders beats with and without alignment" {
+    let y = librosa.Array.from_vec([1.0, 1.0, -1.0, -1.0, 2.0, 2.0, -1.0, -1.0, 1.0, 1.0])
+    let want = [-1.0f64, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0]
+    let cuts: Vec<(u64, u64)> = [(2, 4), (6, 8), (0, 2), (8, 10), (4, 6)]
+    for align in [true, false] {
+        assert librosa.effects.remix(y, cuts, align)?.data == want
+        let both = librosa.effects.remix(librosa.util.stack([y.clone(), y.clone()])?, cuts, align)?
+        assert both.row(0) == want && both.row(1) == want
+    }
+}
+
+test "split finds the sounding parts" {
+    let sr: u64 = 8192
+    // Square waves at the Nyquist frequency, that sound during the given seconds.
+    let table: Vec<Vec<(u64, u64)>> = [[(0, 5)], [(0, 4)], [(1, 2), (3, 4)]]
+    for parts in table {
+        let y = librosa.Array.zeros([5 * sr])
+        for (a, b) in parts { for i in a * sr..b * sr { y.data[i] = if i % 2 == 0 { -1.0 } else { 1.0 } } }
+        for frame_length in [1024u64, 2048, 4096] {
+            for hop_length in [256u64, 1024] {
+                for top_db in [20.0f64, 80.0] {
+                    let got = librosa.effects.split(y, .{ frame_length, hop_length, top_db })?
+                    assert got.len() == parts.len()
+                    for i in 0..got.len() {
+                        assert got[i].1 <= 5 * sr
+                        let (from, to) = (parts[i].0 * sr, parts[i].1 * sr)
+                        assert got[i].0 + frame_length >= from && got[i].0 <= from + frame_length
+                        assert got[i].1 + frame_length >= to && got[i].1 <= to + frame_length
+                    }
+                }
+            }
+        }
+    }
+    for n in [1u64, 2, 3] {
+        assert librosa.effects.split(librosa.Array.filled([n], 1.0))? == [(0, n)]
+        // Silence is as loud as its own maximum.
+        assert librosa.effects.split(librosa.Array.zeros([n]))? == [(0, n)]
+    }
+}
+
+test "preemphasis continues across blocks" {
+    let x = fx_noise(64)
+    let whole = librosa.effects.preemphasis_with_state(x)?
+    let first = librosa.effects.preemphasis_with_state(fx_columns(x, 32)?)?
+    let rest = librosa.util.take(x, [i for i in 32u64..64])?
+    let second = librosa.effects.preemphasis_with_state(rest, .{ zi: .Some(first.zf.clone()) })?
+    for c in 0..2u64 {
+        assert first.y.row(c) == whole.y.row(c)[0..32] && second.y.row(c) == whole.y.row(c)[32..64]
+    }
+    assert second.zf == whole.zf
+}
+
+test "nn_filter keeps samples without links" {
+    let x = fx_noise(40)
+    let r = librosa.segment.recurrence_matrix(x)?
+    for i in 0..40u64 { for j in 0..3u64 { r.data[i * 40 + j] = 0.0 } }
+    let got = librosa.decompose.nn_filter(x, .{ rec: .Dense(r.clone()) })?
+    for c in 0..2u64 {
+        assert got.row(c)[0..3] == x.row(c)[0..3]
+        for j in 3..40u64 {
+            let sum = 0.0
+            let count = 0.0
+            for i in 0..40u64 {
+                sum += r.data[i * 40 + j] * x.row(c)[i]
+                count += r.data[i * 40 + j]
+            }
+            assert (got.row(c)[j] - sum / count).abs() < 1e-12
+        }
     }
 }
