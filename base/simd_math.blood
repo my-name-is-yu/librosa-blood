@@ -12,6 +12,20 @@ namespace librosa.simd
 /// Elements that the functions here handle at a time. A block and a copy of it fit into the first-level cache.
 pub const BLOCK: u64 = 512
 
+/// `n` numbers made block by block: `f(at, block)` sets the elements from `at` on, which start at 0.
+pub fn build(n: u64, f: (u64, mut [f64]) -> () from { f }) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let zeros = [0.0f64; 512]
+    let at: u64 = 0
+    while at < n {
+        let to = std.num.min(at + BLOCK, n)
+        out.items.copy_from_slice(at, zeros, 0, to - at)
+        f(at, mut out.slice_mut(at, to))
+        at = to
+    }
+    out
+}
+
 /// Copies `xs` block by block and calls `f` on each block of the copy, so that several passes over the elements
 /// stay in the cache.
 pub fn map(xs: [f64], f: (mut [f64]) -> () from { f }) -> Vec<f64> {

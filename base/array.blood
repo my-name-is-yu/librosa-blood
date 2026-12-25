@@ -181,11 +181,26 @@ pub fn CArray.transpose(a: CArray) -> CArray {
     out
 }
 /// Element magnitudes.
-pub fn CArray.abs(a: CArray) -> Array { Array { shape: a.shape.clone(), data: [z.abs() for z in a.data] } }
+pub fn CArray.abs(a: CArray) -> Array {
+    let z = a.data.view_of()
+    let data = librosa.simd.build(z.len()) { at, mut out => librosa.simd.abs(z[at..at + out.len()], mut out) }
+    Array { shape: a.shape.clone(), data: move data }
+}
 /// Squared element magnitudes.
-pub fn CArray.abs2(a: CArray) -> Array { Array { shape: a.shape.clone(), data: [z.abs2() for z in a.data] } }
+pub fn CArray.abs2(a: CArray) -> Array {
+    let z = a.data.view_of()
+    let data = librosa.simd.build(z.len()) { at, mut out =>
+        let from = z[at..at + out.len()]
+        for i in 0..out.len() { out[i] = from[i].abs2() }
+    }
+    Array { shape: a.shape.clone(), data: move data }
+}
 /// Element phases in radians.
-pub fn CArray.angle(a: CArray) -> Array { Array { shape: a.shape.clone(), data: [z.angle() for z in a.data] } }
+pub fn CArray.angle(a: CArray) -> Array {
+    let z = a.data.view_of()
+    let data = librosa.simd.build(z.len()) { at, mut out => librosa.simd.angle(z[at..at + out.len()], mut out) }
+    Array { shape: a.shape.clone(), data: move data }
+}
 
 priv fn swapped_shape(shape: [u64]) -> Vec<u64> {
     let s = shape.to_vec()

@@ -25,12 +25,57 @@ priv fn run_tf(f: Tf, x: [f64], mut y: [f64], mut z: [f64]) {
         for i in 0..x.len() { y[i] = b[0] * x[i] }
         return
     }
+    if x.len() > order && a[1..].all({ c => c == 0.0 }) {
+        run_fir(b, x, mut y, mut z)
+        return
+    }
     for i in 0..x.len() {
         let v = x[i]
         let out = b[0] * v + z[0]
         for k in 1..order { z[k - 1] = z[k] + b[k] * v - a[k] * out }
         z[order - 1] = b[order] * v - a[order] * out
         y[i] = out
+    }
+}
+
+/// `run_tf` without feedback, for more samples than `b` has coefficients besides the first.
+priv fn run_fir(b: [f64], x: [f64], mut y: [f64], mut z: [f64]) {
+    let (n, order) = (x.len(), z.len())
+    // The first samples still see the old state, and the last ones make up the new one.
+    let old = z.to_vec()
+    for k in 0..order {
+        let s: f64 = 0.0
+        for j in 0..order - k { s += b[order - j] * x[n - order + k + j] }
+        z[k] = s
+    }
+    let at: u64 = 0
+    while at < n {
+        let to = std.num.min(at + 512, n)
+        let from = std.num.min(std.num.max(at, order), to)
+        for i in at..from {
+            let s = old[i]
+            for j in 0..i + 1 { s += b[i - j] * x[j] }
+            y[i] = s
+        }
+        if from < to { fir_block(b, x[from - order..to], mut y[from..to]) }
+        at = to
+    }
+}
+
+/// `y[i] = b[m] x[i] + .. + b[0] x[i + m]`, added up in this order, for the last index `m` of `b`.
+priv fn fir_block(b: [f64], x: [f64], mut y: [f64]) {
+    let (n, order) = (y.len(), b.len() - 1)
+    let last = b[order]
+    if order == 1 {
+        let (first, now, before) = (b[0], x[1..n + 1], x[..n])
+        for i in 0..n { y[i] = last * before[i] + first * now[i] }
+        return
+    }
+    let start = x[..n]
+    for i in 0..n { y[i] = last * start[i] }
+    for j in 1..order + 1 {
+        let (c, shifted) = (b[order - j], x[j..j + n])
+        for i in 0..n { y[i] += c * shifted[i] }
     }
 }
 
