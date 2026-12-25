@@ -63,6 +63,23 @@ pub fn append(mut out: Vec<f64>, xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> fr
     }
 }
 
+/// Appends `f` of the pairs of elements of `xs` and `ys`, which have the same length, to `out`, like `collect`.
+@inline(always)
+pub fn append_pairs(mut out: Vec<f64>, xs: [f64], ys: [f64], f: (simd<f64, 4>, simd<f64, 4>) -> simd<f64, 4> from { f }) {
+    let (n, at) = (xs.len(), out.len())
+    assert ys.len() == n
+    out.reserve(n)
+    let i: u64 = 0
+    while i < n {
+        let full = n - i >= 4
+        let x = if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) }
+        let y = if full { std.simd.f64x4.load_slice(ys, i) } else { load_rest(ys, i) }
+        let r = f(x, y).to_array()
+        if full { out.items.copy_from_slice(at + i, r, 0, 4) } else { out.items.copy_from_slice(at + i, r, 0, n - i) }
+        i += 4
+    }
+}
+
 /// Replaces `xs` by `f` of it, four elements at a time. The last group is filled up with ones.
 @inline(always)
 pub fn each(mut xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) {
@@ -208,6 +225,22 @@ pub fn Base.pow_x4(b: Base, x: simd<f64, 4>) -> simd<f64, 4> {
     let p = x * hi
     if within(abs_x4(p), 0.0, 708.0) { return exp_pair(p, fma(x, hi, -p) + x * splat(b.lo)) }
     by_lane(x, { v => b.base.pow(v) })
+}
+
+/// The magnitude of `re + i im`: `librosa.Complex.abs`, bit for bit.
+@inline(always)
+pub fn hypot_x4(re: simd<f64, 4>, im: simd<f64, 4>) -> simd<f64, 4> {
+    let s = re * re + im * im
+    if within(s, 1.1e-280, 0.9e280) { return s.sqrt() }
+    hypot_lanes(re, im)
+}
+
+/// Any numbers, such as the zeros of silence.
+@cold
+priv fn hypot_lanes(re: simd<f64, 4>, im: simd<f64, 4>) -> simd<f64, 4> {
+    let (x, y) = (re.to_array(), im.to_array())
+    for k in 0..4u64 { x[k] = librosa.Complex { re: x[k], im: y[k] }.abs() }
+    std.simd.f64x4.from_array(x)
 }
 
 /// The magnitude of each lane.
