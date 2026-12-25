@@ -102,7 +102,7 @@ pub fn map_axis(
 }
 
 /// The shape that `a` and `b` broadcast to, if there is one.
-priv fn broadcast_shape(a: [u64], b: [u64]) -> Option<Vec<u64>> {
+pub fn broadcast_shape(a: [u64], b: [u64]) -> Option<Vec<u64>> {
     let d = std.num.max(a.len(), b.len())
     let out: Vec<u64> = Vec.with_capacity(d)
     for k in 0..d {
@@ -115,7 +115,7 @@ priv fn broadcast_shape(a: [u64], b: [u64]) -> Option<Vec<u64>> {
 }
 
 /// For every element of an array of shape `to`, the index of the element of `from` it repeats.
-priv fn broadcast_indices(from: [u64], to: [u64]) -> Vec<u64> {
+pub fn broadcast_indices(from: [u64], to: [u64]) -> Vec<u64> {
     let index: Vec<u64> = [0]
     let skip = to.len() - from.len()
     for k in 0..to.len() {

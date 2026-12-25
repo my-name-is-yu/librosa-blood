@@ -1,0 +1,294 @@
+namespace librosa
+
+/// How to interpolate along a frequency axis.
+pub struct InterpFrequencyOptions {
+    pub kind: librosa.util.InterpKind = .Linear
+    /// The value outside the known range. `Arrays` is refused.
+    pub fill_value: librosa.util.FillValue = .Constant(0.0)
+    pub axis: i64 = -2
+    /// Skip the check that the known coordinates ascend.
+    pub assume_sorted: bool = false
+}
+
+pub struct InterpTimeOptions {
+    /// The times of the elements of `x`: one-dimensional, or varying along the other axes like `x`. By
+    /// default they are the frame times that `sr` and `hop_length` give.
+    pub times: Option<Array> = .None
+    pub sr: f64 = 22050.0
+    pub hop_length: u64 = 512
+    pub kind: librosa.util.InterpKind = .Linear
+    /// The value outside the known range. `Arrays` is refused.
+    pub fill_value: librosa.util.FillValue = .Constant(0.0)
+    pub axis: i64 = -1
+    /// Skip the check that `times` ascend.
+    pub assume_sorted: bool = false
+}
+
+/// `x` interpolated along a time axis at `target_times` in seconds. These are one-dimensional, or have the new
+/// times along the same axis and broadcast against `x` along the others. Where nothing is known, because
+/// samples or times are NaN, the result is the fill value.
+pub fn interp_time(
+    x: Array, target_times: Array, options: InterpTimeOptions = InterpTimeOptions {}
+) -> Array fails { Error } {
+    let (times, how) = interpolate_times(x.shape, options)?
+    interpolate_real(x, times, target_times, how, "Times")?
+}
+
+/// `interp_time` for complex samples. Fill values are real.
+pub fn interp_time_complex(
+    x: CArray, target_times: Array, options: InterpTimeOptions = InterpTimeOptions {}
+) -> CArray fails { Error } {
+    let (times, how) = interpolate_times(x.shape, options)?
+    interpolate_complex(x, times, target_times, how, "Times")?
+}
+
+/// `x` interpolated along a frequency axis at `target_freqs`, given the frequencies `freqs` of its elements.
+/// Both may be one-dimensional or vary along the other axes, as for `interp_time`.
+pub fn interp_frequency(
+    x: Array, target_freqs: Array, freqs: Array, options: InterpFrequencyOptions = InterpFrequencyOptions {}
+) -> Array fails { Error } {
+    interpolate_real(x, freqs, target_freqs, options, "Frequencies")?
+}
+
+/// `interp_frequency` for complex samples. Fill values are real.
+pub fn interp_frequency_complex(
+    x: CArray, target_freqs: Array, freqs: Array, options: InterpFrequencyOptions = InterpFrequencyOptions {}
+) -> CArray fails { Error } {
+    interpolate_complex(x, freqs, target_freqs, options, "Frequencies")?
+}
+
+priv fn interpolate_bad(message: str) -> Error { Error.Parameter { message: message.clone() } }
+
+priv fn interpolate_times(shape: [u64], o: InterpTimeOptions) -> (Array, InterpFrequencyOptions) fails { Error } {
+    let k = librosa.util.axis_index(o.axis, shape.len())?
+    let known = o.times.is_some()
+    let times = if o.times is .Some(t) { t.clone() } else {
+        if !(o.sr > 0.0 && o.sr.is_finite()) { fail interpolate_bad("sr=${o.sr} must be a positive number") }
+        if o.hop_length > SPECTRUM_MAX { fail interpolate_bad("hop_length=${o.hop_length} is too large") }
+        Array.from_vec(times_like(shape[k], .{ sr: o.sr, hop_length: o.hop_length }))
+    }
+    let how = InterpFrequencyOptions {
+        kind: o.kind, fill_value: o.fill_value.clone(), axis: o.axis, assume_sorted: o.assume_sorted || !known,
+    }
+    (move times, move how)
+}
+
+priv fn interpolate_real(
+    x: Array, coords: Array, target: Array, o: InterpFrequencyOptions, name: str
+) -> Array fails { Error } {
+    if interpolate_simple(x.shape, coords, target, o, name)? {
+        let out = librosa.util.interp1d(coords.data, x, target, interpolate_options(o, o.axis, o.assume_sorted))?
+        interpolate_clean(mut out.data, interpolate_level(o))
+        return out
+    }
+    let (shape, out) = interpolate_lanes(x.shape, x.data, 1, coords, target, o)?
+    Array.new(move shape, move out)
+}
+
+priv fn interpolate_complex(
+    x: CArray, coords: Array, target: Array, o: InterpFrequencyOptions, name: str
+) -> CArray fails { Error } {
+    let simple = interpolate_simple(x.shape, coords, target, o, name)?
+    let (shape, out): (Vec<u64>, Vec<f64>) = ([], [])
+    if simple {
+        let how = interpolate_options(o, o.axis, o.assume_sorted)
+        let z = librosa.util.interp1d_complex(coords.data, x, target, how)?
+        shape = z.shape.clone()
+        out = interpolate_flat(z.data)
+        interpolate_clean(mut out, interpolate_level(o))
+    } else {
+        let r = interpolate_lanes(x.shape, interpolate_flat(x.data), 2, coords, target, o)?
+        shape = r.0.clone()
+        out = r.1.clone()
+    }
+    CArray.new(move shape, [Complex { re: out[2 * i], im: out[2 * i + 1] } for i in 0..out.len() / 2])
+}
+
+priv fn interpolate_flat(xs: [Complex]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(2 * xs.len())
+    for z in xs {
+        out.push(z.re)
+        out.push(z.im)
+    }
+    out
+}
+
+/// Checks the arguments. True when all lanes share finite coordinates and targets, so that one interpolation
+/// does.
+priv fn interpolate_simple(
+    shape: [u64], coords: Array, target: Array, o: InterpFrequencyOptions, name: str
+) -> bool fails { Error } {
+    let k = librosa.util.axis_index(o.axis, shape.len())?
+    interpolate_check_coords(coords, shape[k], k, name)?
+    if target.ndim() == 0 { fail interpolate_bad("target coordinates must have at least one dimension") }
+    if o.fill_value is .Arrays { .. } { fail interpolate_bad("the fill value must be one or two numbers") }
+    if coords.ndim() > 1 || target.ndim() > 1 { return false }
+    for c in coords.data { if !c.is_finite() { return false } }
+    true
+}
+
+/// Fails unless `coords` has `n` elements along axis `k`, or along its only one.
+priv fn interpolate_check_coords(coords: Array, n: u64, k: u64, name: str) fails { Error } {
+    if coords.ndim() == 1 {
+        if coords.len() != n {
+            fail interpolate_bad("$name length=${coords.len()} does not match input shape=$n along axis=$k")
+        }
+    } else if k >= coords.ndim() || coords.shape[k] != n {
+        fail interpolate_bad("$name shape is incompatible with input shape length=$n along axis=$k")
+    }
+}
+
+priv fn interpolate_options(o: InterpFrequencyOptions, axis: i64, sorted: bool) -> librosa.util.InterpOptions {
+    .{ axis, kind: o.kind, bounds_error: .Some(false), fill_value: o.fill_value.clone(), assume_sorted: sorted }
+}
+
+/// What stands for missing values: a constant fill value, or else 0.
+priv fn interpolate_level(o: InterpFrequencyOptions) -> f64 { if o.fill_value is .Constant(v) { v } else { 0.0 } }
+
+/// NumPy's `nan_to_num`: NaN becomes `level`, and infinities the largest finite numbers.
+priv fn interpolate_clean(mut xs: [f64], level: f64) {
+    for v in mut xs {
+        if v.is_nan() { v = level } else if !v.is_finite() { v = std.f64.MAX.copysign(v) }
+    }
+}
+
+/// Where the lanes along axis `k` of an array begin, for each element of the shape `lead` that they broadcast
+/// to. `k` has size 1 in `lead`.
+priv struct InterpolateLanes { starts: Vec<u64>, n: u64, inner: u64 }
+
+priv fn interpolate_layout(shape: [u64], k: u64, lead: [u64]) -> InterpolateLanes {
+    let inner = shape_size(shape[k + 1..])
+    let one = shape.to_vec()
+    one[k] = 1
+    let starts = librosa.util.broadcast_indices(one, lead)
+    for s in mut starts { s = s / inner * inner * shape[k] + s % inner }
+    InterpolateLanes { starts: move starts, n: shape[k], inner }
+}
+
+/// Copies lane `i`, whose elements consist of `parts` numbers. A lane of size 1 fills `out` by repetition.
+priv fn interpolate_gather(xs: [f64], l: InterpolateLanes, i: u64, parts: u64, mut out: [f64]) {
+    let n = out.len() / parts
+    for j in 0..n {
+        let from = l.starts[i] + (if l.n == 1 { 0 } else { j * l.inner })
+        for p in 0..parts { out[j * parts + p] = xs[from * parts + p] }
+    }
+}
+
+/// Interpolates every lane separately after broadcasting the three arrays. Returns the shape of the result with
+/// its data.
+priv fn interpolate_lanes(
+    shape: [u64], data: [f64], parts: u64, coords: Array, target: Array, o: InterpFrequencyOptions
+) -> (Vec<u64>, Vec<f64>) fails { Error } {
+    let nd = std.num.max(shape.len(), std.num.max(coords.ndim(), target.ndim()))
+    let axis = librosa.util.axis_index(o.axis, shape.len())?
+    let (n, k) = (shape[axis], axis + nd - shape.len())
+    let x_shape = interpolate_align(shape, nd, k)
+    let c_shape = interpolate_align(coords.shape, nd, k)
+    let t_shape = interpolate_align(target.shape, nd, k)
+    if c_shape[k] != n && c_shape[k] != 1 { fail interpolate_bad("source coordinates do not line up with the input") }
+    let m = t_shape[k]
+    let lead = Vec.filled<u64>(nd, 1)
+    for full in [x_shape.clone(), c_shape.clone(), t_shape.clone()] {
+        let one = full.clone()
+        one[k] = 1
+        let .Some(both) = librosa.util.broadcast_shape(lead, one) else {
+            fail interpolate_bad("cannot broadcast array shapes along non-interpolation axes")
+        }
+        lead = both.clone()
+    }
+    let xl = interpolate_layout(x_shape, k, lead)
+    let cl = interpolate_layout(c_shape, k, lead)
+    let tl = interpolate_layout(t_shape, k, lead)
+    let inner = shape_size(lead.view_of()[k + 1..])
+    let count = shape_size(lead)
+    let out = Vec.filled<f64>(count * m * parts, 0.0)
+    let v = Vec.filled<f64>(n * parts, 0.0)
+    let c = Vec.filled<f64>(n, 0.0)
+    let t = Array.zeros([m])
+    for i in 0..count {
+        interpolate_gather(data, xl, i, parts, mut v)
+        // Coordinates are usually the same for many lanes in a row.
+        if i == 0 || cl.starts[i] != cl.starts[i - 1] { interpolate_gather(coords.data, cl, i, 1, mut c) }
+        if i == 0 || tl.starts[i] != tl.starts[i - 1] { interpolate_gather(target.data, tl, i, 1, mut t.data) }
+        let r = interpolate_lane(c, v, t, parts, o)
+        let to = i / inner * inner * m + i % inner
+        for j in 0..m {
+            for p in 0..parts { out[(to + j * inner) * parts + p] = r[j * parts + p] }
+        }
+    }
+    lead[k] = m
+    (move lead, move out)
+}
+
+/// `shape` with leading axes of size 1 up to `nd` axes. A one-dimensional array of coordinates lies along
+/// axis `k`; `x` itself has `k` as its last axis then.
+priv fn interpolate_align(shape: [u64], nd: u64, k: u64) -> Vec<u64> {
+    let out = Vec.filled<u64>(nd, 1)
+    if shape.len() == 1 {
+        out[k] = shape[0]
+    } else {
+        for i in 0..shape.len() { out[nd - shape.len() + i] = shape[i] }
+    }
+    out
+}
+
+/// Interpolates one lane from its finite samples, averaging those that share a coordinate. With too few samples
+/// for `kind`, the result is the fill value.
+priv fn interpolate_lane(c: [f64], v: [f64], t: Array, parts: u64, o: InterpFrequencyOptions) -> Vec<f64> {
+    let level = interpolate_level(o)
+    let (at, value): (Vec<f64>, Vec<f64>) = ([], [])
+    let ascending = true
+    for i in 0..c.len() {
+        let z = v[i * parts..(i + 1) * parts]
+        if !c[i].is_finite() || !z[0].is_finite() || !z[parts - 1].is_finite() { continue }
+        if !at.is_empty() && c[i] <= at[at.len() - 1] { ascending = false }
+        at.push(c[i])
+        for p in z { value.push(p) }
+    }
+    let missing = [level, 0.0]
+    if at.is_empty() { return interpolate_repeat(missing, t.len(), parts) }
+    let sorted = o.assume_sorted
+    if !sorted && !ascending {
+        let first = value.view_of()[..parts].to_vec()
+        let (keys, means) = interpolate_unique(at, value, parts)
+        if keys.len() < 2 { return interpolate_repeat(first, t.len(), parts) }
+        at = move keys
+        value = move means
+        sorted = true
+    }
+    let n = at.len()
+    let how = interpolate_options(o, 0, sorted)
+    let out: Vec<f64> = []
+    if parts == 1 {
+        let r = try librosa.util.interp1d(at, Array.new([n], move value), t, how)
+        if r is .Ok(a) { out = a.data.clone() } else { return interpolate_repeat(missing, t.len(), parts) }
+    } else {
+        let z = [Complex { re: value[2 * i], im: value[2 * i + 1] } for i in 0..n]
+        let r = try librosa.util.interp1d_complex(at, CArray.new([n], move z), t, how)
+        if r is .Ok(a) { out = interpolate_flat(a.data) } else { return interpolate_repeat(missing, t.len(), parts) }
+    }
+    interpolate_clean(mut out, level)
+    out
+}
+
+/// `n` copies of the first `parts` numbers of `z`.
+priv fn interpolate_repeat(z: [f64], n: u64, parts: u64) -> Vec<f64> { [z[i % parts] for i in 0..n * parts] }
+
+/// The distinct coordinates in ascending order, with the mean of the samples at each.
+priv fn interpolate_unique(at: [f64], value: [f64], parts: u64) -> (Vec<f64>, Vec<f64>) {
+    let (keys, means): (Vec<f64>, Vec<f64>) = ([], [])
+    let order = librosa.util.argsort(at)
+    let i: u64 = 0
+    while i < order.len() {
+        let end = i
+        while end < order.len() && at[order[end]] == at[order[i]] { end += 1 }
+        keys.push(at[order[i]])
+        for p in 0..parts {
+            let sum = 0.0
+            for j in i..end { sum += value[order[j] * parts + p] }
+            means.push(sum / (end - i).to_f64())
+        }
+        i = end
+    }
+    (move keys, move means)
+}

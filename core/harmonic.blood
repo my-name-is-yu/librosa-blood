@@ -1,0 +1,124 @@
+namespace librosa
+
+priv fn harmonic_bad(message: str) -> Error { Error.Parameter { message: message.clone() } }
+
+@derive(Copy)
+pub struct InterpHarmonicsOptions {
+    pub kind: librosa.util.InterpKind = .Linear
+    /// The value outside the known frequency range.
+    pub fill_value: f64 = 0.0
+    /// The frequency axis.
+    pub axis: i64 = -2
+}
+
+/// The energy of `x` at `harmonics[h] * f` for every frequency `f`. `freqs` holds the frequencies along the
+/// axis, or one for each element of `x`. The harmonics form a new axis just before the frequency axis.
+pub fn interp_harmonics(
+    x: Array, freqs: Array, harmonics: [f64], options: InterpHarmonicsOptions = InterpHarmonicsOptions {}
+) -> Array fails { Error } {
+    let l = librosa.util.lanes(x.shape, options.axis)?
+    let k = librosa.util.axis_index(options.axis, x.ndim())?
+    interpolate_check_coords(freqs, l.n, k, "Frequencies")?
+    let how = librosa.util.InterpOptions {
+        axis: options.axis, kind: options.kind, bounds_error: .Some(false), fill_value: .Constant(options.fill_value),
+    }
+    if freqs.ndim() == 1 { return librosa.util.interp1d(freqs.data, x, harmonic_targets(freqs.data, harmonics), how)? }
+    if freqs.shape != x.shape { fail harmonic_bad("the shape of freqs is incompatible with the input shape") }
+
+    let shape = x.shape.view_of()[..k].to_vec()
+    shape.push(harmonics.len())
+    for d in x.shape.view_of()[k..] { shape.push(d) }
+    let out = Array.zeros(move shape)
+    let f = Vec.filled<f64>(l.n, 0.0)
+    let v = Array.zeros([l.n])
+    let one = librosa.util.InterpOptions { axis: 0, ..how }
+    let block = harmonics.len() * l.n
+    for o in 0..l.outer {
+        for i in 0..l.inner {
+            for j in 0..l.n {
+                let at = (o * l.n + j) * l.inner + i
+                f[j] = freqs.data[at]
+                v.data[j] = x.data[at]
+            }
+            let r = librosa.util.interp1d(f, v, harmonic_targets(f, harmonics), one)?
+            for j in 0..block { out.data[(o * block + j) * l.inner + i] = r.data[j] }
+        }
+    }
+    out
+}
+
+/// The products `harmonics[h] * freqs[f]` as a matrix.
+priv fn harmonic_targets(freqs: [f64], harmonics: [f64]) -> Array {
+    let out: Vec<f64> = Vec.with_capacity(harmonics.len() * freqs.len())
+    for h in harmonics { for f in freqs { out.push(h * f) } }
+    Array.new([harmonics.len(), freqs.len()], move out)
+}
+
+pub struct SalienceOptions {
+    /// The weight of each harmonic; equal by default. Only `salience` uses it.
+    pub weights: Option<Vec<f64>> = .None
+    /// Keep only the peaks of each spectrum.
+    pub filter_peaks: bool = true
+    /// What replaces everything that is not a peak.
+    pub fill_value: f64 = std.f64.NAN
+    pub kind: librosa.util.InterpKind = .Linear
+    /// The frequency axis. Unlike in Python, it may be given as a non-negative number, too.
+    pub axis: i64 = -2
+}
+
+/// The weighted average energy at the `harmonics` of every frequency of the spectrogram `s`, in the shape of
+/// `s`. `freqs` is as for `interp_harmonics`.
+pub fn salience(
+    s: Array, freqs: Array, harmonics: [f64], options: SalienceOptions = SalienceOptions {}
+) -> Array fails { Error } {
+    let weights = options.weights.clone() ?? Vec.filled<f64>(harmonics.len(), 1.0)
+    if weights.len() != harmonics.len() {
+        fail harmonic_bad("there must be ${harmonics.len()} weights, found ${weights.len()}")
+    }
+    let total = 0.0
+    for w in weights { total += w }
+    if total == 0.0 { fail harmonic_bad("the weights must not sum to zero") }
+    salience_with(s, freqs, harmonics, options) { xs =>
+        let sum = 0.0
+        for h in 0..xs.len() { sum += xs[h] * weights[h] }
+        sum / total
+    }?
+}
+
+/// `salience` with `aggregate` in place of the average; it is given the energies at all harmonics.
+pub fn salience_with(
+    s: Array, freqs: Array, harmonics: [f64], options: SalienceOptions, aggregate: [f64] -> f64 from { aggregate }
+) -> Array fails { Error } {
+    if harmonics.is_empty() { fail harmonic_bad("at least one harmonic must be given") }
+    let k = librosa.util.axis_index(options.axis, s.ndim())?.to_i64()
+    let all = interp_harmonics(s, freqs, harmonics, .{ kind: options.kind, axis: k })?
+    let out = librosa.util.reduce_axis(all, k, { xs => aggregate(xs) })?
+    if options.filter_peaks {
+        let peaks = librosa.signal.relative_maxima(s, k)?
+        for i in 0..out.len() { if peaks.data[i] == 0.0 { out.data[i] = options.fill_value } }
+    }
+    out
+}
+
+/// The energy of `x` at the `harmonics` of a fundamental frequency `f0` that varies over time: `(.., n)` for an
+/// `x` of shape `(.., n_bins, n)`. The result has the harmonics in place of the frequency axis. `freqs` is as
+/// for `interp_harmonics`. Where `f0` is NaN, the result is the fill value.
+pub fn f0_harmonics(
+    x: Array, f0: Array, freqs: Array, harmonics: [f64], options: InterpHarmonicsOptions = InterpHarmonicsOptions {}
+) -> Array fails { Error } {
+    if freqs.ndim() != 1 && freqs.shape != x.shape {
+        fail harmonic_bad("the shape of freqs is incompatible with the input shape")
+    }
+    let k = librosa.util.axis_index(options.axis, f0.ndim() + 1)?
+    let inner = shape_size(f0.shape.view_of()[k..])
+    let shape = f0.shape.view_of()[..k].to_vec()
+    shape.push(harmonics.len())
+    for d in f0.shape.view_of()[k..] { shape.push(d) }
+    let target: Vec<f64> = Vec.with_capacity(f0.len() * harmonics.len())
+    for o in 0..(if inner == 0 { 0 } else { f0.len() / inner }) {
+        for h in harmonics { for i in 0..inner { target.push(f0.data[o * inner + i] * h) } }
+    }
+    interp_frequency(x, Array.new(move shape, move target), freqs, .{
+        kind: options.kind, fill_value: .Constant(options.fill_value), axis: options.axis,
+    })?
+}

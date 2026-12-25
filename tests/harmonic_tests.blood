@@ -1,0 +1,186 @@
+namespace librosa.tests
+
+priv fn harmonic_fix(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.testkit.real("harmonic/$name")?
+}
+priv fn harmonic_diff(got: librosa.Array, name: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, harmonic_fix(name)?, 1e-10, 1e-11)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+priv fn harmonic_cdiff(got: librosa.CArray, name: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff_complex(got, librosa.testkit.complex("harmonic/$name")?, 1e-10, 1e-11)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+/// The interpolation of the first channel of `x` along its frequencies, which only reads one matrix.
+priv fn first_channel(x: librosa.Array) -> librosa.Array { x.batch(0) }
+
+test "interp_frequency matches librosa" {
+    provide { std.sys.Host } {
+        let (x, xx, f, target) = (harmonic_fix("x")?, harmonic_fix("xx")?, harmonic_fix("f")?, harmonic_fix("target")?)
+        let (fv, fx, tv) = (harmonic_fix("fv")?, harmonic_fix("fx")?, harmonic_fix("tv")?)
+        assert harmonic_diff(librosa.interp_frequency(x, target, f)?, "freq_shared")? == ""
+        assert harmonic_diff(librosa.interp_frequency(xx, target, f)?, "freq_nan")? == ""
+        let low = librosa.interp_frequency(x, target, fv, .{ fill_value: .Constant(-1.0) })?
+        assert harmonic_diff(low, "freq_varying")? == ""
+        let messy = librosa.interp_frequency(xx, target, fx, .{ fill_value: .Constant(-1.0) })?
+        assert harmonic_diff(messy, "freq_messy")? == ""
+        let pair = librosa.interp_frequency(xx, target, fx, .{ fill_value: .Pair { below: -1.0, above: 2.0 } })?
+        assert harmonic_diff(pair, "freq_messy_pair")? == ""
+        let beyond = librosa.interp_frequency(xx, target, fx, .{ fill_value: .Extrapolate })?
+        assert harmonic_diff(beyond, "freq_messy_beyond")? == ""
+        assert harmonic_diff(librosa.interp_frequency(x, tv, f)?, "freq_targets")? == ""
+        let deep = librosa.util.stack([tv.clone(), tv.map({ v => v + 50.0 }), tv.map({ v => v - 70.0 })])?
+        let one = librosa.interp_frequency(first_channel(x), deep, first_channel(fv))?
+        assert harmonic_diff(one, "freq_targets_deep")? == ""
+        let column = librosa.util.take(first_channel(x), [0])?
+        assert harmonic_diff(librosa.interp_frequency(column, tv, first_channel(fv))?, "freq_one_column")? == ""
+        // Like in Python, `freqs` cannot have more axes than `x`.
+        assert harmonic_refused(try librosa.interp_frequency(column, tv, fv))
+        assert harmonic_diff(librosa.interp_frequency(first_channel(x), target, f, .{ axis: 0 })?, "freq_first")? == ""
+        let falling = librosa.Array.from_vec([f.data[8 - i] for i in 0..9])
+        assert harmonic_diff(librosa.interp_frequency(x, target, falling)?, "freq_falling")? == ""
+    }
+}
+
+test "interp_frequency supports every kind" {
+    provide { std.sys.Host } {
+        let (x, f, fx) = (harmonic_fix("x")?, harmonic_fix("f")?, harmonic_fix("fx")?)
+        let target = harmonic_fix("target")?
+        let kinds: Vec<(str, librosa.util.InterpKind)> = [
+            ("linear", .Linear), ("nearest", .Nearest), ("nearest-up", .NearestUp), ("zero", .Zero),
+            ("previous", .Previous), ("next", .Next), ("quadratic", .Quadratic), ("cubic", .Cubic),
+        ]
+        for (name, kind) in kinds {
+            let o = librosa.InterpFrequencyOptions { kind, fill_value: .Constant(3.0) }
+            let got = librosa.util.stack([
+                librosa.interp_frequency(x, target, f, o)?,
+                librosa.interp_frequency(x, target, fx, o)?,
+                librosa.interp_frequency(x, target, fx, .{ kind, fill_value: .Extrapolate })?,
+            ])?
+            let d = librosa.testkit.diff(got, harmonic_fix("kind_$name")?, 1e-8, 1e-8)
+            assert "$name $d" == "$name "
+        }
+    }
+}
+
+test "complex interpolation matches librosa" {
+    provide { std.sys.Host } {
+        let (z, zz) = (librosa.testkit.complex("harmonic/z")?, librosa.testkit.complex("harmonic/zz")?)
+        let (f, fx, target) = (harmonic_fix("f")?, harmonic_fix("fx")?, harmonic_fix("target")?)
+        let o = librosa.InterpFrequencyOptions { fill_value: .Constant(2.0) }
+        assert harmonic_cdiff(librosa.interp_frequency_complex(z, target, f, o)?, "freq_z")? == ""
+        assert harmonic_cdiff(librosa.interp_frequency_complex(zz, target, first_channel(fx), o)?, "freq_zz")? == ""
+        let near = librosa.InterpFrequencyOptions { kind: .Nearest, fill_value: .Extrapolate }
+        assert harmonic_cdiff(librosa.interp_frequency_complex(zz, harmonic_fix("tv")?, f, near)?, "freq_zt")? == ""
+        assert harmonic_cdiff(librosa.interp_time_complex(z, harmonic_fix("when")?, .{ sr: 8000.0 })?, "time_z")? == ""
+    }
+}
+
+test "interp_time matches librosa" {
+    provide { std.sys.Host } {
+        let (x, when) = (harmonic_fix("x")?, harmonic_fix("when")?)
+        assert harmonic_diff(librosa.interp_time(x, when)?, "time_default")? == ""
+        let rate = librosa.InterpTimeOptions { sr: 8000.0, hop_length: 100, fill_value: .Constant(1.5) }
+        assert harmonic_diff(librosa.interp_time(x, when, rate)?, "time_rate")? == ""
+        let grid = librosa.Array.from_vec(librosa.util.linspace(0.0, 0.15, 9))
+        let axis = librosa.interp_time(x, when, .{ times: .Some(grid), axis: 1, kind: .Cubic })?
+        assert harmonic_diff(axis, "time_axis")? == ""
+        let wobbly = harmonic_fix("wobbly")?
+        let times = librosa.util.stack([wobbly.clone(), wobbly])?
+        assert harmonic_diff(librosa.interp_time(x, when, .{ times: .Some(times) })?, "time_varying")? == ""
+    }
+}
+
+test "interp_harmonics matches librosa" {
+    provide { std.sys.Host } {
+        let (x, f, fv) = (harmonic_fix("x")?, harmonic_fix("f")?, harmonic_fix("fv")?)
+        let harm: Vec<f64> = [0.5, 1.0, 2.0, 3.1]
+        assert harmonic_diff(librosa.interp_harmonics(x, f, harm)?, "harm_shared")? == ""
+        let o = librosa.InterpHarmonicsOptions { axis: 0, kind: .Cubic, fill_value: std.f64.NAN }
+        assert harmonic_diff(librosa.interp_harmonics(first_channel(x), f, harm, o)?, "harm_first")? == ""
+        assert harmonic_diff(librosa.interp_harmonics(x, fv, harm)?, "harm_varying")? == ""
+        let q = librosa.InterpHarmonicsOptions { axis: 1, kind: .Quadratic, fill_value: -2.0 }
+        assert harmonic_diff(librosa.interp_harmonics(x, fv, harm, q)?, "harm_varying_kind")? == ""
+        assert harmonic_diff(librosa.interp_harmonics(x.transpose(), f, harm, .{ axis: -1 })?, "harm_last")? == ""
+        assert harmonic_diff(librosa.interp_harmonics(x, harmonic_fix("tempo")?, harm)?, "harm_tempo")? == ""
+        let none = librosa.interp_harmonics(librosa.Array.zeros([9, 0]), f, harm)?
+        assert none.shape == [4, 9, 0]
+        assert librosa.interp_harmonics(librosa.Array.zeros([9, 0]), librosa.Array.zeros([9, 0]), harm)?.shape == [4, 9, 0]
+    }
+}
+
+test "salience matches librosa" {
+    provide { std.sys.Host } {
+        let (x, f, fv) = (harmonic_fix("x")?, harmonic_fix("f")?, harmonic_fix("fv")?)
+        let (s, bins) = (harmonic_fix("s")?, harmonic_fix("bins")?)
+        let harm: Vec<f64> = [0.5, 1.0, 2.0, 3.1]
+        assert harmonic_diff(librosa.salience(s, bins, harm)?, "sal_default")? == ""
+        let o = librosa.SalienceOptions { weights: .Some([1.0, 0.5, 0.33, 0.25]), fill_value: 0.0 }
+        assert harmonic_diff(librosa.salience(x, fv, harm, o)?, "sal_weights")? == ""
+        let all = librosa.salience(x, f, harm, .{ filter_peaks: false, kind: .Quadratic })?
+        assert harmonic_diff(all, "sal_all")? == ""
+        let top = librosa.salience_with(s, bins, harm, .{ fill_value: 0.0 }) { xs => librosa.Array.from_slice(xs).max() }?
+        assert harmonic_diff(top, "sal_max")? == ""
+        let steps = librosa.Array.from_vec([i.to_f64() for i in 1u64..8])
+        assert harmonic_diff(librosa.salience(x, steps, harm, .{ axis: -1 })?, "sal_last")? == ""
+        assert harmonic_diff(librosa.salience(x, steps, harm, .{ axis: 2 })?, "sal_last")? == ""
+        assert harmonic_diff(librosa.salience(s, bins, harm, .{ axis: 0 })?, "sal_default")? == ""
+        // The first harmonic alone is the spectrogram.
+        assert librosa.testkit.diff(librosa.salience(s, bins, [1.0], .{ filter_peaks: false })?, s) == ""
+    }
+    let small = librosa.Array.new([4, 3], [0.1, 0.5, 0.0, 0.2, 1.2, 1.2, 0.0, 0.7, 0.3, 1.3, 3.2, 0.8])
+    let freqs = librosa.Array.from_vec([50.0, 100.0, 200.0, 400.0])
+    let got = librosa.salience(small, freqs, [0.5, 1.0, 2.0], .{ kind: .Quadratic, fill_value: 0.0 })?
+    let want = librosa.Array.new([4, 3], [0.0, 0.0, 0.0, 0.1, 0.8, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert librosa.testkit.diff(got, want) == ""
+}
+
+test "f0_harmonics matches librosa" {
+    provide { std.sys.Host } {
+        let (x, f, fv, f0) = (harmonic_fix("x")?, harmonic_fix("f")?, harmonic_fix("fv")?, harmonic_fix("f0")?)
+        let harm: Vec<f64> = [0.5, 1.0, 2.0, 3.1]
+        let first = librosa.Array.from_slice(f0.row(0))
+        assert harmonic_diff(librosa.f0_harmonics(x, f0, f, harm)?, "f0_shared")? == ""
+        let near = librosa.InterpHarmonicsOptions { kind: .Nearest, fill_value: -3.0 }
+        assert harmonic_diff(librosa.f0_harmonics(x, f0, fv, harm, near)?, "f0_varying")? == ""
+        assert harmonic_diff(librosa.f0_harmonics(x, first, f, harm)?, "f0_one")? == ""
+        assert harmonic_diff(librosa.f0_harmonics(first_channel(x), first, f, harm, .{ axis: 0 })?, "f0_first")? == ""
+    }
+}
+
+priv fn harmonic_refused(r: Result<librosa.Array, librosa.Error>) -> bool { r is .Err(e) && e is .Parameter { .. } }
+
+test "interpolation and harmonics refuse bad arguments" {
+    let x = librosa.Array.zeros([10, 20])
+    let five = librosa.Array.zeros([5])
+    let ten = librosa.Array.from_vec([i.to_f64() for i in 0u64..10])
+    let point = librosa.Array.new([], [1.0])
+    for axis in [5i64, -5, std.i64.MIN, std.i64.MAX] {
+        assert harmonic_refused(try librosa.interp_time(x, five, .{ times: .Some(ten.clone()), axis }))
+        assert harmonic_refused(try librosa.interp_time(x, five, .{ axis }))
+        assert harmonic_refused(try librosa.interp_harmonics(x, ten, [1.0], .{ axis }))
+        assert harmonic_refused(try librosa.salience(x, ten, [1.0], .{ axis }))
+        assert harmonic_refused(try librosa.f0_harmonics(x, librosa.Array.zeros([20]), ten, [1.0], .{ axis }))
+    }
+    assert harmonic_refused(try librosa.interp_time(x, five, .{ times: .Some(librosa.Array.zeros([15])) }))
+    assert harmonic_refused(try librosa.interp_time(x, five, .{ times: .Some(point.clone()) }))
+    assert harmonic_refused(try librosa.interp_time(x, point))
+    for sr in [0.0f64, std.f64.NAN, std.f64.INFINITY] { assert harmonic_refused(try librosa.interp_time(x, five, .{ sr })) }
+    assert harmonic_refused(try librosa.interp_time(x, five, .{ hop_length: std.u64.MAX }))
+    let level = librosa.util.FillValue.Arrays { below: five.clone(), above: five.clone() }
+    assert harmonic_refused(try librosa.interp_time(x, five, .{ fill_value: level }))
+    assert harmonic_refused(try librosa.interp_frequency(x, five, librosa.Array.zeros([8, 20])))
+    assert harmonic_refused(try librosa.interp_frequency(x, librosa.Array.zeros([5, 12]), ten))
+    assert harmonic_refused(try librosa.interp_frequency(librosa.Array.zeros([0, 3]), five, librosa.Array.zeros([0])))
+    assert harmonic_refused(try librosa.interp_harmonics(x, librosa.Array.zeros([10, 5]), [1.0]))
+    assert harmonic_refused(try librosa.interp_harmonics(ten, ten, [1.0]))
+    assert harmonic_refused(try librosa.f0_harmonics(x, librosa.Array.zeros([19]), ten, [1.0]))
+    assert harmonic_refused(try librosa.f0_harmonics(x, librosa.Array.zeros([20]), librosa.Array.zeros([10, 5]), [1.0]))
+    assert harmonic_refused(try librosa.salience(x, ten, []))
+    assert harmonic_refused(try librosa.salience(x, ten, [1.0, 2.0], .{ weights: .Some([1.0]) }))
+    assert harmonic_refused(try librosa.salience(x, ten, [1.0, 2.0], .{ weights: .Some([1.0, -1.0]) }))
+    // Lanes without samples, targets or neighbours are no error.
+    assert librosa.interp_frequency(librosa.Array.zeros([4, 0]), five, librosa.Array.zeros([4, 0]))?.shape == [5, 0]
+    assert librosa.interp_frequency(librosa.Array.zeros([0, 3]), five, librosa.Array.zeros([0, 3]))?.max() == 0.0
+    assert librosa.interp_frequency(x, librosa.Array.zeros([0, 20]), ten)?.shape == [0, 20]
+}
