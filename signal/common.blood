@@ -28,8 +28,10 @@ pub fn Boundary.parse(name: str) -> Boundary fails { librosa.Error } {
 
 priv fn bad_parameter(message: str) -> librosa.Error { librosa.Error.Parameter { message: message.clone() } }
 
-/// The position in `0..n` that supplies sample `i`, or `.None` for the fill value.
-priv fn boundary_index(mode: Boundary, i: i64, n: u64) -> Option<u64> {
+/// The position in `0..n` that supplies sample `i`, or `.None` for the fill value
+/// and when there are no samples.
+pub fn Boundary.index(mode: Boundary, i: i64, n: u64) -> Option<u64> {
+    if n == 0 { return .None }
     let len = n.to_i64()
     if i >= 0 && i < len { return .Some(i.to_u64()) }
     match mode {
@@ -52,11 +54,11 @@ priv fn boundary_index(mode: Boundary, i: i64, n: u64) -> Option<u64> {
 priv fn extend_line(x: [f64], before: u64, mode: Boundary, cval: f64, mut out: [f64]) {
     let n = x.len()
     for k in 0..before {
-        out[k] = if boundary_index(mode, k.to_i64() - before.to_i64(), n) is .Some(j) { x[j] } else { cval }
+        out[k] = if mode.index(k.to_i64() - before.to_i64(), n) is .Some(j) { x[j] } else { cval }
     }
     for k in 0..n { out[before + k] = x[k] }
     for k in before + n..out.len() {
-        out[k] = if boundary_index(mode, (k - before).to_i64(), n) is .Some(j) { x[j] } else { cval }
+        out[k] = if mode.index((k - before).to_i64(), n) is .Some(j) { x[j] } else { cval }
     }
 }
 

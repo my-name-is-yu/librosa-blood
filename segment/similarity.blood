@@ -1,0 +1,316 @@
+namespace librosa.segment
+
+/// How many neighbours each observation gets.
+@derive(Copy, Eq)
+pub enum NeighborCount {
+    /// Twice the square root of the number of candidates, rounded up.
+    Auto
+    Count { k: u64 }
+    /// Python's pair `k=(first, second)`, for mutual neighbours only; `.None` means `Auto`. `first`
+    /// is for the observations of `data`, `second` for the reverse search.
+    Each { first: Option<u64>, second: Option<u64> }
+}
+
+/// The entries of a similarity matrix.
+@derive(Copy, Eq, Show)
+pub enum SimilarityMode {
+    /// 1 between neighbours.
+    Connectivity
+    /// Their distance. Pairs at distance 0 look like pairs that are not linked.
+    Distance
+    /// `exp(-distance / bandwidth)`.
+    Affinity
+}
+
+/// The scale that turns distances into affinities. The estimates by name build on the distances from
+/// each point to its `k` nearest neighbours; all but the first give each pair its own bandwidth.
+pub enum Bandwidth {
+    /// The median distance to the `k`-th neighbour.
+    MedKScalar
+    /// The mean of the two points' distances to their `k`-th neighbour.
+    MeanK
+    /// The geometric mean of those.
+    GmeanK
+    /// The mean of the two points' average distances to their neighbours.
+    MeanKAvg
+    /// The geometric mean of those.
+    GmeanKAvg
+    /// The mean of those averages and the distance of the pair.
+    MeanKAvgAndPair
+    Scalar { value: f64 }
+    /// One bandwidth per element of the result.
+    Matrix { values: librosa.Array }
+}
+
+pub struct CrossSimilarityOptions {
+    pub k: NeighborCount = .Auto
+    pub metric: Metric = .Euclidean
+    /// Keep only pairs that are neighbours in both directions.
+    pub mutual: bool = false
+    pub mode: SimilarityMode = .Connectivity
+    /// For `Affinity` only.
+    pub bandwidth: Bandwidth = .MedKScalar
+    /// Link all pairs, using `k` only for the bandwidth. No effect on `Connectivity`.
+    pub full: bool = false
+}
+
+pub struct RecurrenceOptions {
+    pub k: NeighborCount = .Auto
+    /// Link only observations at least this far apart.
+    pub width: u64 = 1
+    pub metric: Metric = .Euclidean
+    /// Keep only pairs that are neighbours in both directions; Python's former `sym`.
+    pub mutual: bool = false
+    pub mode: SimilarityMode = .Connectivity
+    /// For `Affinity` only.
+    pub bandwidth: Bandwidth = .MedKScalar
+    /// Set the main diagonal to 1: Python's `self`. No effect on `Distance`, where it stays 0.
+    pub include_self: bool = false
+    /// The time axis.
+    pub axis: i64 = -1
+    /// Link all pairs whatever `width` is, using `k` only for the bandwidth. No effect on `Connectivity`.
+    pub full: bool = false
+}
+
+/// The `(n_ref, n)` matrix linking each column of `data`, `(.., d, n)`, to its nearest columns of
+/// `data_ref`, `(.., d, n_ref)`.
+pub fn cross_similarity(
+    data: librosa.Array, data_ref: librosa.Array, options: CrossSimilarityOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    cross_similarity_sparse(data, data_ref, options)?.to_dense()
+}
+
+/// `cross_similarity(sparse=True)`.
+pub fn cross_similarity_sparse(
+    data: librosa.Array, data_ref: librosa.Array, options: CrossSimilarityOptions = .{}
+) -> librosa.util.Csr fails { librosa.Error } {
+    let (xs, refs) = (observations(data, -1)?, observations(data_ref, -1)?)
+    if data.ndim() > 2 || data_ref.ndim() > 2 {
+        let (d, e) = (data.ndim(), data_ref.ndim())
+        if d != e || data.shape.view_of()[..d - 1] != data_ref.shape.view_of()[..e - 1] {
+            fail bad("data and data_ref do not match on their leading dimensions")
+        }
+    }
+    let (n, n_ref) = (xs.rows(), refs.rows())
+    let (k_data, k_ref) = resolve_counts(options.k, options.mutual, cross_default(n_ref), cross_default(n))?
+    let everything = options.full && options.mode != .Connectivity
+    let forward = cross_graph(refs, xs, if everything { n_ref } else { k_data }, options)?
+    let pairwise = options.mode == .Affinity
+        && options.bandwidth is .MeanK | .GmeanK | .MeanKAvg | .GmeanKAvg | .MeanKAvgAndPair
+    let graph = forward.clone()
+    let reverse: Option<librosa.util.Csr> = .None
+    if options.mutual {
+        let back = cross_graph(xs, refs, if everything { n } else { k_ref }, options)?
+        graph = intersection(forward, back.transpose())
+        reverse = .Some(move back)
+    } else if pairwise {
+        reverse = .Some(if everything { forward.transpose() } else { cross_graph(xs, refs, k_ref, options)? })
+    }
+    if options.mode == .Affinity {
+        let back = if reverse is .Some(r) { r.clone() } else { forward.clone() }
+        apply_affinity(mut graph, options.bandwidth, k_data, k_ref, forward, back)?
+    }
+    graph.transpose()
+}
+
+/// The `(n, n)` matrix linking each position of `data` along the time axis, by column, to its nearest
+/// neighbours among the others.
+pub fn recurrence_matrix(
+    data: librosa.Array, options: RecurrenceOptions = .{}
+) -> librosa.Array fails { librosa.Error } {
+    recurrence_matrix_sparse(data, options)?.to_dense()
+}
+
+/// `recurrence_matrix(sparse=True)`.
+pub fn recurrence_matrix_sparse(
+    data: librosa.Array, options: RecurrenceOptions = .{}
+) -> librosa.util.Csr fails { librosa.Error } {
+    let xs = observations(data, options.axis)?
+    let (t, width) = (xs.rows(), options.width)
+    if width < 1 || t < 3 || width >= (t - 1) / 2 {
+        fail bad("width=$width must be at least 1 and less than half of $t observations")
+    }
+    let auto = 2 * (t - 2 * width + 1).to_f64().sqrt().ceil().to_u64()
+    let (k_col, k_row) = resolve_counts(options.k, options.mutual, auto, auto)?
+    let everything = options.full && options.mode != .Connectivity
+    let most = std.num.min(std.num.max(k_col, k_row), t)
+    let found = nearest(xs, .None, if everything { t - 1 } else { std.num.min(t - 1, most + 2 * width) }, options.metric)?
+    let apart = if everything { 0 } else { width }
+    let forward = neighbor_graph(found, t, if everything { t } else { k_col }, options.mode, apart)
+    let graph = forward.clone()
+    let reverse = forward.clone()
+    if options.mutual {
+        if k_row != k_col { reverse = neighbor_graph(found, t, if everything { t } else { k_row }, options.mode, apart) }
+        graph = intersection(forward, reverse.transpose())
+    }
+    if options.mode == .Affinity { apply_affinity(mut graph, options.bandwidth, k_col, k_row, forward, reverse)? }
+    if options.include_self && options.mode != .Distance { graph = with_unit_diagonal(graph) }
+    graph.transpose()
+}
+
+priv fn cross_default(n: u64) -> u64 { std.num.min(n, 2 * n.to_f64().sqrt().ceil().to_u64()) }
+
+/// The number of neighbours in each direction.
+priv fn resolve_counts(k: NeighborCount, mutual: bool, first: u64, second: u64) -> (u64, u64) fails { librosa.Error } {
+    let out = match k {
+        .Auto => (first, second)
+        .Count(n) => (n, n)
+        .Each { first: a, second: b } => {
+            if !mutual { fail bad("separate neighbour counts are only supported for mutual neighbours") }
+            (a ?? first, b ?? second)
+        }
+    }
+    if out.0 == 0 || out.1 == 0 { fail bad("k must be a positive integer") }
+    out
+}
+
+priv fn cross_graph(
+    fit: librosa.Array, query: librosa.Array, k: u64, options: CrossSimilarityOptions
+) -> librosa.util.Csr fails { librosa.Error } {
+    let found = nearest(fit, .Some(query.clone()), std.num.min(fit.rows(), k), options.metric)?
+    neighbor_graph(found, fit.rows(), k, options.mode, 0)
+}
+
+/// One row per query with its first `limit` neighbours at least `width` positions away. Zero distances are left out.
+priv fn neighbor_graph(
+    found: Neighbors, cols: u64, limit: u64, mode: SimilarityMode, width: u64
+) -> librosa.util.Csr {
+    let rows = found.indices.len() / found.k
+    let out = librosa.util.Csr { rows, cols, indptr: [0], indices: [], data: [] }
+    let row: Vec<Ranked> = []
+    for i in 0..rows {
+        row.clear()
+        let rank: u64 = 0
+        for e in i * found.k..(i + 1) * found.k {
+            let (j, d) = (found.indices[e], found.distances[e])
+            if (if i > j { i - j } else { j - i }) < width { continue }
+            rank += 1
+            if rank > limit { break }
+            if mode == .Connectivity { row.push(Ranked { value: 1.0, index: j }) } else if d != 0.0 {
+                row.push(Ranked { value: d, index: j })
+            }
+        }
+        row.sort_by { a, b => a.index.cmp(b.index) }
+        for r in row {
+            out.indices.push(r.index)
+            out.data.push(r.value)
+        }
+        out.indptr.push(out.indices.len())
+    }
+    out
+}
+
+/// The smaller value wherever both matrices of positive entries have one. As with SciPy's `minimum`,
+/// NaN in `a` always counts.
+priv fn intersection(a: librosa.util.Csr, b: librosa.util.Csr) -> librosa.util.Csr {
+    let out = librosa.util.Csr { rows: a.rows, cols: a.cols, indptr: [0], indices: [], data: [] }
+    for r in 0..a.rows {
+        let j = b.indptr[r]
+        for i in a.indptr[r]..a.indptr[r + 1] {
+            let (c, v) = (a.indices[i], a.data[i])
+            while j < b.indptr[r + 1] && b.indices[j] < c { j += 1 }
+            let shared = j < b.indptr[r + 1] && b.indices[j] == c
+            if shared || v.is_nan() {
+                out.indices.push(c)
+                out.data.push(if shared && b.data[j] < v { b.data[j] } else { v })
+            }
+        }
+        out.indptr.push(out.indices.len())
+    }
+    out
+}
+
+/// Drops stored zeros and sets the diagonal, which must have no entries yet, to 1.
+priv fn with_unit_diagonal(m: librosa.util.Csr) -> librosa.util.Csr {
+    let out = librosa.util.Csr { rows: m.rows, cols: m.cols, indptr: [0], indices: [], data: [] }
+    for r in 0..m.rows {
+        let pending = true
+        for e in m.indptr[r]..m.indptr[r + 1] {
+            if pending && m.indices[e] > r {
+                out.indices.push(r)
+                out.data.push(1.0)
+                pending = false
+            }
+            if m.data[e] == 0.0 { continue }
+            out.indices.push(m.indices[e])
+            out.data.push(m.data[e])
+        }
+        if pending {
+            out.indices.push(r)
+            out.data.push(1.0)
+        }
+        out.indptr.push(out.indices.len())
+    }
+    out
+}
+
+/// Turns the distances in `graph` into affinities. The estimates take their statistics from
+/// `forward`, one row per row of `graph`, and `reverse`, one per column.
+priv fn apply_affinity(
+    mut graph: librosa.util.Csr, bandwidth: Bandwidth, k_forward: u64, k_reverse: u64,
+    forward: librosa.util.Csr, reverse: librosa.util.Csr,
+) fails { librosa.Error } {
+    match bandwidth {
+        .Scalar(value) => {
+            if !(value > 0.0) { fail bad("Invalid scalar bandwidth=$value. Must be strictly positive.") }
+            for d in mut graph.data { d = (-d / value).exp() }
+        }
+        .MedKScalar => {
+            let furthest = [s.furthest for s in row_statistics(forward, k_forward) if !s.furthest.is_nan()]
+            if !furthest.view_of().any({ d => d.is_finite() }) { fail bad("Cannot estimate bandwidth from an empty graph") }
+            let scale = librosa.util.median(furthest)
+            for d in mut graph.data { d = (-d / scale).exp() }
+        }
+        .Matrix(values) => {
+            // The result is the transpose of `graph`.
+            if values.shape != [graph.cols, graph.rows] {
+                fail bad("Invalid matrix bandwidth shape. Should be (${graph.cols}, ${graph.rows}).")
+            }
+            if !values.data.view_of().all({ v => v > 0.0 }) { fail bad("Invalid bandwidth. All entries must be strictly positive.") }
+            for r in 0..graph.rows {
+                for e in graph.indptr[r]..graph.indptr[r + 1] {
+                    graph.data[e] = (-graph.data[e] / values.data[graph.indices[e] * graph.rows + r]).exp()
+                }
+            }
+        }
+        _ => {
+            let (rows, cols) = (row_statistics(forward, k_forward), row_statistics(reverse, k_reverse))
+            for s in [rows.view_of(), cols.view_of()] {
+                if s.find_index({ v => v.empty }) is .Some(i) { fail bad("The sample at time point $i has no neighbors") }
+            }
+            for r in 0..graph.rows {
+                for e in graph.indptr[r]..graph.indptr[r + 1] {
+                    let (a, b, d) = (rows[r], cols[graph.indices[e]], graph.data[e])
+                    let scale = match bandwidth {
+                        .MeanK => (a.furthest + b.furthest) / 2.0
+                        .GmeanK => (a.furthest * b.furthest).sqrt()
+                        .MeanKAvg => (a.average + b.average) / 2.0
+                        .GmeanKAvg => (a.average * b.average).sqrt()
+                        _ => (a.average + b.average + d) / 3.0
+                    }
+                    graph.data[e] = (-d / scale).exp()
+                }
+            }
+        }
+    }
+}
+
+/// The distance to the last of a row's nearest neighbours and the average distance to all of them;
+/// NaN for an empty row.
+@derive(Copy)
+priv struct RowStatistics { empty: bool, furthest: f64, average: f64 }
+
+priv fn row_statistics(m: librosa.util.Csr, k: u64) -> Vec<RowStatistics> {
+    let out: Vec<RowStatistics> = Vec.with_capacity(m.rows)
+    for r in 0..m.rows {
+        let row = m.data.view_of()[m.indptr[r]..m.indptr[r + 1]].to_vec()
+        std.slice.sort_f64(mut row)
+        let n = std.num.min(row.len(), k)
+        let sum: f64 = 0.0
+        for i in 0..n { sum += row[i] }
+        out.push(RowStatistics {
+            empty: n == 0, furthest: if n == 0 { std.f64.NAN } else { row[n - 1] }, average: sum / n.to_f64(),
+        })
+    }
+    out
+}

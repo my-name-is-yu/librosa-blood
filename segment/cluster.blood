@@ -1,0 +1,137 @@
+namespace librosa.segment
+
+@derive(Copy)
+pub struct SubsegmentOptions {
+    /// Segments to split each interval into; an interval shorter than this gets one per frame.
+    pub n_segments: u64 = 4
+    pub axis: i64 = -1
+}
+
+/// Splits each interval between neighbouring `frames` by clustering, returning the start of every
+/// segment. The first and last positions of `data` always count as frames. As in Python, two frames
+/// next to each other are an error.
+pub fn subsegment(
+    data: librosa.Array, frames: [u64], options: SubsegmentOptions = .{}
+) -> Vec<u64> fails { librosa.Error } {
+    if options.n_segments == 0 { fail bad("n_segments must be a positive integer") }
+    let xs = observations(data, options.axis)?
+    let bounds = librosa.util.fix_frames(frames, .{ x_max: .Some(xs.rows()) })
+    let out: Vec<u64> = []
+    for b in 1..std.num.max(bounds.len(), 1) {
+        let (start, end) = (bounds[b - 1], bounds[b])
+        for s in ward_boundaries(xs, start, end, std.num.min(end - start, options.n_segments))? { out.push(start + s) }
+    }
+    out
+}
+
+/// The starts of `k` contiguous segments of `data` along `axis`, found by merging neighbours bottom-up
+/// so that the variance within segments grows least.
+pub fn agglomerative(data: librosa.Array, k: u64, axis: i64 = -1) -> Vec<u64> fails { librosa.Error } {
+    let xs = observations(data, axis)?
+    ward_boundaries(xs, 0, xs.rows(), k)?
+}
+
+/// `agglomerative` with a caller-supplied clustering: `cluster` gets the observations, one per row, and
+/// returns a label for each. Segments start where the label changes.
+pub fn agglomerative_with(
+    data: librosa.Array, axis: i64, cluster: librosa.Array -> Vec<i64> from { cluster } fails E
+) -> Vec<u64> fails { librosa.Error, E } {
+    let xs = observations(data, axis)?
+    let labels = cluster(xs)?
+    if labels.len() != xs.rows() { fail bad("got ${labels.len()} labels for ${xs.rows()} observations") }
+    let out: Vec<u64> = [0]
+    for i in 1..std.num.max(labels.len(), 1) { if labels[i] != labels[i - 1] { out.push(i) } }
+    out
+}
+
+/// Merging clusters `high` and `low` raises the variance by `cost`. Later clusters have higher numbers.
+@derive(Copy)
+priv struct Merge { cost: f64, high: u64, low: u64 }
+
+/// The order scikit-learn merges in. NaN, from data that overflows, comes last.
+priv fn merges_before(a: Merge, b: Merge) -> bool {
+    if a.cost < b.cost || (b.cost.is_nan() && !a.cost.is_nan()) { return true }
+    if a.cost != b.cost && !(a.cost.is_nan() && b.cost.is_nan()) { return false }
+    if a.high == b.high { a.low < b.low } else { a.high < b.high }
+}
+
+priv fn merge_push(mut heap: Vec<Merge>, m: Merge) {
+    let at = heap.len()
+    heap.push(m)
+    while at > 0 && merges_before(m, heap[(at - 1) / 2]) {
+        heap[at] = heap[(at - 1) / 2]
+        at = (at - 1) / 2
+    }
+    heap[at] = m
+}
+
+/// Removes the first merge of a non-empty heap.
+priv fn merge_pop(mut heap: Vec<Merge>) -> Merge {
+    let top = heap[0]
+    let n = heap.len() - 1
+    let m = heap[n]
+    heap.truncate(n)
+    let at: u64 = 0
+    while 2 * at + 1 < n {
+        let child = 2 * at + 1
+        if child + 1 < n && merges_before(heap[child + 1], heap[child]) { child += 1 }
+        if !merges_before(heap[child], m) { break }
+        heap[at] = heap[child]
+        at = child
+    }
+    if n > 0 { heap[at] = m }
+    top
+}
+
+/// A run of observations, with its neighbours in time.
+priv struct Cluster { start: u64, size: f64, sum: Vec<f64>, before: Option<u64>, after: Option<u64>, live: bool }
+
+/// The cost of merging a cluster with an older one, rounding just as scikit-learn does.
+priv fn ward_cost(newer: Cluster, older: Cluster) -> f64 {
+    let s: f64 = 0.0
+    for j in 0..newer.sum.len() {
+        let d = newer.sum[j] / newer.size - older.sum[j] / older.size
+        s += d * d
+    }
+    s * (newer.size * older.size / (newer.size + older.size))
+}
+
+/// The starts, from 0, of `k` segments of rows `start..end`: Ward clustering in which only neighbours merge.
+priv fn ward_boundaries(xs: librosa.Array, start: u64, end: u64, k: u64) -> Vec<u64> fails { librosa.Error } {
+    let n = end - start
+    if n < 2 { fail bad("clustering needs at least 2 observations, not $n") }
+    if k == 0 || k > n { fail bad("cannot make $k clusters of $n observations") }
+    if xs.cols() == 0 { fail bad("clustering needs at least one feature") }
+    let clusters: Vec<Cluster> = Vec.with_capacity(2 * n)
+    let heap: Vec<Merge> = Vec.with_capacity(2 * n)
+    for i in 0..n {
+        let row = xs.row(start + i)
+        if row.any({ v => !v.is_finite() }) { fail bad("the data must be finite") }
+        clusters.push(Cluster {
+            start: i, size: 1.0, sum: row.to_vec(), live: true,
+            before: if i == 0 { .None } else { .Some(i - 1) }, after: if i + 1 == n { .None } else { .Some(i + 1) },
+        })
+        if i > 0 { merge_push(mut heap, Merge { cost: ward_cost(clusters[i], clusters[i - 1]), high: i, low: i - 1 }) }
+    }
+    for _ in k..n {
+        let m = merge_pop(mut heap)
+        while !clusters[m.high].live || !clusters[m.low].live { m = merge_pop(mut heap) }
+        let id = clusters.len()
+        let (a, b) = if clusters[m.high].start < clusters[m.low].start { (m.high, m.low) } else { (m.low, m.high) }
+        let sum = [clusters[m.high].sum[j] + clusters[m.low].sum[j] for j in 0..xs.cols()]
+        let (before, after) = (clusters[a].before, clusters[b].after)
+        clusters[a].live = false
+        clusters[b].live = false
+        clusters.push(Cluster {
+            start: clusters[a].start, size: clusters[a].size + clusters[b].size, sum: move sum, before, after, live: true,
+        })
+        if before is .Some(p) { clusters[p].after = .Some(id) }
+        if after is .Some(p) { clusters[p].before = .Some(id) }
+        for side in [before, after] {
+            if side is .Some(p) { merge_push(mut heap, Merge { cost: ward_cost(clusters[id], clusters[p]), high: id, low: p }) }
+        }
+    }
+    let out = [c.start for c in clusters if c.live]
+    out.sort()
+    out
+}

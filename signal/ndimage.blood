@@ -138,7 +138,13 @@ pub fn convolve1d(x: librosa.Array, weights: [f64], opts: FilterOptions = .{}) -
 priv fn mirrored_origin(size: u64, origin: i64) -> i64 { if size % 2 == 0 { -origin - 1 } else { -origin } }
 
 @derive(Copy)
-pub struct ConvolveNdOptions { pub mode: Boundary = .Reflect, pub cval: f64 = 0.0 }
+pub struct ConvolveNdOptions {
+    pub mode: Boundary = .Reflect
+    pub cval: f64 = 0.0
+    /// Shift the kernel along the rows and the columns by at most half its size.
+    pub origin_rows: i64 = 0
+    pub origin_cols: i64 = 0
+}
 
 /// `scipy.ndimage.convolve` with a kernel that spans at most the last two axes: each matrix of
 /// `x` is convolved with `kernel`, whose leading axes must have size 1.
@@ -153,7 +159,7 @@ pub fn convolve_nd(x: librosa.Array, kernel: librosa.Array, opts: ConvolveNdOpti
     w.reverse()
     let (rows, cols) = (x.rows(), x.cols())
     // One output row needs `kr` extended input rows; a fill row is all `cval`.
-    let (top, left) = ((kr - 1) / 2, (kc - 1) / 2)
+    let (top, left) = (kernel_reach(kr, opts.origin_rows)?, kernel_reach(kc, opts.origin_cols)?)
     let width = cols + kc - 1
     let out = librosa.Array.zeros(x.shape.clone())
     let ext = Vec.filled<f64>(rows * width, 0.0)
@@ -165,7 +171,7 @@ pub fn convolve_nd(x: librosa.Array, kernel: librosa.Array, opts: ConvolveNdOpti
             let dst = out.data.slice_mut((b * rows + r) * cols, (b * rows + r + 1) * cols)
             for k in 0..kr {
                 let row = w.view_of()[k * kc..(k + 1) * kc]
-                match boundary_index(opts.mode, (r + k).to_i64() - top.to_i64(), rows) {
+                match opts.mode.index((r + k).to_i64() - top.to_i64(), rows) {
                     .Some(s) => {
                         let src = ext.view_of()[s * width..(s + 1) * width]
                         for c in 0..cols { dst[c] += dot(src[c..c + kc], row) }
@@ -179,6 +185,13 @@ pub fn convolve_nd(x: librosa.Array, kernel: librosa.Array, opts: ConvolveNdOpti
         }
     }
     out
+}
+
+/// How many samples before the current one a kernel of `size` covers.
+priv fn kernel_reach(size: u64, origin: i64) -> u64 fails { librosa.Error } {
+    let centre = ((size - 1) / 2).to_i64()
+    if origin > centre || origin < centre - size.to_i64() + 1 { fail bad_parameter("invalid filter origin $origin") }
+    (centre - origin).to_u64()
 }
 
 /// Rotates a matrix by `angle` degrees in the plane of its axes, enlarging it to hold the
@@ -205,9 +218,9 @@ pub fn rotate(x: librosa.Array, angle: f64) -> librosa.Array fails { librosa.Err
             let (wy, wx) = (quintic_weights(y - y.floor()), quintic_weights(t - t.floor()))
             let acc: f64 = 0.0
             for i in 0u64..6 {
-                let .Some(sy) = boundary_index(.Mirror, y.floor().to_i64() - 2 + i.to_i64(), x.shape[0]) else { continue }
+                let .Some(sy) = librosa.signal.Boundary.Mirror.index(y.floor().to_i64() - 2 + i.to_i64(), x.shape[0]) else { continue }
                 for j in 0u64..6 {
-                    let .Some(sx) = boundary_index(.Mirror, t.floor().to_i64() - 2 + j.to_i64(), x.shape[1]) else { continue }
+                    let .Some(sx) = librosa.signal.Boundary.Mirror.index(t.floor().to_i64() - 2 + j.to_i64(), x.shape[1]) else { continue }
                     acc += x.at(sy, sx) * wy[i] * wx[j]
                 }
             }

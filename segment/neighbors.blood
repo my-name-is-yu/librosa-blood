@@ -1,0 +1,234 @@
+namespace librosa.segment
+
+/// The nearest observations to each query, closest first, `k` per row.
+priv struct Neighbors { k: u64, distances: Vec<f64>, indices: Vec<u64> }
+
+/// The distances and indices of the closest observations seen so far, as a max-heap.
+priv struct NearestHeap { values: Vec<f64>, indices: Vec<u64> }
+
+/// Marks heap entries that nothing has filled.
+priv const NOBODY: u64 = std.u64.MAX
+
+priv fn heap_new(k: u64) -> NearestHeap {
+    NearestHeap { values: Vec.filled<f64>(k, std.f64.INFINITY), indices: Vec.filled<u64>(k, NOBODY) }
+}
+priv fn heap_reset(mut h: NearestHeap) {
+    for v in mut h.values { v = std.f64.INFINITY }
+    for i in mut h.indices { i = NOBODY }
+}
+
+/// Replaces the furthest observation unless `value` is no closer. NaN always gets in, as in scikit-learn.
+priv fn heap_offer(mut h: NearestHeap, value: f64, index: u64) {
+    let n = h.values.len()
+    let values = h.values.view_of_mut()
+    let indices = h.indices.view_of_mut()
+    if value >= values[0] { return }
+    let at: u64 = 0
+    loop {
+        let (left, right) = (2 * at + 1, 2 * at + 2)
+        if left >= n { break }
+        let child = if right >= n || values[left] >= values[right] { left } else { right }
+        let sink = if right >= n { values[left] > value } else { value < values[child] }
+        if !sink { break }
+        values[at] = values[child]
+        indices[at] = indices[child]
+        at = child
+    }
+    values[at] = value
+    indices[at] = index
+}
+
+priv fn swap_both(mut values: [f64], mut indices: [u64], i: u64, j: u64) {
+    values.swap(i, j)
+    indices.swap(i, j)
+}
+
+priv fn floor_log2(n: u64) -> u64 {
+    let k: u64 = 0
+    while n >> k > 1 { k += 1 }
+    k
+}
+
+/// Sorts both slices by `values` with scikit-learn's introsort, so that ties come out in its order.
+priv fn sort_both(mut values: [f64], mut indices: [u64], max_depth: u64) {
+    let depth = max_depth
+    let from: u64 = 0
+    let n = values.len()
+    while n > 15 {
+        if depth == 0 {
+            heap_sort(mut values, mut indices, from, n)
+            return
+        }
+        depth -= 1
+        let (last, half) = (from + n - 1, from + n / 2)
+        if values[from] > values[last] { swap_both(mut values, mut indices, from, last) }
+        if values[last] > values[half] {
+            swap_both(mut values, mut indices, last, half)
+            if values[from] > values[last] { swap_both(mut values, mut indices, from, last) }
+        }
+        let pivot = values[last]
+        let (i, j) = (from + 1, last - 1)
+        loop {
+            while i <= j && values[i] < pivot { i += 1 }
+            while i <= j && values[j] > pivot { j -= 1 }
+            if i >= j { break }
+            swap_both(mut values, mut indices, i, j)
+            i += 1
+            j -= 1
+        }
+        swap_both(mut values, mut indices, i, last)
+        sort_both(mut values[from..i], mut indices[from..i], depth)
+        n -= i + 1 - from
+        from = i + 1
+    }
+    for i in from + 1..from + n {
+        let (v, x) = (values[i], indices[i])
+        let j = i
+        while j > from && values[j - 1] > v {
+            values[j] = values[j - 1]
+            indices[j] = indices[j - 1]
+            j -= 1
+        }
+        values[j] = v
+        indices[j] = x
+    }
+}
+
+priv fn heap_sort(mut values: [f64], mut indices: [u64], from: u64, n: u64) {
+    let start = (n - 2) / 2 + 1
+    while start > 0 {
+        start -= 1
+        heap_sift(mut values, mut indices, from, start, n)
+    }
+    let end = n - 1
+    while end > 0 {
+        swap_both(mut values, mut indices, from, from + end)
+        heap_sift(mut values, mut indices, from, 0, end)
+        end -= 1
+    }
+}
+priv fn heap_sift(mut values: [f64], mut indices: [u64], from: u64, start: u64, end: u64) {
+    let root = start
+    loop {
+        let child = 2 * root + 1
+        let top = root
+        if child < end && values[from + top] < values[from + child] { top = child }
+        if child + 1 < end && values[from + top] < values[from + child + 1] { top = child + 1 }
+        if top == root { return }
+        swap_both(mut values, mut indices, from + root, from + top)
+        root = top
+    }
+}
+
+/// How scikit-learn looks for neighbours. The choice shows in the order of equally distant ones.
+priv enum Search {
+    Tree { tree: Tree }
+    /// Through a heap; `by_query` tells whether one heap sees all observations or every block of
+    /// `BLOCK` has its own, merged at the end.
+    Heap { by_query: bool }
+    /// Ties go to the lower index. NumPy's partial sort leaves them in an order that varies by processor.
+    Sort
+}
+
+priv const BLOCK: u64 = 256
+
+/// scikit-learn's choice for `k` neighbours. Its number of heaps depends on the number of threads;
+/// this is the choice of a machine with a processor per block.
+priv fn choose_search(fit: librosa.Array, n_query: u64, k: u64, metric: Metric) -> Search {
+    let (n, d) = (fit.rows(), fit.cols())
+    let boxes = metric is .Euclidean | .Cityblock | .Chebyshev
+    let balls = metric is .Canberra | .Braycurtis | .Hamming | .Haversine | .Jaccard | .Dice | .RogersTanimoto
+        | .RussellRao | .SokalMichener | .SokalSneath
+    if (boxes || balls) && d <= 15 && k < n / 2 { return .Tree(tree_build(fit, metric, boxes)) }
+    if boxes || metric is .SqEuclidean | .Canberra | .Braycurtis | .Haversine | .SokalMichener {
+        return .Heap(n < n_query)
+    }
+    .Sort
+}
+
+priv fn check_observations(x: librosa.Array, metric: Metric) fails { librosa.Error } {
+    if x.len() == 0 { fail bad("cannot compare empty feature vectors") }
+    for v in x.data {
+        if v.is_infinite() || (v.is_nan() && metric != .NanEuclidean) { fail bad("the data must be finite") }
+    }
+    if metric == .Haversine && x.cols() != 2 { fail bad("the haversine metric needs exactly 2 features") }
+    if metric == .Precomputed && x.data.view_of().any({ v => v < 0.0 }) { fail bad("precomputed distances must not be negative") }
+}
+
+/// The `k` rows of `fit` nearest to each row of `query`, or to each row of `fit` other than itself.
+/// `k` must not exceed the number of candidates.
+priv fn nearest(
+    fit: librosa.Array, query: Option<librosa.Array>, k: u64, metric: Metric
+) -> Neighbors fails { librosa.Error } {
+    check_observations(fit, metric)?
+    let among_itself = query.is_none()
+    if query is .Some(q) {
+        check_observations(q, metric)?
+        if q.cols() != fit.cols() { fail bad("the data and the reference have ${q.cols()} and ${fit.cols()} features") }
+        if metric == .Mahalanobis { fail bad("the Mahalanobis metric needs a single data set") }
+    }
+    if metric == .Precomputed && fit.rows() != fit.cols() { fail bad("precomputed distances must form a square matrix") }
+    let points = prepare(fit, metric)?
+    let queries = if query is .Some(q) { prepare(q, metric)? } else { points.clone() }
+    let n = fit.rows()
+    if metric == .Precomputed { points = librosa.Array.new([n, 1], [i.to_f64() for i in 0..n]) }
+    let search = choose_search(points, queries.rows(), k, metric)
+    // Each observation finds itself too, and is dropped afterwards.
+    let wanted = if among_itself { k + 1 } else { k }
+    let heap = heap_new(wanted)
+    let block = heap_new(wanted)
+    let out = Neighbors {
+        k, distances: Vec.with_capacity(k * queries.rows()), indices: Vec.with_capacity(k * queries.rows()),
+    }
+    for i in 0..queries.rows() {
+        let q = queries.row(i)
+        heap_reset(mut heap)
+        match search {
+            .Tree(t) => tree_search(t, 0, tree_bound(t, 0, q), q, mut heap)
+            .Heap(by_query) => {
+                if by_query {
+                    for j in 0..n { heap_offer(mut heap, reduced_distance(q, points.row(j), metric), j) }
+                } else {
+                    for b in 0..(n + BLOCK - 1) / BLOCK {
+                        heap_reset(mut block)
+                        for j in b * BLOCK..std.num.min((b + 1) * BLOCK, n) {
+                            heap_offer(mut block, reduced_distance(q, points.row(j), metric), j)
+                        }
+                        for j in 0..wanted { heap_offer(mut heap, block.values[j], block.indices[j]) }
+                    }
+                }
+            }
+            .Sort => {
+                let all = [Ranked {
+                    value: if among_itself && i == j && !(metric is .Precomputed | .NanEuclidean) { 0.0 } else {
+                        reduced_distance(q, points.row(j), metric)
+                    },
+                    index: j,
+                } for j in 0..n]
+                all.sort_by { a, b => sort_order(a, b) }
+                for j in 0..wanted {
+                    heap.values[j] = all[j].value
+                    heap.indices[j] = all[j].index
+                }
+            }
+        }
+        if heap.indices.view_of().any({ j => j == NOBODY }) { fail bad("the distances between observations overflow") }
+        if !(search is .Sort) { sort_both(mut heap.values, mut heap.indices, 2 * floor_log2(wanted)) }
+        // Among more duplicates than were asked for, an observation may miss itself: the first goes instead.
+        let skip = if among_itself { heap.indices.view_of().find_index({ j => j == i }) ?? 0 } else { NOBODY }
+        for j in 0..wanted {
+            if j == skip { continue }
+            out.distances.push(from_reduced(if heap.values[j] < 0.0 { 0.0 } else { heap.values[j] }, metric))
+            out.indices.push(heap.indices[j])
+        }
+    }
+    out
+}
+
+/// By value with NaN last, then by index.
+priv fn sort_order(a: Ranked, b: Ranked) -> Ordering {
+    if a.value.is_nan() || b.value.is_nan() {
+        return if a.value.is_nan() && b.value.is_nan() { a.index.cmp(b.index) } else if a.value.is_nan() { .Greater } else { .Less }
+    }
+    if a.value < b.value { .Less } else if a.value > b.value { .Greater } else { a.index.cmp(b.index) }
+}
