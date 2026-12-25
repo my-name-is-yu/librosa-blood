@@ -1,0 +1,259 @@
+namespace librosa.tests
+
+/// Whether `got` has the values `want` up to `1e-8` of their size.
+priv fn feature_is(got: librosa.Array, want: Vec<f64>, atol: f64 = 1e-8) -> bool {
+    got.len() == want.len() && librosa.testkit.diff(librosa.Array.from_vec(got.data.clone()), librosa.Array.from_vec(want.clone()), 1e-8, atol) == ""
+}
+/// `n` positive values that look random.
+priv fn feature_noise(n: u64) -> Vec<f64> {
+    Vec.from_fn(n) { i => ((i.to_f64() * 12.9898).sin() * 43758.5453).rem_euclid(1.0) + 0.01 }
+}
+priv fn feature_chirp() -> librosa.Array fails { librosa.Error } {
+    librosa.chirp(.{ fmin: 100.0, fmax: 1000.0, duration: .Some(1.5) })?
+}
+
+test "a spectrum of one bin has its frequency as centroid and no bandwidth" {
+    let s = librosa.Array.zeros([513, 3])
+    for t in 0u64..3 { s.set(5, t, 1.0) }
+    let grid = librosa.fft_frequencies(.{ n_fft: 1024 })
+    let tripled = librosa.Array.from_vec([3.0 * f for f in grid])
+    let varying = librosa.Array.new([513, 3], Vec.from_fn(1539) { i => (i / 3 * (i % 3 + 1)).to_f64() })
+    assert feature_is(librosa.feature.spectral_centroid(.Spectrogram(s))?, [grid[5], grid[5], grid[5]])
+    assert feature_is(
+        librosa.feature.spectral_centroid(.Spectrogram(s), .{ freq: .Some(tripled.clone()) })?,
+        [3.0 * grid[5], 3.0 * grid[5], 3.0 * grid[5]]
+    )
+    assert feature_is(librosa.feature.spectral_centroid(.Spectrogram(s), .{ freq: .Some(varying.clone()) })?, [5.0, 10.0, 15.0])
+    for norm in [false, true] {
+        for p in [1.0f64, 2.0] {
+            for freq in [Option<librosa.Array>.None, .Some(tripled.clone()), .Some(varying.clone())] {
+                let bw = librosa.feature.spectral_bandwidth(.Spectrogram(s), .{ norm, p, freq: freq.clone() })?
+                assert bw == librosa.Array.zeros([1, 3])
+            }
+        }
+    }
+}
+
+test "a flat spectrum has known statistics" {
+    let s = librosa.Array.filled([1025, 3], 1.0)
+    let bw = librosa.feature.spectral_bandwidth(.Spectrogram(s), .{ p: 1.0 })?
+    assert feature_is(bw, [2758.93902439, 2758.93902439, 2758.93902439])
+    bw = librosa.feature.spectral_bandwidth(.Spectrogram(s))?
+    assert feature_is(bw, [3185.74989294, 3185.74989294, 3185.74989294])
+    let grid = librosa.fft_frequencies(.{})
+    for pct in [0.25f64, 0.5, 0.95] {
+        let want = grid[(pct * 1025.0).floor().to_u64()]
+        let r = librosa.feature.spectral_rolloff(.Spectrogram(s), .{ roll_percent: pct })?
+        assert feature_is(r, [want, want, want])
+    }
+    assert feature_is(librosa.feature.spectral_flatness(.Spectrogram(s))?, [1.0, 1.0, 1.0])
+    for linear in [false, true] {
+        let c = librosa.feature.spectral_contrast(.Spectrogram(s), .{ linear })?
+        assert c == librosa.Array.zeros([7, 3])
+    }
+    let peak = librosa.Array.zeros([1025, 1])
+    peak.set(512, 0, 1.0)
+    let c = librosa.feature.spectral_contrast(.Spectrogram(peak), .{ quantile: 0.001 })?
+    assert feature_is(c, [20.0, 20.0, 20.0, 20.0, 20.0, 100.0, 20.0])
+    c = librosa.feature.spectral_contrast(.Spectrogram(peak), .{ quantile: 0.001, linear: true })?
+    assert feature_is(c, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+}
+
+test "poly_features finds the polynomial of a spectrum" {
+    let grid = librosa.fft_frequencies(.{})
+    let walk = librosa.Array.from_vec(librosa.util.cumsum(feature_noise(1025)))
+    for freq in [librosa.Array.from_vec(grid.clone()), move walk] {
+        let line = librosa.Array.new([1025, 1], [1.0 + 2.0 * f for f in freq.data])
+        let p = librosa.feature.poly_features(.Spectrogram(line), .{ freq: .Some(freq.clone()) })?
+        assert feature_is(p, [2.0, 1.0], 1e-7)
+        let flat = librosa.Array.filled([1025, 1], 1.0)
+        assert feature_is(librosa.feature.poly_features(.Spectrogram(flat), .{ order: 0, freq: .Some(freq.clone()) })?, [1.0])
+    }
+}
+
+test "rms agrees between a signal and its rectangular spectrogram" {
+    let y = feature_chirp()?
+    for frame_length in [2048u64, 2049] {
+        for hop_length in [128u64, 1024] {
+            for center in [false, true] {
+                let window = librosa.signal.Window.Boxcar
+                let s = librosa.stft(y, .{ n_fft: frame_length, hop_length: .Some(hop_length), window, center })?
+                let a = librosa.feature.rms(.Spectrogram(s.abs()), .{ frame_length, hop_length })?
+                let b = librosa.feature.rms(.Audio(y), .{ frame_length, hop_length, center })?
+                assert librosa.testkit.diff(a, b, 0.0, 1e-10) == ""
+            }
+        }
+    }
+}
+
+test "zero_crossing_rate of pulse trains" {
+    for period in [32u64, 16, 8, 4, 2] {
+        let y = librosa.Array.from_vec(Vec.from_fn(16384) { i => if i % period == 0 { -1.0 } else { 1.0 } })
+        let rate = 2.0 / period.to_f64()
+        for frame_length in [513u64, 2049] {
+            let z = librosa.feature.zero_crossing_rate(y, .{ frame_length, hop_length: 128, center: false })?
+            assert z.shape == [1, 1 + (16384 - frame_length) / 128]
+            for v in z.data { assert (v - rate).abs() <= 0.01 * rate }
+        }
+    }
+    // Samples between frames do not count towards the reference.
+    let y = librosa.Array.from_vec([0.1, -0.1, 0.1, 100.0, -0.1, 0.1, -0.1, 100.0])
+    let o = librosa.feature.ZeroCrossingRateOptions {
+        frame_length: 3, hop_length: 4, center: false, threshold: 0.5, ref_magnitude: .Max
+    }
+    assert feature_is(librosa.feature.zero_crossing_rate(y, o)?, [2.0 / 3.0, 2.0 / 3.0])
+    assert librosa.feature.zero_crossing_rate(librosa.Array.zeros([0, 100]), .{ frame_length: 10 })?.shape == [0, 1, 1]
+}
+
+test "chroma_cens quantizes the share of each note" {
+    // Frame `t` holds `t + 1` notes; the last holds all of them.
+    let c = librosa.Array.new([48, 8], Vec.from_fn(384) { i => if i % 8 == 7 || i / 8 % 12 <= i % 8 { 1.0 } else { 0.0 } })
+    let o = librosa.feature.ChromaCensOptions { bins_per_octave: .Some(12), win_len_smooth: .None, norm: .None }
+    let cens = librosa.feature.chroma_cens(.Spectrogram(c), o)?
+    let steps = [1.0f64, 1.0, 0.75, 0.75, 0.5, 0.5, 0.5, 0.25]
+    for k in 0u64..12 {
+        for t in 0u64..8 { assert (cens.at(k, t) - (if t == 7 || k <= t { steps[t] } else { 0.0 })).abs() < 1e-12 }
+    }
+    for p in [1.0f64, 2.0] {
+        let scaled = librosa.feature.chroma_cens(.Spectrogram(c), .{ norm: .Some(.P(p)), ..o.clone() })?
+        assert librosa.testkit.diff(librosa.util.normalize(cens, .{ norm: .Some(.P(p)), axis: .Some(-2) })?, scaled, 1e-12, 0.0) == ""
+    }
+    provide { std.sys.Host } {
+        let c = feature_fix("CS")?
+        let r = librosa.feature.chroma_cens(.Spectrogram(c), .{
+            bins_per_octave: .Some(12), norm: .Some(.P(1.0)), win_len_smooth: .Some(1), smoothing_window: .Blackman
+        })?
+        assert feature_diff(r, "cens_C_blackman")? == ""
+    }
+}
+
+test "tonnetz of ideal chords" {
+    // F# diminished, A augmented and A diminished seventh.
+    let chroma = librosa.Array.zeros([12, 3])
+    for (t, notes) in [(0u64, [0u64, 6, 9, 9]), (1, [1, 5, 9, 9]), (2, [0, 3, 6, 9])] {
+        for k in notes { chroma.set(k, t, 1.0) }
+    }
+    let r = librosa.feature.tonnetz(.Spectrogram(chroma))?
+    let third = 1.0 / 3.0
+    assert feature_is(r.transpose(), [
+        third, 0.0, -third, 0.0, 0.0, 0.5
+        0.0, 0.0, -1.0, 0.0, 0.0, 0.0
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.5
+    ])
+}
+
+test "the reference level moves only the first cepstral coefficient" {
+    let y = feature_chirp()?
+    let base = librosa.feature.mfcc(.Audio(y), .{ top_db: .None })?
+    let moved = librosa.feature.mfcc(.Audio(y), .{ top_db: .None, ref: .Value(100.0) })?
+    let cols = base.cols()
+    for i in 0..base.len() {
+        // A constant of 20 dB in 128 bands.
+        let want = if i < cols { base.data[i] - 20.0 * 128.0f64.sqrt() } else { base.data[i] }
+        assert (moved.data[i] - want).abs() < 1e-9
+    }
+    let contrast = librosa.feature.spectral_contrast(.Audio(y))?
+    let same = librosa.feature.spectral_contrast(.Audio(y), .{ ref: .Value(100.0) })?
+    assert librosa.testkit.diff(same, contrast, 1e-10, 1e-10) == ""
+    let flat = librosa.feature.spectral_contrast(.Audio(y), .{ top_db: .Some(0.0) })?
+    for v in flat.data { assert (v - flat.data[0]).abs() < 1e-9 }
+}
+
+test "delta of lines and stack_memory of long contexts" {
+    for width in [3u64, 9] {
+        for slope in [-2.0f64, 0.0, 0.5] {
+            let x = librosa.Array.new([2, 40], Vec.from_fn(80) { i => slope * (i % 40).to_f64() + (i / 40).to_f64() })
+            for v in librosa.feature.delta(x, .{ width })?.data { assert (v - slope).abs() < 1e-12 }
+            let second = librosa.feature.delta(x, .{ width, order: 2 })?
+            for v in second.data { assert v.abs() < 1e-12 }
+            let down = librosa.feature.delta(x.transpose(), .{ width, axis: 0 })?
+            for v in down.data { assert (v - slope).abs() < 1e-12 }
+        }
+    }
+    let x = librosa.Array.new([2, 20], feature_noise(40))
+    for delay in [1i64, 7, -1, -7] {
+        let r = librosa.feature.stack_memory(x, .{ n_steps: 300, delay })?
+        assert r.shape == [600, 20]
+        for i in 0u64..300 {
+            for t in 0u64..20 {
+                let from = t.to_i64() - i.to_i64() * delay
+                let want = if from >= 0 && from < 20 { x.at(1, from.to_u64()) } else { 0.0 }
+                assert r.at(2 * i + 1, t) == want
+            }
+        }
+    }
+}
+
+/// The root of the mean square of `basis @ s^power - want`.
+priv fn feature_residual(basis: librosa.Array, s: librosa.Array, power: f64, want: librosa.Array) -> f64 fails { librosa.Error } {
+    let d = librosa.linalg.matmul(basis, s.map({ v => v.pow(power) }))?
+    let sum = 0.0
+    for i in 0..d.len() { sum += (d.data[i] - want.data[i]).pow(2.0) }
+    (sum / d.len().to_f64()).sqrt()
+}
+
+test "inverted filter banks explain their input" {
+    let n_fft: u64 = 1024
+    let fmin = Option.Some(librosa.note_to_hz("C1")?)
+    for power in [1.0f64, 2.0] {
+        let s = librosa.Array.new([513, 4], [v * v for v in feature_noise(2052)])
+        let mel = librosa.filters.mel(22050.0, n_fft)?
+        // Energies below zero have no spectrum to explain them, and do not upset the others.
+        let rough = s.map({ v => if power == 1.0 { v - 0.02 } else { v } })
+        let m = librosa.linalg.matmul(mel, rough)?
+        let r = librosa.feature.inverse.mel_to_stft(m, .{ n_fft, power })?
+        assert r.shape == [513, 4] && r.data.all({ v => v >= 0.0 })
+        assert feature_residual(mel, r, power, m)? <= 5e-2
+        let log = librosa.filters.logfrequency(.Fft { sr: 22050.0, n_fft })?
+        let l = librosa.linalg.matmul(log, s)?
+        r = librosa.feature.inverse.logfrequency_to_stft(l, .{ n_fft, power })?
+        assert r.shape == [513, 4] && r.data.all({ v => v >= 0.0 })
+        assert feature_residual(log, r, power, l)? <= 5e-2
+        let pitch = librosa.filters.pitch_filterbank(.Fft { sr: 22050.0, n_fft }, .{ n_pitches: 84, fmin })?
+        let p = librosa.linalg.matmul(pitch, s)?
+        r = librosa.feature.inverse.pitch_to_stft(p, .{ n_fft, power, fmin })?
+        assert r.shape == [513, 4] && r.data.all({ v => v >= 0.0 })
+        assert feature_residual(pitch, r, power, p)? <= 5e-2
+    }
+}
+
+test "features refuse sizes beyond memory and tunings beyond range" {
+    let (s, few) = (librosa.Array.filled([33, 4], 1.0), librosa.Array.filled([8, 3], 1.0))
+    let huge = std.u64.MAX
+    assert is_parameter_error(try librosa.feature.melspectrogram(.Spectrogram(s), .{ n_mels: huge }))
+    assert is_parameter_error(try librosa.feature.chroma_stft(.Spectrogram(s), .{ n_chroma: huge }))
+    assert is_parameter_error(try librosa.feature.chroma_cqt(.Spectrogram(s), .{ n_chroma: huge, bins_per_octave: .None }))
+    assert is_parameter_error(try librosa.feature.chroma_vqt(.Spectrogram(s), .{ intervals: .Equal, bins_per_octave: huge }))
+    assert is_parameter_error(try librosa.feature.logfrequency_spectrogram(.Spectrogram(s), .{ n_bins: .Some(huge) }))
+    assert is_parameter_error(try librosa.feature.logfrequency_spectrogram(.Spectrogram(s), .{ bins_per_octave: huge }))
+    assert is_parameter_error(try librosa.feature.pitch_spectrogram(.Spectrogram(s), .{ n_pitches: huge }))
+    assert is_parameter_error(try librosa.feature.pitch_spectrogram(.Spectrogram(s), .{ bins_per_octave: huge }))
+    assert is_parameter_error(try librosa.feature.inverse.mel_to_stft(few, .{ n_fft: huge }))
+    assert is_parameter_error(try librosa.feature.inverse.logfrequency_to_stft(few, .{ n_fft: huge }))
+    assert is_parameter_error(try librosa.feature.inverse.pitch_to_stft(few, .{ n_fft: huge }))
+    assert is_parameter_error(try librosa.feature.inverse.pitch_to_stft(few, .{ bins_per_octave: huge }))
+    assert is_parameter_error(try librosa.feature.inverse.mfcc_to_mel(few, .{ n_mels: huge }))
+    for t in [-1e300f64, 1e300, std.f64.NAN] {
+        assert is_parameter_error(try librosa.feature.logfrequency_spectrogram(.Spectrogram(s), .{ tuning: .Some(t) }))
+    }
+}
+
+test "spectral_flatness of extreme spectra" {
+    let s = librosa.Array.new([2049, 2], [v.pow(60.0) for v in feature_noise(4098)])
+    // The second frame is not finite.
+    let broken = s.clone()
+    broken.set(7, 1, std.f64.INFINITY)
+    for amin in [1e-10f64, 1e-320] {
+        let logs: Vec<f64> = [0.0, 0.0]
+        let sums: Vec<f64> = [0.0, 0.0]
+        for i in 0..s.len() {
+            let x = std.num.max(s.data[i], amin)
+            logs[i % 2] += x.ln() / 2049.0
+            sums[i % 2] += x / 2049.0
+        }
+        let want: Vec<f64> = [logs[0].exp() / sums[0], logs[1].exp() / sums[1]]
+        assert feature_is(librosa.feature.spectral_flatness(.Spectrogram(s), .{ amin, power: 1.0 })?, want, 0.0)
+        let r = librosa.feature.spectral_flatness(.Spectrogram(broken), .{ amin, power: 1.0 })?
+        assert (r.data[0] / want[0] - 1.0).abs() < 1e-8 && r.data[1].is_nan()
+    }
+}

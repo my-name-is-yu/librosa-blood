@@ -29,6 +29,7 @@ pub fn chroma_stft(
         .Some(t) => t
         .None => spectral_tuning(r.s, o.sr, o.n_chroma)?
     }
+    spectral_size("n_chroma", o.n_chroma)?
     let basis = librosa.filters.chroma(o.sr, r.n_fft, .{
         n_chroma: o.n_chroma, tuning, ctroct: o.ctroct, octwidth: o.octwidth, base_c: o.base_c
     })?
@@ -76,6 +77,7 @@ pub fn chroma_cqt(
 ) -> librosa.Array fails { librosa.Error } {
     let o = options
     let bins_per_octave = o.bins_per_octave ?? o.n_chroma
+    spectral_size("bins_per_octave", bins_per_octave)?
     if o.n_chroma == 0 || bins_per_octave % o.n_chroma != 0 {
         fail spectral_bad("bins_per_octave=$bins_per_octave must be an integer multiple of n_chroma=${o.n_chroma}")
     }
@@ -147,7 +149,7 @@ pub fn chroma_cens(
         let sum: f64 = 0.0
         for w in win { sum += w }
         for w in mut win { w /= sum }
-        cens = librosa.signal.convolve1d(cens, win, .{ mode: .Constant })?
+        cens = librosa.signal.convolve_nd(cens, librosa.Array.new([1, n + 2], move win), .{ mode: .Constant })?
     }
     chroma_scale(cens, o.norm)?
 }
@@ -182,6 +184,7 @@ pub struct ChromaVqtOptions {
 pub fn chroma_vqt(source: librosa.SpectrogramSource, options: ChromaVqtOptions) -> librosa.Array fails { librosa.Error } {
     let o = options
     let bins_per_octave = if o.intervals is .Ratios(r) { r.len() } else { o.bins_per_octave }
+    spectral_size("bins_per_octave", bins_per_octave)?
     let v = match source {
         .Spectrogram(v) => v.to_owned()
         .Audio(y) => librosa.vqt(y, .{

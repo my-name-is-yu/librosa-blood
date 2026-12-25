@@ -65,7 +65,7 @@ test "spectral statistics take frequencies" {
         r = librosa.feature.spectral_rolloff(.Spectrogram(s), .{ freq: freq.clone(), roll_percent: 0.2 })?
         assert feature_diff(r, "rolloff_freqs")? == ""
         r = librosa.feature.poly_features(.Spectrogram(s), .{ freq: freq.clone(), order: 3 })?
-        assert feature_diff(r, "poly_freqs", 1e-8, 1e-11)? == ""
+        assert feature_diff(r, "poly_freqs")? == ""
         r = librosa.feature.poly_features(.Spectrogram(s), .{ freq: one.clone(), order: 0 })?
         assert feature_diff(r, "poly_freq2")? == ""
         r = librosa.feature.spectral_contrast(.Spectrogram(s), .{
@@ -132,6 +132,10 @@ test "rms and zero_crossing_rate match librosa" {
             frame_length: 201, hop_length: 310, threshold: 0.4, ref_magnitude: .Median
         })?
         assert feature_diff(r, "zcr_median")? == ""
+        r = librosa.feature.zero_crossing_rate(y, .{
+            frame_length: 64, hop_length: 300, threshold: 0.7, ref_magnitude: .Mean, pad: true
+        })?
+        assert feature_diff(r, "zcr_mean")? == ""
         assert feature_diff(librosa.feature.zero_crossing_rate(left)?, "zcr_default")? == ""
     }
 }

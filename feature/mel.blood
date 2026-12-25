@@ -60,6 +60,7 @@ pub fn melspectrogram(
 ) -> librosa.Array fails { librosa.Error } {
     let o = options
     let r = spectral_input(source, o.n_fft, o.hop_length, o.win_length, o.window, o.center, o.pad_mode, o.power)?
+    spectral_size("n_mels", o.n_mels)?
     let basis = librosa.filters.mel(o.sr, r.n_fft, .{
         n_mels: o.n_mels, fmin: o.fmin, fmax: o.fmax, htk: o.htk, norm: o.norm
     })?
@@ -143,6 +144,8 @@ pub fn logfrequency_spectrogram(
         .Some(t) => t
         .None => spectral_tuning(r.s, o.sr, o.bins_per_octave)?
     }
+    spectral_size("n_bins", o.n_bins ?? 0)?
+    spectral_size("bins_per_octave", o.bins_per_octave)?
     let basis = librosa.filters.logfrequency(.Fft { sr: o.sr, n_fft: r.n_fft }, .{
         n_bins: o.n_bins, bins_per_octave: o.bins_per_octave, fmin: o.fmin, tuning, window: o.filter_window, norm: o.norm
     })?
@@ -182,6 +185,8 @@ pub fn pitch_spectrogram(
         .Some(t) => t
         .None => if o.intervals is .Equal { spectral_tuning(r.s, o.sr, o.bins_per_octave)? } else { 0.0 }
     }
+    spectral_size("n_pitches", o.n_pitches)?
+    spectral_size("bins_per_octave", o.bins_per_octave)?
     let basis = librosa.filters.pitch_filterbank(.Fft { sr: o.sr, n_fft: r.n_fft }, .{
         n_pitches: o.n_pitches, fmin: o.fmin, intervals: o.intervals.clone(), bins_per_octave: o.bins_per_octave, tuning
         window: o.filter_window, norm: o.norm
