@@ -393,8 +393,13 @@ pub fn RealPlan.bins(p: RealPlan) -> u64 { p.n / 2 + 1 }
 
 /// Buffers for transforming `lanes` signals at a time.
 pub fn RealPlan.work(p: RealPlan, lanes: u64 = 1) -> Work {
-    Work.sized(std.num.max(work_points(p.plan), p.bins()), lanes)
+    Work.sized(p.room(), lanes)
 }
+/// Buffers that serve both plans.
+pub fn RealPlan.work_shared(p: RealPlan, other: RealPlan, lanes: u64 = 1) -> Work {
+    Work.sized(std.num.max(p.room(), other.room()), lanes)
+}
+priv fn RealPlan.room(p: RealPlan) -> u64 { std.num.max(work_points(p.plan), p.bins()) }
 
 /// Puts `count` frames of `x`, starting `hop` samples apart and multiplied by `window`, in the first lanes, to
 /// be transformed by `forward`. What the other lanes hold is unspecified.

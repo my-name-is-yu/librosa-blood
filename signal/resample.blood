@@ -23,24 +23,28 @@ priv fn ResamplePlans.run(p: ResamplePlans, x: [f64], mut out: [f64]) {
     let (n, num) = (p.forward.n, p.backward.n)
     let m = std.num.min(num, n)
     let gain = num.to_f64() / n.to_f64()
-    let source = p.forward.work()
-    p.forward.load_padded(mut source, x)
-    p.forward.forward(mut source)
-    let target = p.backward.work()
-    let kept = m / 2 + 1
-    let (re, im) = (source.re.view_of()[..kept], source.im.view_of()[..kept])
+    // The spectrum is cut or extended where it is.
+    let w = p.forward.work_shared(p.backward)
+    p.forward.load_padded(mut w, x)
+    p.forward.forward(mut w)
+    let (kept, bins) = (m / 2 + 1, num / 2 + 1)
+    let (re, im) = (w.re.slice_mut(0, bins), w.im.slice_mut(0, bins))
     for k in 0..kept {
-        target.re[k] = gain * re[k]
-        target.im[k] = gain * im[k]
+        re[k] *= gain
+        im[k] *= gain
+    }
+    for k in kept..bins {
+        re[k] = 0.0
+        im[k] = 0.0
     }
     if m % 2 == 0 && num != n {
         // The bin at the lower Nyquist frequency stands for a pair on the other side.
         let edge = if num < n { 2.0 } else { 0.5 }
-        target.re[m / 2] *= edge
-        target.im[m / 2] *= edge
+        re[m / 2] *= edge
+        im[m / 2] *= edge
     }
-    p.backward.inverse(mut target)
-    p.backward.unload(target, 0, mut out)
+    p.backward.inverse(mut w)
+    p.backward.unload(w, 0, mut out)
 }
 
 pub fn greatest_common_divisor(a: u64, b: u64) -> u64 {
