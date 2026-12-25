@@ -44,8 +44,8 @@ priv fn spectrum_reference(xs: [f64], ref: Reference) -> f64 fails { Error } {
     if xs.is_empty() { fail spectrum_bad("the reference level of an empty array is undefined") }
     match ref {
         .Value(v) => v
-        .Max => Array.from_slice(xs).max()
-        .Min => Array.from_slice(xs).min()
+        .Max => librosa.simd.max(xs)
+        .Min => librosa.simd.min(xs)
         .Mean => {
             let sum: f64 = 0.0
             for x in xs { sum += x }
@@ -99,7 +99,7 @@ priv fn spectrum_groups(shape: [u64], axes: ReferenceAxes) -> SpectrumGroups fai
 /// `10 * log10(max(amin, s) / max(amin, ref))` for the powers `s`, at most `top_db` below the peak.
 /// Take the squared magnitude of a complex spectrogram first.
 pub fn power_to_db(s: Array, options: PowerToDbOptions = PowerToDbOptions {}) -> Array fails { Error } {
-    spectrum_to_db(s, false, options.ref, options.amin, options.top_db, options.axes)?
+    spectrum_to_db(s, false, options.ref, options.amin, options.top_db, options.axes, [])?
 }
 
 /// `power_to_db` of the squares of the amplitudes `s`, which may be negative. `ref` is an amplitude, computed
@@ -107,21 +107,33 @@ pub fn power_to_db(s: Array, options: PowerToDbOptions = PowerToDbOptions {}) ->
 pub fn amplitude_to_db(s: Array, options: AmplitudeToDbOptions = AmplitudeToDbOptions {}) -> Array fails { Error } {
     let amin = options.amin * options.amin
     // Python only notices a non-positive `amin` after squaring it.
-    spectrum_to_db(s, true, options.ref, amin, options.top_db, options.axes)?
+    spectrum_to_db(s, true, options.ref, amin, options.top_db, options.axes, [])?
 }
 
-/// Replaces the elements of `xs` that are at least `amin`, or their squares, by `10 log10` of them, and the others by
-/// that of `amin`.
-priv fn spectrum_levels(mut xs: [f64], squared: bool, amin: f64) {
-    if squared { for v in mut xs { v *= v } }
-    for v in mut xs { v = if v < amin { amin } else { v } }
-    librosa.simd.log10(mut xs)
-    for v in mut xs { v *= 10.0 }
+/// `10 log10` of the elements of `xs`, or of their squares, that are at least `amin`, and of `amin` for the others.
+priv fn spectrum_levels(xs: [f64], squared: bool, amin: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    spectrum_scaled(xs, squared, amin, 0.0, std.f64.NEG_INFINITY, 0.0, mut out)
+    out
+}
+
+/// Appends `spectrum_levels` less `base`, lifted to at least `floor` and with `weight` added in the end, to `out`.
+priv fn spectrum_scaled(xs: [f64], squared: bool, amin: f64, base: f64, floor: f64, weight: f64, mut out: Vec<f64>) {
+    let (least, low, shift) = (std.simd.f64x4.splat(amin), std.simd.f64x4.splat(floor), std.simd.f64x4.splat(base))
+    let (ten, more) = (std.simd.f64x4.splat(10.0), std.simd.f64x4.splat(weight))
+    librosa.simd.append(mut out, xs) { x =>
+        let p = if squared { x * x } else { x }
+        let level = ten * librosa.simd.log10_x4(std.simd.f64x4.select(p < least, least, p)) - shift
+        // Written so that a NaN on either side wins.
+        std.simd.f64x4.select(level >= low, level, low + (level - level)) + more
+    }
 }
 
 /// `squared` turns the elements of `s`, and the reference computed from their magnitudes, into powers.
+/// `weights` are added to the rows of each matrix in the end, unless there are none.
 priv fn spectrum_to_db(
-    s: Array, squared: bool, ref: Reference, amin: f64, top_db: Option<f64>, axes: ReferenceAxes
+    s: Array, squared: bool, ref: Reference, amin: f64, top_db: Option<f64>, axes: ReferenceAxes,
+    weights: [f64]
 ) -> Array fails { Error } {
     if !(amin > 0.0) { fail spectrum_bad("amin must be strictly positive") }
     if top_db is .Some(t) && !(t >= 0.0) { fail spectrum_bad("top_db must be non-negative") }
@@ -139,20 +151,27 @@ priv fn spectrum_to_db(
             for g in 0..count { base.push(spectrum_reference(members[g], ref)?) }
         }
     }
-    spectrum_levels(mut base, squared, amin)
-    if runs && count == 1 {
-        return Array { shape: s.shape.clone(), data: spectrum_shifted(s.data, squared, amin, base[0], top_db) }
-    }
+    base = spectrum_levels(base, squared, amin)
     if runs {
-        let out: Vec<f64> = Vec.with_capacity(s.len())
+        // Logarithms keep the order, so the peak is known before the first one is taken.
+        let (out, cols): (Vec<f64>, u64) = (Vec.with_capacity(s.len()), s.cols())
+        let by_row = !weights.is_empty() && s.len() > 0 && groups.size % cols == 0
         for g in 0..count {
-            let from = s.data.view_of()[g * groups.size..(g + 1) * groups.size]
-            out.append_copy(spectrum_shifted(from, squared, amin, base[g], top_db))
+            let xs = s.data.view_of()[g * groups.size..(g + 1) * groups.size]
+            let floor = spectrum_floor(xs, squared, amin, base[g], top_db)
+            if !by_row {
+                spectrum_scaled(xs, squared, amin, base[g], floor, 0.0, mut out)
+                continue
+            }
+            for k in 0..groups.size / cols {
+                let weight = weights[(g * groups.size / cols + k) % weights.len()]
+                spectrum_scaled(xs[k * cols..(k + 1) * cols], squared, amin, base[g], floor, weight, mut out)
+            }
         }
+        if !by_row { spectrum_weight(mut out, cols, weights) }
         return Array { shape: s.shape.clone(), data: move out }
     }
-    let out = s.clone()
-    spectrum_levels(mut out.data, squared, amin)
+    let out = Array { shape: s.shape.clone(), data: spectrum_levels(s.data, squared, amin) }
     let peak = Vec.filled<f64>(count, 0.0 - std.f64.INFINITY)
     for i in 0..s.len() {
         let g = groups.of[i]
@@ -162,51 +181,38 @@ priv fn spectrum_to_db(
     if top_db is .Some(range) {
         for i in 0..s.len() { out.data[i] = out.data[i].maximum(peak[groups.of[i]] - range) }
     }
+    spectrum_weight(mut out.data, s.cols(), weights)
     out
 }
 
-/// The levels of `xs` less `base`, lifted to at most `top_db` below their peak.
-priv fn spectrum_shifted(xs: [f64], squared: bool, amin: f64, base: f64, top_db: Option<f64>) -> Vec<f64> {
-    let (peak, low, sum) = (std.f64.NEG_INFINITY, std.f64.INFINITY, 0.0f64)
-    let out = librosa.simd.map(xs) { mut part =>
-        spectrum_levels(mut part, squared, amin)
-        let (most, least, missing) = (std.f64.NEG_INFINITY, std.f64.INFINITY, 0u64)
-        for v in mut part {
-            let level = v - base
-            v = level
-            most = if level > most { level } else { most }
-            least = if level < least { level } else { least }
-            missing |= if level == level { 0 } else { 1 }
-        }
-        peak = if most > peak { most } else { peak }
-        low = if least < low { least } else { low }
-        if missing != 0 { sum = std.f64.NAN }
+/// What lies `top_db` below the peak of the levels of `xs` less `base`. A single NaN makes it NaN, as in NumPy.
+priv fn spectrum_floor(xs: [f64], squared: bool, amin: f64, base: f64, top_db: Option<f64>) -> f64 {
+    let .Some(range) = top_db else { return std.f64.NEG_INFINITY }
+    let top = librosa.simd.max(xs)
+    if squared { top = top.maximum(-librosa.simd.min(xs)) }
+    spectrum_levels([top], squared, amin)[0] - base - range
+}
+
+/// Adds the weight of its row to each element of `xs`, an array with `cols` columns.
+priv fn spectrum_weight(mut xs: [f64], cols: u64, weights: [f64]) {
+    if weights.is_empty() || xs.is_empty() { return }
+    for r in 0..xs.len() / cols {
+        let w = weights[r % weights.len()]
+        for i in r * cols..(r + 1) * cols { xs[i] += w }
     }
-    let .Some(range) = top_db else { return out }
-    // A single NaN makes everything NaN, as in NumPy.
-    let floor = peak - range + sum
-    if low >= floor { return out }
-    for v in mut out { v = if v > floor { v } else { floor } }
-    out
 }
 
 /// `ref * 10^(s_db / 10)`, the powers of a spectrogram in dB.
 pub fn db_to_power(s_db: Array, ref: f64 = 1.0) -> Array {
-    let data = librosa.simd.map(s_db.data) { mut part =>
-        for v in mut part { v *= 0.1 }
-        librosa.simd.pow_base(10.0, mut part)
-        for v in mut part { v = ref * v }
-    }
+    let (ten, scale, tenth) = (librosa.simd.Base.new(10.0), std.simd.f64x4.splat(ref), std.simd.f64x4.splat(0.1))
+    let data = librosa.simd.collect(s_db.data) { x => scale * ten.pow_x4(x * tenth) }
     Array { shape: s_db.shape.clone(), data: move data }
 }
 
 /// `|ref| * 10^(s_db / 20)`, the amplitudes of a spectrogram in dB.
 pub fn db_to_amplitude(s_db: Array, ref: f64 = 1.0) -> Array {
-    let data = librosa.simd.map(s_db.data) { mut part =>
-        for v in mut part { v *= 0.1 }
-        librosa.simd.pow_base(10.0, mut part)
-        for v in mut part { v = (ref * ref * v).sqrt() }
-    }
+    let (ten, scale, tenth) = (librosa.simd.Base.new(10.0), std.simd.f64x4.splat(ref * ref), std.simd.f64x4.splat(0.1))
+    let data = librosa.simd.collect(s_db.data) { x => (scale * ten.pow_x4(x * tenth)).sqrt() }
     Array { shape: s_db.shape.clone(), data: move data }
 }
 
@@ -225,13 +231,6 @@ pub fn perceptual_weighting(
         fail spectrum_bad("got ${frequencies.len()} frequencies for a spectrogram with ${s.rows()} bins")
     }
     let weights = frequency_weighting_all(frequencies, FrequencyWeightingOptions { kind: options.kind })
-    let out = power_to_db(s, options.db)?
-    let cols = s.cols()
-    if cols == 0 { return out }
-    for r in 0..out.len() / cols {
-        let w = weights[r % weights.len()]
-        let row = out.data.slice_mut(r * cols, (r + 1) * cols)
-        for v in mut row { v += w }
-    }
-    out
+    let db = options.db
+    spectrum_to_db(s, false, db.ref, db.amin, db.top_db, db.axes, weights)?
 }

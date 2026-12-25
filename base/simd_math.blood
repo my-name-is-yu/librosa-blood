@@ -40,31 +40,52 @@ pub fn map(xs: [f64], f: (mut [f64]) -> () from { f }) -> Vec<f64> {
     out
 }
 
-/// `e^x`.
-pub fn exp(mut xs: [f64]) {
-    lanes(mut xs) { x =>
-        if within(abs4(x), 0.0, 708.0) { exp_pair(x, splat(0.0)) } else { by_lane(x, { v => v.exp() }) }
+/// `f` of `xs`, four elements at a time and in one pass, which for large arrays is faster than several. The last group is
+/// filled up with ones.
+@inline(always)
+pub fn collect(xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    append(mut out, xs) { x => f(x) }
+    out
+}
+
+/// Appends `f` of `xs` to `out`, like `collect`.
+@inline(always)
+pub fn append(mut out: Vec<f64>, xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) {
+    let (n, at) = (xs.len(), out.len())
+    out.reserve(n)
+    let i: u64 = 0
+    while i < n {
+        let full = n - i >= 4
+        let y = f(if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) }).to_array()
+        if full { out.items.copy_from_slice(at + i, y, 0, 4) } else { out.items.copy_from_slice(at + i, y, 0, n - i) }
+        i += 4
     }
 }
 
-/// `e^x - 1`, accurate near zero.
-pub fn expm1(mut xs: [f64]) {
-    lanes(mut xs) { x =>
-        if within(abs4(x), 1e-15, 708.0) && within(x, -36.0, 708.0) { expm1_lanes(x) } else { by_lane(x, { v => v.expm1() }) }
+/// Replaces `xs` by `f` of it, four elements at a time. The last group is filled up with ones.
+@inline(always)
+pub fn each(mut xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) {
+    let n = xs.len()
+    let i: u64 = 0
+    while i < n {
+        let full = n - i >= 4
+        let y = f(if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) })
+        if full { std.simd.f64x4.store_slice(y, mut xs, i) } else { store_rest(y, mut xs, i) }
+        i += 4
     }
 }
+
+/// `e^x`.
+pub fn exp(mut xs: [f64]) { each(mut xs) { x => exp_x4(x) } }
+
+/// `e^x - 1`, accurate near zero.
+pub fn expm1(mut xs: [f64]) { each(mut xs) { x => expm1_x4(x) } }
 
 /// `base^x` for a constant `base`.
 pub fn pow_base(base: f64, mut xs: [f64]) {
-    if !(base > 1e-300 && base < std.f64.INFINITY && base != 1.0) {
-        for v in mut xs { v = base.pow(v) }
-        return
-    }
-    let (hi, lo) = ln_pair(splat(base))
-    lanes(mut xs) { x =>
-        let p = x * hi
-        if within(abs4(p), 0.0, 708.0) { exp_pair(p, fma(x, hi, -p) + x * lo) } else { by_lane(x, { v => base.pow(v) }) }
-    }
+    let b = Base.new(base)
+    each(mut xs) { x => b.pow_x4(x) }
 }
 
 /// `x^y` for a constant exponent `y`.
@@ -74,83 +95,166 @@ pub fn pow(mut xs: [f64], y: f64) {
         for v in mut xs { v *= v }
         return
     }
-    if !(y.abs() < 1e18) || y == 0.0 {
-        for v in mut xs { v = v.pow(y) }
-        return
-    }
-    if y == 0.5 {
-        lanes(mut xs) { x =>
-            if within(x, std.f64.MIN_POSITIVE, std.f64.MAX) { x.sqrt() } else { by_lane(x, { v => v.pow(0.5) }) }
-        }
-        return
-    }
-    let power = splat(y)
-    lanes(mut xs) { x =>
-        if !within(x, std.f64.MIN_POSITIVE, std.f64.MAX) { by_lane(x, { v => v.pow(y) }) } else {
-            let (hi, lo) = ln_pair(x)
-            let p = power * hi
-            if within(abs4(p), 0.0, 708.0) { exp_pair(p, fma(power, hi, -p) + power * lo) } else { by_lane(x, { v => v.pow(y) }) }
-        }
+    if y == 0.5 { each(mut xs) { x => if ordinary(x) { x.sqrt() } else { by_lane(x, { v => v.pow(0.5) }) } } } else {
+        each(mut xs) { x => pow_x4(x, y) }
     }
 }
 
 /// The natural logarithm.
-pub fn ln(mut xs: [f64]) {
-    lanes(mut xs) { x =>
-        if !within(x, std.f64.MIN_POSITIVE, std.f64.MAX) { by_lane(x, { v => v.ln() }) } else {
-            let (k, f) = split(x)
-            let half = splat(0.5) * f * f
-            let tail = ln_tail(f, half)
-            fma(k, splat(LN2_HI), f - (half - fma(k, splat(LN2_LO), tail)))
-        }
-    }
-}
+pub fn ln(mut xs: [f64]) { each(mut xs) { x => ln_x4(x) } }
 
 /// The logarithm to base 2, exact for powers of 2.
-pub fn log2(mut xs: [f64]) {
-    lanes(mut xs) { x =>
-        if !within(x, std.f64.MIN_POSITIVE, std.f64.MAX) { by_lane(x, { v => v.log2() }) } else {
-            let (k, hi, lo) = ln_parts(x)
-            let c = splat(LOG2_E)
-            let big = hi * c
-            let small = fma(hi, c, -big) + fma(lo, c, hi * splat(LOG2_E_REST))
-            let w = k + big
-            w + (((k - w) + big) + small)
-        }
-    }
-}
+pub fn log2(mut xs: [f64]) { each(mut xs) { x => log2_x4(x) } }
 
 /// The logarithm to base 10, exact for powers of 10.
-pub fn log10(mut xs: [f64]) {
-    lanes(mut xs) { x =>
-        if !within(x, std.f64.MIN_POSITIVE, std.f64.MAX) { by_lane(x, { v => v.log10() }) } else {
-            let (k, hi, lo) = ln_parts(x)
-            let c = splat(LOG10_E)
-            let big = hi * c
-            let small = fma(hi, c, -big) + fma(lo, c, fma(hi, splat(LOG10_E_REST), k * splat(LOG10_2_LO)))
-            // This product is exact.
-            let y = k * splat(LOG10_2_HI)
-            let w = y + big
-            w + (((y - w) + big) + small)
-        }
-    }
-}
+pub fn log10(mut xs: [f64]) { each(mut xs) { x => log10_x4(x) } }
 
 /// `ln(1 + x)`, accurate near zero.
-pub fn log1p(mut xs: [f64]) {
-    lanes(mut xs) { x =>
-        if within(x, -0.9, 1e15) { log1p_lanes(x) } else { by_lane(x, { v => v.log1p() }) }
-    }
-}
+pub fn log1p(mut xs: [f64]) { each(mut xs) { x => log1p_x4(x) } }
 
 /// The sine of angles in radians.
 pub fn sin(mut xs: [f64]) {
-    lanes(mut xs) { x => if within(abs4(x), 0.0, NEAR) { sin_cos_lanes(x).0 } else { by_lane(x, { v => v.sin() }) } }
+    each(mut xs) { x => if within(abs_x4(x), 0.0, NEAR) { sin_cos_lanes(x).0 } else { by_lane(x, { v => v.sin() }) } }
 }
 
 /// The cosine of angles in radians.
-pub fn cos(mut xs: [f64]) {
-    lanes(mut xs) { x => if within(abs4(x), 0.0, NEAR) { sin_cos_lanes(x).1 } else { by_lane(x, { v => v.cos() }) } }
+pub fn cos(mut xs: [f64]) { each(mut xs) { x => cos_x4(x) } }
+
+@inline(always)
+pub fn exp_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if within(abs_x4(x), 0.0, 708.0) { exp_pair(x, splat(0.0)) } else { by_lane(x, { v => v.exp() }) }
+}
+
+@inline(always)
+pub fn expm1_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if within(abs_x4(x), 1e-15, 708.0) && within(x, -36.0, 708.0) { expm1_lanes(x) } else { by_lane(x, { v => v.expm1() }) }
+}
+
+@inline(always)
+pub fn ln_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if !ordinary(x) { return by_lane(x, { v => v.ln() }) }
+    let (k, f) = split(x)
+    let half = splat(0.5) * f * f
+    let tail = ln_tail(f, half)
+    fma(k, splat(LN2_HI), f - (half - fma(k, splat(LN2_LO), tail)))
+}
+
+@inline(always)
+pub fn log2_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if !ordinary(x) { return by_lane(x, { v => v.log2() }) }
+    let (k, hi, lo) = ln_parts(x)
+    let c = splat(LOG2_E)
+    let big = hi * c
+    let small = fma(hi, c, -big) + fma(lo, c, hi * splat(LOG2_E_REST))
+    let w = k + big
+    w + (((k - w) + big) + small)
+}
+
+@inline(always)
+pub fn log10_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if !ordinary(x) { return by_lane(x, { v => v.log10() }) }
+    let (k, hi, lo) = ln_parts(x)
+    let c = splat(LOG10_E)
+    let big = hi * c
+    let small = fma(hi, c, -big) + fma(lo, c, fma(hi, splat(LOG10_E_REST), k * splat(LOG10_2_LO)))
+    // This product is exact.
+    let y = k * splat(LOG10_2_HI)
+    let w = y + big
+    w + (((y - w) + big) + small)
+}
+
+@inline(always)
+pub fn log1p_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if within(x, -0.9, 1e15) { log1p_lanes(x) } else { by_lane(x, { v => v.log1p() }) }
+}
+
+@inline(always)
+pub fn cos_x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    if within(abs_x4(x), 0.0, NEAR) { sin_cos_lanes(x).1 } else { by_lane(x, { v => v.cos() }) }
+}
+
+/// `x^y`.
+@inline(always)
+pub fn pow_x4(x: simd<f64, 4>, y: f64) -> simd<f64, 4> {
+    if ordinary(x) {
+        let (hi, lo) = ln_pair(x)
+        let power = splat(y)
+        let p = power * hi
+        // An infinite product leaves this range too.
+        if within(abs_x4(p), 0.0, 708.0) { return exp_pair(p, fma(power, hi, -p) + power * lo) }
+    }
+    by_lane(x, { v => v.pow(y) })
+}
+
+/// A constant that is raised to many powers.
+@derive(Copy)
+pub struct Base {
+    priv base: f64
+    /// Its natural logarithm is `hi + lo`; NaN sends every power to the scalar function.
+    priv hi: f64
+    priv lo: f64
+}
+
+pub fn Base.new(base: f64) -> Base {
+    if !(base > 1e-300 && base < std.f64.INFINITY && base != 1.0) { return Base { base, hi: std.f64.NAN, lo: 0.0 } }
+    let (hi, lo) = ln_pair(splat(base))
+    Base { base, hi: hi.lane(0), lo: lo.lane(0) }
+}
+
+/// `b^x`.
+@inline(always)
+pub fn Base.pow_x4(b: Base, x: simd<f64, 4>) -> simd<f64, 4> {
+    let hi = splat(b.hi)
+    let p = x * hi
+    if within(abs_x4(p), 0.0, 708.0) { return exp_pair(p, fma(x, hi, -p) + x * splat(b.lo)) }
+    by_lane(x, { v => b.base.pow(v) })
+}
+
+/// The magnitude of each lane.
+@inline(always)
+pub fn abs_x4(x: simd<f64, 4>) -> simd<f64, 4> { by_lane(x, { v => v.abs() }) }
+
+/// `x` with the signs of `y`.
+@inline(always)
+pub fn copysign_x4(x: simd<f64, 4>, y: simd<f64, 4>) -> simd<f64, 4> { with_signs(abs_x4(x), y) }
+
+/// The largest element: NaN if there is a NaN, and minus infinity if there is nothing.
+pub fn max(xs: [f64]) -> f64 {
+    let (top, more, odd) = (splat(std.f64.NEG_INFINITY), splat(std.f64.NEG_INFINITY), splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let (a, b) = (std.simd.f64x4.load_slice(xs, i), std.simd.f64x4.load_slice(xs, i + 4))
+        top = pick(a > top, a, top)
+        more = pick(b > more, b, more)
+        // 0 until there is a NaN.
+        odd = odd + pick(a == a, splat(0.0), a) + pick(b == b, splat(0.0), b)
+        i += 8
+    }
+    let m = std.f64.maximum(top.reduce_max(), more.reduce_max()) + odd.reduce_add()
+    while i < xs.len() {
+        m = m.maximum(xs[i])
+        i += 1
+    }
+    m
+}
+
+/// The smallest element: NaN if there is a NaN, and infinity if there is nothing.
+pub fn min(xs: [f64]) -> f64 {
+    let (low, more, odd) = (splat(std.f64.INFINITY), splat(std.f64.INFINITY), splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let (a, b) = (std.simd.f64x4.load_slice(xs, i), std.simd.f64x4.load_slice(xs, i + 4))
+        low = pick(a < low, a, low)
+        more = pick(b < more, b, more)
+        odd = odd + pick(a == a, splat(0.0), a) + pick(b == b, splat(0.0), b)
+        i += 8
+    }
+    let m = std.f64.minimum(low.reduce_min(), more.reduce_min()) + odd.reduce_add()
+    while i < xs.len() {
+        m = m.minimum(xs[i])
+        i += 1
+    }
+    m
 }
 
 /// `mag * exp(i * angle)` for each angle in radians and its magnitude.
@@ -160,7 +264,7 @@ pub fn polar(mag: [f64], angle: [f64], mut out: [librosa.Complex]) {
     let i: u64 = 0
     while i + 4 <= n {
         let x = std.simd.f64x4.load_slice(angle, i)
-        if within(abs4(x), 0.0, NEAR) {
+        if within(abs_x4(x), 0.0, NEAR) {
             let m = std.simd.f64x4.load_slice(mag, i)
             let (s, c) = sin_cos_lanes(x)
             let (re, im) = ((m * c).to_array(), (m * s).to_array())
@@ -211,7 +315,7 @@ pub fn angle(z: [librosa.Complex], mut out: [f64]) {
         let (a, b, c, d) = (z[i], z[i + 1], z[i + 2], z[i + 3])
         let x = std.simd.f64x4.from_array([a.re, b.re, c.re, d.re])
         let y = std.simd.f64x4.from_array([a.im, b.im, c.im, d.im])
-        let (ax, ay) = (abs4(x), abs4(y))
+        let (ax, ay) = (abs_x4(x), abs_x4(y))
         let steep = ay > ax
         let (big, small) = (pick(steep, ay, ax), pick(steep, ax, ay))
         if within(big, 1e-280, 1e280) {
@@ -258,19 +362,6 @@ priv const HALF_PI_REST: f64 = 6.123233995736766e-17
 /// Below this magnitude the reduction of angles is exact enough.
 priv const NEAR: f64 = 6.7e7
 
-/// Calls `f` on groups of four elements and stores the results in their place. The last group is filled up with ones.
-@inline(always)
-priv fn lanes(mut xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from {}) {
-    let n = xs.len()
-    let i: u64 = 0
-    while i < n {
-        let full = n - i >= 4
-        let y = f(if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) })
-        if full { std.simd.f64x4.store_slice(y, mut xs, i) } else { store_rest(y, mut xs, i) }
-        i += 4
-    }
-}
-
 @cold
 priv fn load_rest(xs: [f64], from: u64) -> simd<f64, 4> {
     let v = [1.0f64; 4]
@@ -301,12 +392,13 @@ priv fn fma(a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>) -> simd<f64, 4> {
 @inline(always)
 priv fn pick(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
 
-@inline(always)
-priv fn abs4(x: simd<f64, 4>) -> simd<f64, 4> { by_lane(x, { v => v.abs() }) }
-
 /// Whether every lane lies between `low` and `high`, which NaN does not.
 @inline(always)
 priv fn within(x: simd<f64, 4>, low: f64, high: f64) -> bool { ((x >= splat(low)) & (x <= splat(high))).all() }
+
+/// Whether every lane is a normal positive number.
+@inline(always)
+priv fn ordinary(x: simd<f64, 4>) -> bool { within(x, std.f64.MIN_POSITIVE, std.f64.MAX) }
 
 /// `a * x + b`.
 @inline(always)

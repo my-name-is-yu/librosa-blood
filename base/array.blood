@@ -116,16 +116,8 @@ pub fn Array.transpose(a: Array) -> Array {
 pub fn Array.map(a: Array, f: f64 -> f64 from { f }) -> Array {
     Array { shape: a.shape.clone(), data: [f(x) for x in a.data] }
 }
-pub fn Array.max(a: Array) -> f64 {
-    let m = 0.0 - std.f64.INFINITY
-    for x in a.data { if x > m || x.is_nan() { m = x } }
-    m
-}
-pub fn Array.min(a: Array) -> f64 {
-    let m = std.f64.INFINITY
-    for x in a.data { if x < m || x.is_nan() { m = x } }
-    m
-}
+pub fn Array.max(a: Array) -> f64 { librosa.simd.max(a.data) }
+pub fn Array.min(a: Array) -> f64 { librosa.simd.min(a.data) }
 
 /// A dense row-major array of complex numbers.
 @derive(Eq)

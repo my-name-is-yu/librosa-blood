@@ -153,3 +153,25 @@ test "vector magnitudes, phases and polar forms match the scalar functions" {
         }
     }
 }
+
+test "vector extremes match a plain search and pass NaN on" {
+    let rng = std.rand.seeded(3)
+    for n in [0u64, 1, 2, 7, 8, 9, 16, 100, 1001] {
+        let xs = [rng.unit() - 0.5 for _ in 0..n]
+        let (low, high) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+        for x in xs {
+            low = low.minimum(x)
+            high = high.maximum(x)
+        }
+        assert librosa.simd.min(xs) == low && librosa.simd.max(xs) == high
+        for k in 0..n {
+            let kept = xs[k]
+            for v in [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN] {
+                xs[k] = v
+                assert if v.is_nan() { librosa.simd.min(xs).is_nan() && librosa.simd.max(xs).is_nan() }
+                    else if v > 0.0 { librosa.simd.max(xs) == v } else { librosa.simd.min(xs) == v }
+            }
+            xs[k] = kept
+        }
+    }
+}
