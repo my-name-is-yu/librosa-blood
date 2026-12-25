@@ -252,9 +252,11 @@ pub fn zero_crossings(y: Array, options: ZeroCrossingsOptions) -> Array fails { 
         let row = y.row(r)
         let last = 0.0
         for i in 0..n {
-            let x = row[i]
-            let s: f64 = if x >= 0.0 - threshold && x <= threshold { 0.0 } else if x > 0.0 { 1.0 } else { -1.0 }
-            if options.zero_pos && s == 0.0 { s = 1.0 }
+            let x = if row[i] >= 0.0 - threshold && row[i] <= threshold { 0.0 } else { row[i] }
+            // The sign is NaN, which differs from everything, for a NaN without `zero_pos`.
+            let s: f64 = if options.zero_pos {
+                if x.to_bits() >> 63 == 1 { -1.0 } else { 1.0 }
+            } else if x == 0.0 || x.is_nan() { x } else { (1.0f64).copysign(x) }
             if if i == 0 { options.pad } else { s != last } { out.data[r * n + i] = 1.0 }
             last = s
         }
@@ -265,6 +267,7 @@ pub fn zero_crossings(y: Array, options: ZeroCrossingsOptions) -> Array fails { 
 priv fn audio_reference(y: Array, reference: ReferenceMagnitude) -> f64 {
     if reference is .Value(v) { return v }
     let mags = [x.abs() for x in y.data]
+    for m in mags { if m.is_nan() { return m } }
     mags.sort()
     let n = mags.len()
     match reference {
@@ -325,7 +328,7 @@ pub fn envelope(y: Array, options: EnvelopeOptions) -> Array fails { Error } {
         .Percentile => std.num.min(size - 1, (size.to_f64() * options.percentile / 100.0).to_u64())
     }
     let shape = y.shape.clone()
-    shape[shape.len() - 1] = (n + hop - 1) / hop
+    shape[shape.len() - 1] = if n == 0 { 0 } else { (n - 1) / hop + 1 }
     let out: Vec<f64> = Vec.with_capacity(shape_size(shape))
     if n == 0 { return Array.new(move shape, move out) }
     let before = if options.center { (size / 2).to_i64() } else { 0 }
@@ -342,13 +345,7 @@ pub fn envelope(y: Array, options: EnvelopeOptions) -> Array fails { Error } {
         } else if rank == 0 {
             audio_sliding_max(line, size, hop, -1.0, mut out)
         } else {
-            let i: u64 = 0
-            while i < n {
-                let w = line.slice(i, i + size)
-                w.sort()
-                out.push(w[rank])
-                i += hop
-            }
+            audio_sliding_rank(line, size, hop, rank, mut out)
         }
     }
     Array.new(move shape, move out)
@@ -392,6 +389,44 @@ priv fn audio_sliding_max(line: [f64], size: u64, hop: u64, sign: f64, mut out: 
     }
 }
 
+/// Pushes the `rank`-th smallest value, counting from 0, of every `hop`-th window of `size` elements.
+priv fn audio_sliding_rank(line: [f64], size: u64, hop: u64, rank: u64, mut out: Vec<f64>) {
+    let n = line.len()
+    let order = [i for i in 0..n]
+    order.sort_by { a, b => line[a].cmp(line[b]) }
+    let place = Vec.filled<u64>(n, 0)
+    for k in 0..n { place[order[k]] = k + 1 }
+    // A Fenwick tree over the places in sorted order, counting the elements inside the window.
+    let tree = Vec.filled<u64>(n + 1, 0)
+    let top: u64 = 1
+    while top * 2 <= n { top *= 2 }
+    for j in 0..n {
+        let p = place[j]
+        while p <= n {
+            tree[p] += 1
+            p += p & (p ^ (p - 1))
+        }
+        if j + 1 < size { continue }
+        let i = j + 1 - size
+        if i % hop == 0 {
+            let (at, left, step) = (0u64, rank, top)
+            while step > 0 {
+                if at + step <= n && tree[at + step] <= left {
+                    at += step
+                    left -= tree[at]
+                }
+                step /= 2
+            }
+            out.push(line[order[at]])
+        }
+        let q = place[i]
+        while q <= n {
+            tree[q] -= 1
+            q += q & (q ^ (q - 1))
+        }
+    }
+}
+
 @derive(Copy)
 pub struct MuOptions {
     pub mu: f64 = 255.0
@@ -409,9 +444,11 @@ pub fn mu_compress(x: Array, options: MuOptions) -> Array fails { Error } {
     if !options.quantize { return y }
     // `np.digitize` over `1 + int(mu)` points evenly spaced on -1..=1.
     let points = (1.0 + mu).to_u64()
-    if points == 1 { return y.map { v => (if v > -1.0 { 1.0 } else { 0.0 }) - (points / 2).to_f64() } }
+    if points == 1 { return y.map { v => (if v > -1.0 || v.is_nan() { 1.0 } else { 0.0 }) - (points / 2).to_f64() } }
     let step = 2.0 / (points - 1).to_f64()
     y.map { v =>
+        // `np.digitize` sorts NaN after every point.
+        if v.is_nan() { return points.to_f64() - (points / 2).to_f64() }
         let k = std.f64.clamp(((v + 1.0) / step).floor() - 1.0, 0.0, points.to_f64()).to_u64()
         while k < points && (if k + 1 == points { 1.0 } else { k.to_f64() * step - 1.0 }) < v { k += 1 }
         k.to_f64() - (points / 2).to_f64()

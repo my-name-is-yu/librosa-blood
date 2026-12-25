@@ -287,6 +287,7 @@ pub fn shepard_scale(frequency: f64, options: ShepardScaleOptions) -> Array fail
         from = to
         if count == 0 { continue }
         let f = base * ratios[i]
+        if !f.is_finite() { fail .Parameter { message: "step $i of the scale has no finite frequency" } }
         while f >= options.sr / 2.0 { f /= 2.0 }
         let part = shepard_tone(f, .{ sr: options.sr, length: .Some(count), weighting: options.weighting, taper: true })?
         out.append_copy(part.data)

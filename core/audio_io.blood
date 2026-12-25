@@ -180,6 +180,12 @@ priv fn audio_io_sample(b: [u8], at: u64, coding: AudioCoding) -> f64 {
     }
 }
 
+/// A limit of `x` samples, which may lie far beyond any signal; anything negative is zero.
+priv fn audio_io_limit(x: f64) -> u64 fails { Error } {
+    if !x.is_finite() { fail .Parameter { message: "duration must be a finite number" } }
+    std.num.min(x, 1e18).to_u64()
+}
+
 /// The sample range that `offset` and `duration` seconds pick; a negative offset counts from the end.
 priv fn audio_io_range(s: AudioSource, offset: f64, duration: Option<f64>) -> (u64, u64) fails { Error } {
     let sr = s.sr.to_f64()
@@ -187,7 +193,10 @@ priv fn audio_io_range(s: AudioSource, offset: f64, duration: Option<f64>) -> (u
     if skip > s.frames { fail .Parameter { message: "offset=$offset lies outside the file" } }
     let from = if offset < 0.0 { s.frames - skip } else { skip }
     let rest = s.frames - from
-    if duration is .Some(d) && d * sr > -1.0 { return (from, std.num.min(rest, audio_count(d * sr)?)) }
+    if duration is .Some(d) {
+        let count = audio_io_limit(d * sr)?
+        if d * sr > -1.0 { return (from, std.num.min(rest, count)) }
+    }
     (from, rest)
 }
 
@@ -231,12 +240,27 @@ priv fn audio_io_load(s: AudioSource, options: LoadOptions) -> (Array, f64) need
 
 /// The length in seconds of the file at `path`: Python's `get_duration(path=path)`.
 pub fn get_duration_file(path: str) -> f64 needs { std.sys.Fs } fails { Error } {
-    let s = audio_io_open(.File(path.clone()))?
-    s.frames.to_f64() / s.sr.to_f64()
+    let (sr, frames) = audio_io_info(path)?
+    frames.to_f64() / sr.to_f64()
 }
 
 /// The sampling rate of the file at `path`.
-pub fn get_samplerate(path: str) -> f64 needs { std.sys.Fs } fails { Error } { audio_io_open(.File(path.clone()))?.sr.to_f64() }
+pub fn get_samplerate(path: str) -> f64 needs { std.sys.Fs } fails { Error } { audio_io_info(path)?.0.to_f64() }
+
+/// The sampling rate and length in samples, from the header alone where it has both.
+priv fn audio_io_info(path: str) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    let file = AudioBytes.File { path: path.clone() }
+    // A FLAC file starts with its marker and a 38-byte STREAMINFO block.
+    let head = audio_io_fetch(file, 0, 42)?
+    if head.len() == 42 && audio_io_starts(head, 0, "fLaC") && head[4] & 0x7f == 0 {
+        let d = flac.Decoder.from_streaminfo(head.view_of()[8..42]) catch { e => fail audio_io_bad("FLAC: $e") }
+        let info = d.info()
+        // Zero stands for an unknown length.
+        if info.samples_per_channel > 0 { return (info.format.sample_rate.to_u64(), info.samples_per_channel) }
+    }
+    let s = audio_io_open(move file)?
+    (s.sr, s.frames)
+}
 
 @derive(Copy, Eq, Show)
 pub enum WavFormat { Pcm8, Pcm16, Pcm24, Pcm32, Float32, Float64 }

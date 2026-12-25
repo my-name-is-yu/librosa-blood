@@ -65,7 +65,7 @@ pub fn StreamBuffer.new(orig_sr: f64, channels: u64, options: StreamOptions) -> 
     let remaining: Option<u64> = .None
     if options.duration is .Some(d) {
         if !(d >= 0.0) { fail .Parameter { message: "duration=$d must be non-negative" } }
-        remaining = .Some(audio_count(d * orig_sr)?)
+        remaining = .Some(audio_io_limit(d * orig_sr)?)
     }
     if options.res_type is .Fft | .Polyphase | .Linear | .ZeroOrderHold {
         fail .Parameter { message: "${options.res_type} is not a soxr mode; streaming needs one" }
@@ -75,7 +75,7 @@ pub fn StreamBuffer.new(orig_sr: f64, channels: u64, options: StreamOptions) -> 
     let width = if options.mono { 1 } else { channels }
     let warm = if options.warm_up && options.frame_length > options.hop_length { options.frame_length - options.hop_length } else { 0 }
     let kernel: Option<ResampleKernel> = .None
-    if sr != orig_sr { kernel = .Some(resample_soxr_kernel(options.res_type, orig_sr, sr)) }
+    if sr != orig_sr { kernel = .Some(resample_soxr_kernel(options.res_type, orig_sr, sr)?) }
     StreamBuffer {
         channels
         width
@@ -124,7 +124,7 @@ pub fn StreamBuffer.push(mut b: StreamBuffer, chunk: Array) -> Vec<Array> fails 
     b.to_skip -= from
     let to = chunk.cols()
     if b.remaining is .Some(n) {
-        to = std.num.min(to, from + n)
+        to = from + std.num.min(to - from, n)
         b.remaining = .Some(n - (to - from))
     }
     if from == to { return [] }
@@ -139,15 +139,19 @@ pub fn StreamBuffer.push(mut b: StreamBuffer, chunk: Array) -> Vec<Array> fails 
     streaming_resample(mut b, false)
     let blocks: Vec<Array> = []
     while b.next + b.block_size <= b.out_start + b.out[0].len() { blocks.push(streaming_take(mut b)) }
+    streaming_forget(mut b)
     blocks
 }
 
 /// Ends the signal and returns the blocks that remain, of which the last ones may be short.
+/// When `hop_length` exceeds `frame_length` and the signal is resampled, Python can lose its place here
+/// and add blocks that start between two hops; this port does not.
 pub fn StreamBuffer.flush(mut b: StreamBuffer) -> Vec<Array> {
     if !b.has_input { return [] }
     streaming_resample(mut b, true)
     let blocks: Vec<Array> = []
     while b.next < b.out_start + b.out[0].len() { blocks.push(streaming_take(mut b)) }
+    streaming_forget(mut b)
     b.has_input = false
     blocks
 }
@@ -170,7 +174,7 @@ priv fn streaming_resample(mut b: StreamBuffer, last: bool) {
     }
 }
 
-/// Cuts the next block and forgets the output no later block needs.
+/// Cuts the next block.
 priv fn streaming_take(mut b: StreamBuffer) -> Array {
     let from = b.next - b.out_start
     let have = std.num.min(b.block_size, b.out[0].len() - from)
@@ -181,10 +185,15 @@ priv fn streaming_take(mut b: StreamBuffer) -> Array {
         for i in 0..size { data.push(if i < have { b.out[c][from + i] } else { fill }) }
     }
     b.next += b.block_hop
+    Array.new(if b.width == 1 { [size] } else { [b.width, size] }, move data)
+}
+
+/// Drops the output no later block needs.
+priv fn streaming_forget(mut b: StreamBuffer) {
     let drop = std.num.min(b.next - b.out_start, b.out[0].len())
+    if drop == 0 { return }
     for c in 0..b.width { b.out[c].drop_front(drop) }
     b.out_start += drop
-    Array.new(if b.width == 1 { [size] } else { [b.width, size] }, move data)
 }
 
 /// The blocks of a sound file, read as they are asked for.

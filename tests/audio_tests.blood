@@ -102,6 +102,14 @@ test "resample edge cases and errors" {
     }
     assert librosa.resample(one, .{ orig_sr: 2.0, target_sr: 5.0, res_type: .Linear })?.data == [2.0, 2.0, 2.0]
     assert (try librosa.resample(y, .{ orig_sr: 1.5, target_sr: 2.0, res_type: .Polyphase })) is .Err(.Parameter { .. })
+    for t in [librosa.ResampleType.Linear, .ZeroOrderHold] {
+        // libsamplerate refuses larger ratios.
+        assert librosa.resample(y, .{ orig_sr: 1.0, target_sr: 256.0, res_type: t })?.len() == 12800
+        assert (try librosa.resample(y, .{ orig_sr: 1.0, target_sr: 257.0, res_type: t })) is .Err(.Parameter { .. })
+        assert (try librosa.resample(y, .{ orig_sr: 257.0, target_sr: 1.0, res_type: t })) is .Err(.Parameter { .. })
+    }
+    assert (try librosa.resample(y, .{ orig_sr: 1e9, target_sr: 0.1 })) is .Err(.Unsupported { .. })
+    assert (try librosa.resample(y, .{ orig_sr: 1e14, target_sr: 3.0, res_type: .Polyphase })) is .Err(.Unsupported { .. })
     assert (try librosa.resample(y, .{ orig_sr: 0.0, target_sr: 2.0 })) is .Err(.Parameter { .. })
     assert (try librosa.resample(y, .{ orig_sr: 1.0, target_sr: std.f64.NAN })) is .Err(.Parameter { .. })
     assert (try librosa.resample(librosa.Array.from_vec([std.f64.NAN]), .{ orig_sr: 1.0, target_sr: 2.0 })) is .Err(.Parameter { .. })
@@ -120,6 +128,7 @@ test "load reads every sample format" {
             let (y, sr) = librosa.load("fixtures/audio/$name.flac", NATIVE)?
             assert check(y, "flac_$name", 0.0)? == ""
             assert sr == 44100.0 && librosa.get_samplerate("fixtures/audio/$name.flac")? == sr
+            assert librosa.get_duration_file("fixtures/audio/$name.flac")? == 300.0 / 44100.0
         }
         let (mono, sr) = librosa.load("fixtures/audio/mono.wav", .{})?
         assert check(mono, "wav_mono", 0.0)? == "" && sr == 22050.0
@@ -141,6 +150,10 @@ test "load selects, mixes and resamples" {
         assert librosa.load_bytes(move file, .{})?.0 == y
         assert librosa.load(path, .{ sr: .None, duration: .Some(0.0) })?.0.len() == 0
         assert librosa.load(path, .{ sr: .None, duration: .Some(9.0) })?.0.len() == 2000
+        assert librosa.load(path, .{ sr: .None, duration: .Some(1e12) })?.0.len() == 2000
+        assert librosa.load(path, .{ sr: .None, duration: .Some(-1.0) })?.0.len() == 2000
+        assert librosa.load(path, .{ sr: .None, offset: -1e-9 })?.0.len() == 0
+        for d in [std.f64.NAN, std.f64.INFINITY] { assert (try librosa.load(path, .{ duration: .Some(d) })) is .Err(.Parameter { .. }) }
         assert (try librosa.load(path, .{ offset: 1.0 })) is .Err(.Parameter { .. })
         assert (try librosa.load(path, .{ offset: -1.0 })) is .Err(.Parameter { .. })
 
@@ -213,6 +226,7 @@ test "stream yields Python's blocks" {
         assert check_stream(.{ block_length: 3, frame_length: 512, hop_length: 128, sr: .None }, "plain")? == ""
         assert check_stream(.{ block_length: 2, frame_length: 200, hop_length: 50, sr: .None, mono: false, offset: 0.01, duration: .Some(0.02), fill_value: .Some(0.25) }, "stereo")? == ""
         assert check_stream(.{ block_length: 1, frame_length: 50, hop_length: 400, sr: .None }, "sparse")? == ""
+        assert check_stream(.{ block_length: 1, frame_length: 50, hop_length: 400, sr: .None, duration: .Some(1e12) }, "sparse")? == ""
         assert check_stream(.{ block_length: 2, frame_length: 128, hop_length: 64, sr: .None, offset: -0.01, warm_up: true }, "tail")? == ""
         // The soxr filter differs in hq mode; soxr computes both modes in float32.
         assert check_stream(.{ block_length: 2, frame_length: 256, hop_length: 64 }, "half", 2e-6)? == ""
@@ -237,6 +251,15 @@ test "StreamBuffer does not depend on how the signal is cut" {
         assert blocks.len() == 8 && b.flush().is_empty()
         assert librosa.testkit.diff(join(blocks), whole, 0.0, 1e-14) == ""
     }
+}
+
+test "StreamBuffer takes a long chunk in linear time" {
+    let y = librosa.Array.from_vec([(i * 7919 % 10007).to_f64() for i in 0..200000])
+    let b = librosa.StreamBuffer.new(8000.0, 1, .{ block_length: 1, frame_length: 3, hop_length: 2, sr: .None })?
+    let blocks = b.push(y)?
+    assert blocks.len() == 99999
+    for k in [0u64, 1, 50000, 99998] { assert blocks[k].data == [y.data[2 * k], y.data[2 * k + 1], y.data[2 * k + 2]] }
+    assert b.flush()[0].data == y.data.view_of()[199998..]
 }
 
 test "streaming errors" {
@@ -302,6 +325,13 @@ test "zero_crossings" {
         assert check(librosa.zero_crossings(q, .{ threshold: 1.0, ref_magnitude: .Mean })?, "zc_mean")? == ""
         assert check(librosa.zero_crossings(q, .{ threshold: 1.0, ref_magnitude: .Median })?, "zc_median")? == ""
         assert check(librosa.zero_crossings(q, .{ threshold: 0.1, ref_magnitude: .Value(3.0) })?, "zc_value")? == ""
+        // NaN keeps its sign bit with `zero_pos` and otherwise differs from everything, itself included.
+        let odd = librosa.Array.from_vec([1.0, std.f64.NAN, std.f64.NAN, -1.0, -0.0, 0.0, std.f64.INFINITY])
+        assert librosa.zero_crossings(odd, .{})?.data == [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+        assert librosa.zero_crossings(odd, .{ zero_pos: false })?.data == [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0]
+        // No value is within a negative or NaN threshold, so zeros keep their sign.
+        assert librosa.zero_crossings(odd, .{ threshold: -0.1 })?.data == [1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]
+        assert librosa.zero_crossings(odd, .{ ref_magnitude: .Median })?.data == [1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]
         assert (try librosa.zero_crossings(librosa.Array.zeros([0]), .{})) is .Err(.Parameter { .. })
     }
 }
@@ -324,6 +354,15 @@ test "envelope" {
         let long = librosa.Array.new([2, 1800], [y.data[i / 1800 * 60 + i % 60] for i in 0..3600])
         assert check(librosa.envelope(long, .{})?, "env_default")? == ""
         assert check(librosa.envelope(y, .{ kind: .Percentile, frame_length: 9, hop_length: 1 })?, "env_p100")? == ""
+        let few = real("env_few_y")?
+        for i in 0..3 {
+            let size = [2u64, 9, 100][i]
+            for p in [0.0f64, 50.0, 99.9] {
+                let e = librosa.envelope(few, .{ frame_length: size, hop_length: 1, kind: .Percentile, percentile: p, mode: .Mirror })?
+                assert check(e, "env_few_${size}_${p.to_u64()}", 0.0)? == ""
+            }
+        }
+        assert librosa.envelope(y, .{ hop_length: std.u64.MAX })?.shape == [2, 1]
         assert (try librosa.envelope(y, .{ frame_length: 0 })) is .Err(.Parameter { .. })
         assert (try librosa.envelope(y, .{ hop_length: 0 })) is .Err(.Parameter { .. })
         assert (try librosa.envelope(y, .{ percentile: 101.0 })) is .Err(.Parameter { .. })
@@ -385,6 +424,7 @@ test "Shepard tones" {
     }
     assert (try librosa.shepard_tone(440.0, .{})) is .Err(.Parameter { .. })
     assert (try librosa.shepard_scale(440.0, .{ length: .Some(9), n_steps: 0 })) is .Err(.Parameter { .. })
+    assert (try librosa.shepard_scale(440.0, .{ length: .Some(9), intervals: .Ratios([1.0, std.f64.INFINITY]) })) is .Err(.Parameter { .. })
     assert (try librosa.shepard_scale(440.0, .{ length: .Some(9), intervals: .Ratios([]) })) is .Err(.Parameter { .. })
 }
 
@@ -397,6 +437,9 @@ test "mu-law" {
         assert check(librosa.mu_compress(x, .{ mu: 10.5 })?, "mu_10")? == ""
         assert check(librosa.mu_expand(librosa.mu_compress(x, .{})?, .{})?, "mu_back")? == ""
         assert check(librosa.mu_expand(x, .{ mu: 100.0, quantize: false })?, "mu_back_real")? == ""
+        let nan = librosa.Array.from_vec([std.f64.NAN])
+        assert librosa.mu_compress(nan, .{})?.data == [128.0]
+        assert librosa.mu_compress(nan, .{ mu: 0.5 })?.data == [1.0]
         let loud = librosa.Array.from_vec([1.5])
         assert (try librosa.mu_compress(loud, .{})) is .Err(.Parameter { .. })
         assert (try librosa.mu_expand(loud, .{ quantize: false })) is .Err(.Parameter { .. })

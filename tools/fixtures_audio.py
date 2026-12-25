@@ -186,3 +186,10 @@ put("mu_15", librosa.mu_compress(x, mu=15))
 put("mu_10", librosa.mu_compress(x, mu=10.5))
 put("mu_back", librosa.mu_expand(librosa.mu_compress(x)))
 put("mu_back_real", librosa.mu_expand(x, mu=100, quantize=False))
+
+# Long windows over few samples with ties
+few = np.round(rng.normal(size=(2, 1, 13)), 1)
+put("env_few_y", few)
+for size in (2, 9, 100):
+    for p in (0, 50, 99.9):
+        put(f"env_few_{size}_{int(p)}", librosa.envelope(few, frame_length=size, hop_length=1, kind="percentile", percentile=p, mode="mirror"))
