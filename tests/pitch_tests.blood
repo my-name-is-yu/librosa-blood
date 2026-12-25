@@ -1,0 +1,119 @@
+namespace librosa.tests
+
+priv fn pitch_fix(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.testkit.real("pitch/$name")?
+}
+priv fn pitch_diff(
+    got: librosa.Array, name: str, rtol: f64 = 1e-9, atol: f64 = 1e-11
+) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = librosa.testkit.diff(got, pitch_fix(name)?, rtol, atol)
+    if d.is_empty() { "" } else { "$name: $d" }
+}
+priv fn pitch_refused(e: librosa.Error) -> bool { e is .Parameter { .. } }
+
+priv fn piptrack_diff(got: librosa.Piptrack, name: str) -> str needs { std.sys.Fs } fails { librosa.Error } {
+    let d = pitch_diff(got.pitches, "pip_${name}_p")?
+    if d.is_empty() { pitch_diff(got.magnitudes, "pip_${name}_m")? } else { d }
+}
+
+test "piptrack matches librosa" {
+    provide { std.sys.Host } {
+        let y2 = pitch_fix("y2")?
+        let o = librosa.PiptrackOptions { sr: 8000.0, n_fft: .Some(128), hop_length: .Some(100) }
+        let first = librosa.Array.from_slice(y2.row(0))
+        assert piptrack_diff(librosa.piptrack(.Audio(first), .{ sr: 8000.0, n_fft: .Some(256) })?, "default")? == ""
+        assert piptrack_diff(librosa.piptrack(.Audio(y2), o)?, "stereo")? == ""
+        let left = librosa.PiptrackOptions { win_length: .Some(90), window: .Hamming, center: false, ..o.clone() }
+        assert piptrack_diff(librosa.piptrack(.Audio(y2), left)?, "left")? == ""
+        assert piptrack_diff(librosa.piptrack(.Audio(y2), .{ pad_mode: .Reflect, threshold: 0.4, ..o.clone() })?, "reflect")? == ""
+        let wide = librosa.PiptrackOptions { fmin: 0.0, fmax: 1e9, threshold: 0.0, ..o.clone() }
+        assert piptrack_diff(librosa.piptrack(.Audio(y2), wide)?, "wide")? == ""
+        assert piptrack_diff(librosa.piptrack(.Audio(y2), .{ fmin: 437.5, fmax: 1812.5, ..o.clone() })?, "narrow")? == ""
+        assert piptrack_diff(librosa.piptrack(.Audio(y2), .{ ref: .Value(-2.0), ..o.clone() })?, "value")? == ""
+        assert piptrack_diff(librosa.piptrack(.Audio(y2), .{ ref: .Mean, threshold: 1.5, ..o.clone() })?, "mean")? == ""
+        assert piptrack_diff(librosa.piptrack(.Audio(y2), .{ ref: .Median, threshold: 3.0, ..o.clone() })?, "median")? == ""
+        let custom = librosa.Reference.Custom({ xs => librosa.util.median(xs) })
+        assert piptrack_diff(librosa.piptrack(.Audio(y2), .{ ref: custom, threshold: 3.0, ..o.clone() })?, "median")? == ""
+        assert piptrack_diff(librosa.piptrack(.Audio(y2), .{ fmin: 3000.0, fmax: 3000.0, ..o.clone() })?, "none")? == ""
+    }
+}
+
+test "piptrack takes spectrograms with negative values and odd frame lengths" {
+    provide { std.sys.Host } {
+        let s = pitch_fix("s")?
+        let o = librosa.PiptrackOptions { sr: 1000.0, n_fft: .None, fmin: 60.0, fmax: 400.0 }
+        assert piptrack_diff(librosa.piptrack(.Spectrogram(s), o)?, "s")? == ""
+        assert piptrack_diff(librosa.piptrack(.Spectrogram(s), .{ n_fft: .Some(17), ..o.clone() })?, "odd")? == ""
+        // Python fails on a peak in the last bin of an odd frame length; here it has no interpolation.
+        let ramp = librosa.Array.new([3, 1], [1.0, 2.0, 4.0])
+        let p = librosa.piptrack(.Spectrogram(ramp), .{ sr: 100.0, n_fft: .Some(5), fmin: 0.0 })?
+        assert p.pitches.data == [0.0, 0.0, 40.0]
+        assert p.magnitudes.data == [0.0, 0.0, 4.0]
+        let one = librosa.piptrack(.Spectrogram(librosa.Array.new([1, 2], [1.0, 2.0])), .{ fmin: 0.0 })?
+        assert one.pitches.data == [0.0, 0.0]
+        let none = librosa.piptrack(.Spectrogram(librosa.Array.zeros([2, 5, 0])))?
+        assert none.pitches.shape == [2, 5, 0]
+        assert librosa.estimate_tuning(.Spectrogram(librosa.Array.zeros([2, 5, 0])))? == 0.0
+        let holes = librosa.Array.new([4, 1], [0.0, std.f64.NAN, 1.0, 0.0])
+        assert librosa.piptrack(.Spectrogram(holes), .{ fmin: 0.0, fmax: 1e9 })?.pitches.data == [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+test "tuning estimates match librosa" {
+    provide { std.sys.Host } {
+        let freqs = pitch_fix("freqs")?
+        let got = librosa.Array.from_vec([
+            librosa.pitch_tuning(freqs.data)?,
+            librosa.pitch_tuning(freqs.data, .{ resolution: 1e-3 })?,
+            librosa.pitch_tuning(freqs.data, .{ resolution: 0.07, bins_per_octave: 17 })?,
+            librosa.pitch_tuning(freqs.data, .{ resolution: 0.4, bins_per_octave: 36 })?,
+            librosa.pitch_tuning(freqs.data, .{ resolution: 3.0 })?,
+            librosa.pitch_tuning([0.0, -1.0])?,
+        ])
+        assert pitch_diff(got, "tuning")? == ""
+        // Every deviation here lies on the edge of a histogram bin, so rounding may move it to the next one.
+        let midi: Vec<f64> = []
+        for resolution in [1e-2f64, 1e-3] {
+            for d in [-0.5f64, -0.375, -0.25, 0.0, 0.25, 0.375] {
+                let hz = [librosa.midi_to_hz(d + i.to_f64()) for i in 0u64..128]
+                let est = librosa.pitch_tuning(hz, .{ resolution })?
+                assert (est - d).abs() <= resolution
+                midi.push(est)
+            }
+        }
+        assert pitch_diff(librosa.Array.new([2, 6], move midi), "tuning_midi", 0.0, 0.0101)? == ""
+
+        let y2 = pitch_fix("y2")?
+        let o = librosa.PiptrackOptions { sr: 8000.0 }
+        let first = librosa.Array.from_slice(y2.row(0))
+        let spec = librosa.stft(y2, .{ n_fft: 512 })?.abs()
+        let est = librosa.Array.from_vec([
+            librosa.estimate_tuning(.Audio(y2), .{ track: o.clone() })?,
+            librosa.estimate_tuning(.Audio(first), .{
+                resolution: 0.001, bins_per_octave: 24, track: .{ n_fft: .Some(512), ..o.clone() }
+            })?,
+            librosa.estimate_tuning(.Audio(y2), .{ track: .{ n_fft: .Some(256), fmax: 1000.0, hop_length: .Some(50), ..o.clone() } })?,
+            librosa.estimate_tuning(.Spectrogram(spec), .{ track: o.clone() })?,
+            librosa.estimate_tuning(.Audio(librosa.Array.zeros([4000])), .{ track: o.clone() })?,
+        ])
+        assert pitch_diff(est, "estimate")? == ""
+    }
+}
+
+test "tuning and piptrack refuse bad arguments" {
+    let nan = std.f64.NAN
+    for resolution in [0.0f64, -1.0, nan, std.f64.INFINITY, 1e-300] {
+        let r = try librosa.pitch_tuning([440.0], .{ resolution })
+        assert r is .Err(e) && pitch_refused(e)
+    }
+    assert librosa.pitch_tuning([std.f64.INFINITY, nan], .{ bins_per_octave: 0 })? == -0.5
+    let y = librosa.Array.zeros([100])
+    for sr in [0.0f64, -1.0, nan, std.f64.INFINITY] {
+        let r = try librosa.piptrack(.Audio(y), .{ sr })
+        assert r is .Err(e) && pitch_refused(e)
+    }
+    let unsized = try librosa.piptrack(.Audio(y), .{ n_fft: .None })
+    assert unsized is .Err(e) && pitch_refused(e)
+    let quiet = librosa.piptrack(.Audio(librosa.Array.zeros([4096])), .{ fmin: nan, fmax: nan })?
+    assert quiet.pitches.max() == 0.0
+}
