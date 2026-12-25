@@ -157,13 +157,15 @@ test "icqt matches librosa" {
         let top = librosa.CArray.new([1, c.cols()], c.row(0).to_vec())
         r = librosa.icqt(top, .{ length: .Some(0), ..base.clone() })?
         assert cqt_diff(r, "icqt_zero")? == ""
-        // The package has its own sinc resampler in place of soxr. They ring differently where the octaves
-        // start and stop abruptly.
+        // For factors of eight and more, the first and last results of soxr change by up to 0.09 when zeros are
+        // put around the signal. The package's resampler gives what soxr gives with the zeros.
         r = librosa.icqt(c.batch(0), .{ res_type: .SoxrHq, ..base.clone() })?
         assert cqt_diff(r, "icqt_soxr", 0.0, 0.05)? == ""
         let inner = librosa.Array.from_slice(r.data.view_of()[150..r.len() - 150])
         let want = librosa.Array.from_slice(cqt_fix("icqt_soxr")?.data.view_of()[150..r.len() - 150])
         assert librosa.testkit.diff(inner, want, 0.0, 2e-4) == ""
+        let both = librosa.icqt(c, .{ res_type: .SoxrHq, ..base.clone() })?
+        assert librosa.testkit.diff(librosa.Array.from_slice(both.row(0)), r) == ""
     }
 }
 

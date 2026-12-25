@@ -28,3 +28,15 @@ test "resampling long signals in blocks matches the plain filter" {
         }
     }
 }
+
+test "zeros around a signal do not change what it is resampled to" {
+    let rng = std.rand.seeded(2)
+    let y = Array.from_vec([rng.unit() - 0.5 for _ in 0..600])
+    let wide = Array.zeros([1200])
+    for i in 0..600u64 { wide.data[300 + i] = y.data[i] }
+    for factor in [2u64, 3, 8, 16] {
+        let options = ResampleOptions { orig_sr: 1.0, target_sr: factor.to_f64(), fix: false }
+        let (r, w) = (resample(y, options)?, resample(wide, options)?)
+        for i in 0..r.len() { assert (r.data[i] - w.data[300 * factor + i]).abs() < 1e-7 || "$factor: $i" == "" }
+    }
+}
