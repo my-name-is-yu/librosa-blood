@@ -285,16 +285,15 @@ priv fn resample_blocks(f: ResampleSinc, up: u64, down: u64, n: u64) -> Option<R
     })
 }
 
-/// Appends `count` output samples to `out`, the first of which lies `before` periods ahead of the start of `x`. Every
-/// time some are there, `used` may remove what it does not need any more from the front.
+/// Computes `count` output samples, the first of which lies `before` periods ahead of the start of `x`, and calls
+/// `take(work, from, to)` for one run of them after the other, which `ResampleBlocks.unload` gets out of `work`.
 priv fn ResampleBlocks.run(
-    p: ResampleBlocks, x: [f64], before: u64, count: u64, mut out: Vec<f64>, used: (mut Vec<f64>) -> () from { used }
+    p: ResampleBlocks, x: [f64], before: u64, count: u64, take: (librosa.fft.Work, u64, u64) -> () from { take }
 ) {
     let useful = p.periods - 2 * p.margin
     let (step_in, step_out) = (useful * p.down, useful * p.up)
     // Eight blocks at a time, whose input starts `front` samples early.
     let (front, span) = ((p.margin + before) * p.down, 7 * step_in + p.forward.n)
-    let room = Vec.filled<f64>(8 * step_out, 0.0)
     let (source, target) = (p.forward.work(4), p.backward.work(4))
     let edge: Vec<f64> = []
     let (from, to) = (0u64, 0u64)
@@ -311,14 +310,16 @@ priv fn ResampleBlocks.run(
         resample_filter(p.gains, source.re, p.forward.n, mut target.re, p.backward.n)
         resample_filter(p.gains, source.im, p.forward.n, mut target.im, p.backward.n)
         p.backward.inverse_work(mut target)
-        if to + room.len() > count { room.truncate(count - to) }
-        let have = out.len()
-        out.append_copy(room)
-        p.backward.unload_pieces(target, p.margin * p.up, step_out, mut out.slice_mut(have, have + room.len()))
-        used(mut out)
+        let end = std.num.min(to + 8 * step_out, count)
+        take(target, to, end)
         from += 8 * step_in
-        to += room.len()
+        to = end
     }
+}
+/// The most samples that `run` offers at once.
+priv fn ResampleBlocks.most(p: ResampleBlocks) -> u64 { 8 * (p.periods - 2 * p.margin) * p.up }
+priv fn ResampleBlocks.unload(p: ResampleBlocks, w: librosa.fft.Work, mut out: [f64]) {
+    p.backward.unload_pieces(w, p.margin * p.up, (p.periods - 2 * p.margin) * p.up, mut out)
 }
 
 /// Four interleaved spectra of `n` bins cut or extended to `m` bins. Bins `k` and `-k` are multiplied by `gains[k]`,
@@ -360,33 +361,43 @@ priv fn resample_fast(kind: ResampleType, from: f64, to: f64, n: u64) -> Option<
 }
 
 priv fn ResampleFast.run(p: ResampleFast, x: [f64], count: u64) -> Vec<f64> {
-    let out: Vec<f64> = Vec.with_capacity(count + 3)
     let .Some(kernel) = p.fine else {
-        p.blocks.run(x, 0, count, mut out) { _ => {} }
+        // Making room as it is needed, not all at once, finds it in the cache.
+        let (out, room): (Vec<f64>, Vec<f64>) = (Vec.with_capacity(count), Vec.filled<f64>(p.blocks.most(), 0.0))
+        p.blocks.run(x, 0, count) { w, from, to =>
+            if to - from < room.len() { room.truncate(to - from) }
+            out.append_copy(room)
+            p.blocks.unload(w, mut out.slice_mut(from, to))
+        }
         return out
     }
     let (reach, up) = (kernel.reach, p.blocks.up)
     let before = reach / up + 1
     // Outputs come four at a time.
     let last = ((count + 3).to_f64() * kernel.step).ceil().to_u64()
-    // The part of the blocks' output that is still needed. The kernel reads from `start` on for position 0.
-    let (part, start): (Vec<f64>, u64) = ([], before * up - reach)
-    let dropped: u64 = 0
-    p.blocks.run(x, before, before * up + last + reach + 2, mut part) { mut held =>
+    let out: Vec<f64> = Vec.with_capacity(count + 3)
+    // The kernel reads the blocks' output from `start` on for position 0. `held` keeps the `kept` samples from
+    // `dropped` on, those that are still needed.
+    let start = before * up - reach
+    let slack = RESAMPLE_FINE + 4 + (4.0 * kernel.step).ceil().to_u64()
+    let held = Vec.filled<f64>(slack + p.blocks.most(), 0.0)
+    let (dropped, kept) = (0u64, 0u64)
+    p.blocks.run(x, before, before * up + last + reach + 2) { w, from, to =>
+        p.blocks.unload(w, mut held.slice_mut(kept, kept + to - from))
+        kept += to - from
         while out.len() < count {
-            // Kernels for the next four outputs start here, and the last one ends `RESAMPLE_FINE` later.
+            // The kernel for the last of the next four outputs ends here.
             let ends = start + ((out.len() + 3).to_f64() * kernel.step).to_u64() + RESAMPLE_FINE
-            if ends > dropped + held.len() { break }
+            if ends > dropped + kept { break }
             // This many groups of four surely fit too.
-            let more = ((dropped + held.len() - ends).to_f64() / kernel.step / 4.0).to_u64()
+            let more = ((dropped + kept - ends).to_f64() / kernel.step / 4.0).to_u64()
             let groups = std.num.min(more + 1, (count - out.len() + 3) / 4)
-            resample_fine(kernel, held, dropped.to_f64() - start.to_f64(), groups, mut out)
+            resample_fine(kernel, held.view_of()[..kept], dropped.to_f64() - start.to_f64(), groups, mut out)
         }
         let next = start + (out.len().to_f64() * kernel.step).to_u64()
-        let done = std.num.min(next - dropped, held.len())
-        let kept = held.len() - done
+        let done = std.num.min(next - dropped, kept)
+        kept -= done
         for i in 0..kept { held[i] = held[done + i] }
-        held.truncate(kept)
         dropped += done
     }
     out.truncate(count)
