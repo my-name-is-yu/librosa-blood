@@ -342,7 +342,7 @@ test "envelope" {
         let all: Vec<f64> = []
         for kind in [librosa.EnvelopeKind.Max, .Min, .MaxAbs, .Median, .Percentile] {
             for n in [8u64, 15, 200] {
-                for mode in [librosa.EnvelopeMode.Reflect, .Constant, .Nearest, .Mirror, .Wrap] {
+                for mode in [librosa.signal.Boundary.Reflect, .Constant, .Nearest, .Mirror, .Wrap] {
                     for center in [true, false] {
                         let e = librosa.envelope(y, .{ frame_length: n, hop_length: 5, kind, mode, center, percentile: 30.0 })?
                         all.append_copy(e.data)

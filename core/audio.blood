@@ -285,27 +285,13 @@ priv fn audio_reference(y: Array, reference: ReferenceMagnitude) -> f64 {
 @derive(Copy, Eq)
 pub enum EnvelopeKind { Max, Min, MaxAbs, Median, Percentile }
 
-/// How a signal continues past its ends.
-@derive(Copy, Eq)
-pub enum EnvelopeMode {
-    /// `d c b a | a b c d | d c b a`
-    Reflect
-    /// Zeros.
-    Constant
-    /// `a a a a | a b c d | d d d d`
-    Nearest
-    /// `d c b | a b c d | c b a`
-    Mirror
-    /// `a b c d | a b c d | a b c d`
-    Wrap
-}
-
 @derive(Copy)
 pub struct EnvelopeOptions {
     pub frame_length: u64 = 2048
     pub hop_length: u64 = 512
     pub kind: EnvelopeKind = .Max
-    pub mode: EnvelopeMode = .Reflect
+    /// How the signal continues past its ends; `.Constant` is zeros.
+    pub mode: librosa.signal.Boundary = .Reflect
     /// Centre each window on its sample; otherwise the window starts there.
     pub center: bool = true
     /// Used by `.Percentile` only, in `0..=100`.
@@ -337,7 +323,7 @@ pub fn envelope(y: Array, options: EnvelopeOptions) -> Array fails { Error } {
         // Window `i` is `line[i..i + size]`.
         let line: Vec<f64> = Vec.with_capacity(n + size - 1)
         for i in 0..n + size - 1 {
-            let x = audio_extended(row, i.to_i64() - before, options.mode)
+            let x = if options.mode.index(i.to_i64() - before, n) is .Some(at) { row[at] } else { 0.0 }
             line.push(if options.kind == .MaxAbs { x.abs() } else { x })
         }
         if rank == size - 1 {
@@ -350,28 +336,6 @@ pub fn envelope(y: Array, options: EnvelopeOptions) -> Array fails { Error } {
     }
     Array.new(move shape, move out)
 }
-
-/// `x[i]` with `x` continued past its ends.
-priv fn audio_extended(x: [f64], i: i64, mode: EnvelopeMode) -> f64 {
-    let n = x.len().to_i64()
-    if i >= 0 && i < n { return x[i.to_u64()] }
-    let at: i64 = match mode {
-        .Constant => return 0.0
-        .Nearest => if i < 0 { 0 } else { n - 1 }
-        .Wrap => audio_modulo(i, n)
-        .Reflect => {
-            let k = audio_modulo(i, 2 * n)
-            if k < n { k } else { 2 * n - 1 - k }
-        }
-        .Mirror => if n == 1 { 0 } else {
-            let k = audio_modulo(i, 2 * n - 2)
-            if k < n { k } else { 2 * n - 2 - k }
-        }
-    }
-    x[at.to_u64()]
-}
-
-priv fn audio_modulo(a: i64, n: i64) -> i64 { ((a % n) + n) % n }
 
 /// Pushes the maximum of `sign * line[i..i + size]`, times `sign`, for every `hop`-th window.
 priv fn audio_sliding_max(line: [f64], size: u64, hop: u64, sign: f64, mut out: Vec<f64>) {
