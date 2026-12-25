@@ -73,6 +73,7 @@ pub fn pcen_with_state(s: Array, options: PcenOptions = PcenOptions {}) -> Pcen 
 
     let out = Array.zeros(s.shape.clone())
     let log_eps = eps.ln()
+    let outer = bias.pow(power)
     for o in 0..l.outer {
         for k in 0..l.n {
             for i in 0..l.inner {
@@ -84,11 +85,17 @@ pub fn pcen_with_state(s: Array, options: PcenOptions = PcenOptions {}) -> Pcen 
                 let v = s.data[at]
                 out.data[at] = if power == 0.0 { (v * weight).log1p() }
                     else if bias == 0.0 { (power * (v.ln() + weight.ln())).exp() }
-                    else { bias.pow(power) * (power * (v * weight / bias).log1p()).expm1() }
+                    else { outer * spectrum_compress(v * weight / bias, power) }
             }
         }
     }
     Pcen { s: move out, zf: move zf }
+}
+
+/// `(1 + x)^power - 1` without a loss of precision for small `x`.
+@inline
+priv fn spectrum_compress(x: f64, power: f64) -> f64 {
+    if power == 0.5 && x < std.f64.INFINITY { x / ((1.0 + x).sqrt() + 1.0) } else { (power * x.log1p()).expm1() }
 }
 
 /// The magnitudes that are smoothed.

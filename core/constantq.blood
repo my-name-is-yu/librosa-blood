@@ -555,10 +555,33 @@ priv fn constantq_synthesis(n: u64, o: IcqtOptions) -> ConstantqSynthesis fails 
     ConstantqSynthesis { octaves: move octaves, n_bins: n, frames, length: o.length ?? 0, res_type: o.res_type }
 }
 
+/// How many samples past each end of the signal are kept while octaves are joined. Doubling the rate of a
+/// signal needs up to 131 samples around each result.
+priv const CONSTANTQ_MARGIN: u64 = 272
+
+/// Doubles the rate of signals that have `CONSTANTQ_MARGIN` samples around `n` proper ones.
+priv fn constantq_double(y: Array, n: u64, res_type: ResampleType) -> Array fails { Error } {
+    let wide = resample(y, .{ orig_sr: 1.0, target_sr: 2.0, res_type, fix: false })?
+    let width = 2 * n + 2 * CONSTANTQ_MARGIN
+    let shape = y.shape.clone()
+    shape[y.ndim() - 1] = width
+    let out = Array.zeros(move shape)
+    let rows = if width == 0 { 0 } else { out.len() / width }
+    for r in 0..rows {
+        let (from, to) = (wide.row(r)[CONSTANTQ_MARGIN..CONSTANTQ_MARGIN + width], out.data.slice_mut(r * width, (r + 1) * width))
+        for i in 0..width { to[i] = from[i] }
+    }
+    out
+}
+
 /// Applies `s` to a transform with `s.n_bins` rows.
 priv fn constantq_synthesize(s: ConstantqSynthesis, c: CArray) -> Array fails { Error } {
     let (cols, batches, d) = (c.cols(), c.batches(), c.ndim())
     let frames = std.num.min(cols, s.frames)
+    // The windowed-sinc modes leave what lies below half the Nyquist frequency alone, so that doubling the rate of
+    // the sum of the lower octaves again and again equals upsampling each octave on its own.
+    let joined = s.res_type is .SoxrVhq | .SoxrHq | .SoxrMq | .SoxrLq
+    let margin = if joined { CONSTANTQ_MARGIN } else { 0 }
     let y = Array.from_vec([])
     for i in 0..s.octaves.len() {
         let o = s.octaves[i]
@@ -572,17 +595,35 @@ priv fn constantq_synthesize(s: ConstantqSynthesis, c: CArray) -> Array fails { 
         }
         let spectrum = o.basis.matmul(CArray.new(move shape, move data))?
         let part = istft(spectrum, .{ hop_length: .Some(o.hop), window: .Boxcar })?
-        if o.factor != 1.0 {
+        audio_validate(part)?
+        if joined {
+            if i > 0 && s.octaves[i - 1].factor != o.factor { y = constantq_double(y, part.cols() / 2, s.res_type)? }
+        } else if o.factor != 1.0 {
             part = resample(part, .{ orig_sr: 1.0, target_sr: o.factor, res_type: s.res_type, fix: false })?
         }
+        let n = part.cols()
         if i == 0 {
-            y = move part
-            continue
+            let shape = part.shape.clone()
+            shape[d - 2] = n + 2 * margin
+            y = Array.zeros(move shape)
         }
         // All octaves come out equally long.
-        for k in 0..std.num.min(y.len(), part.len()) { y.data[k] += part.data[k] }
+        let (wide, kept) = (y.cols(), std.num.min(n + 2 * margin, y.cols()) - 2 * margin)
+        for r in 0..batches {
+            let (from, to) = (part.row(r), y.data.slice_mut(r * wide + margin, r * wide + margin + kept))
+            for k in 0..kept { to[k] += from[k] }
+        }
     }
-    if s.length > 0 { librosa.util.fix_length(y, s.length)? } else { y }
+    let n = if s.length > 0 { s.length } else { y.cols() - 2 * margin }
+    let kept = std.num.min(n, y.cols() - 2 * margin)
+    let shape = y.shape.clone()
+    shape[d - 2] = n
+    let out = Array.zeros(move shape)
+    for r in 0..batches {
+        let (from, to) = (y.row(r)[margin..margin + kept], out.data.slice_mut(r * n, r * n + kept))
+        for k in 0..kept { to[k] = from[k] }
+    }
+    out
 }
 
 /// An approximation of the signal that `C` is the constant-Q transform of, of shape `(.., n_samples)`.

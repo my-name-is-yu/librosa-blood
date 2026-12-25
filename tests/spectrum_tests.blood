@@ -355,6 +355,19 @@ test "decibel conversions match librosa" {
     }
 }
 
+test "decibels equal those of the scalar logarithm" {
+    let rng = std.rand.seeded(8)
+    let xs = [10.0f64.pow(k.to_f64() - 30.0) for k in 0..60]
+    for _ in 0..3000 { xs.push((600.0 * rng.unit() - 300.0).exp()) }
+    for _ in 0..1000 { xs.push(1.0 + 1e-3 * (rng.unit() - 0.5)) }
+    let got = librosa.power_to_db(librosa.Array.from_slice(xs), .{ amin: 1e-200, top_db: .None })?
+    for i in 0..xs.len() { assert got.data[i] == 10.0 * xs[i].log10() || (got.data[i] - 10.0 * xs[i].log10()).abs() < 1e-15 * got.data[i].abs() }
+    // Infinities, NaN and subnormal thresholds take the scalar way.
+    let odd = librosa.Array.from_vec([std.f64.INFINITY, 1e-310, -1.0])
+    let r = librosa.power_to_db(odd, .{ amin: 1e-309, top_db: .None })?.data
+    assert r[0] == std.f64.INFINITY && r[1] == 10.0 * 1e-309f64.log10() && r[2] == r[1]
+}
+
 test "decibel conversions of odd inputs" {
     let one = librosa.Array.new([], [100.0])
     assert librosa.power_to_db(one)?.data[0] == 20.0
