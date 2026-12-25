@@ -69,6 +69,30 @@ blood build analyze.main -o analyze
 
 Doc comments describe smaller differences function by function.
 
+## Performance
+
+`bench/compare.py` times 101 functions against Python librosa on 30 seconds of audio at 22050 Hz, one
+thread each. This library always computes in `f64`; Python is given `float32` with `--float32`, and
+`float64` otherwise.
+
+```sh
+python bench/compare.py --float32
+python bench/compare.py stft
+```
+
+Against Python with `float32` input on an x86-64 cloud machine, with Blood 0.0.22, 97 of the 101 are
+faster by median time. The exceptions:
+
+| Function | Speed relative to `float32` Python | Reason |
+|---|---|---|
+| `abs` of a spectrogram | about 0.45x | Limited by memory traffic, and `f64` moves twice the data |
+| `decompose` with 8 components, NMF of a pitch spectrogram | about equal | Python's matrix library uses 512-bit instructions |
+| `resample` with `res_type` `fft` | level to 1.35x; 0.3x to 0.7x for many lengths | Only some pairs of lengths have a fast path |
+
+Some others, such as `power_to_db`, `resample_fractional` and `stft_400`, lead by only 10 to 30%, and
+single runs on a busy machine can go either way. The default resampler, `soxr_hq`, is faster than
+Python in all the ratios timed.
+
 ## Development
 
 ```sh
