@@ -1,0 +1,40 @@
+namespace librosa.tests
+
+pub fn bench_cqt(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.cqt(y)) is .Ok(d) { n = n.wrapping_add(d.len()) } }
+    n
+}
+pub fn bench_cqt_polyphase(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.cqt(y, .{ res_type: .Polyphase })) is .Ok(d) { n = n.wrapping_add(d.len()) } }
+    n
+}
+/// Half a second, where making the filters dominates.
+pub fn bench_cqt_short(mut b: std.perf.Bencher) -> u64 {
+    let y = librosa.Array.from_slice(bench_signal().data.view_of()[..11025])
+    let n: u64 = 0
+    while b.step() { if (try librosa.cqt(y)) is .Ok(d) { n = n.wrapping_add(d.len()) } }
+    n
+}
+pub fn bench_icqt(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    let .Ok(c) = try librosa.cqt(bench_signal()) else { return 0 }
+    while b.step() { if (try librosa.icqt(c)) is .Ok(x) { n = n.wrapping_add(x.len()) } }
+    n
+}
+pub fn bench_hybrid_cqt(mut b: std.perf.Bencher) -> u64 {
+    let y = bench_signal()
+    let n: u64 = 0
+    while b.step() { if (try librosa.hybrid_cqt(y)) is .Ok(d) { n = n.wrapping_add(d.len()) } }
+    n
+}
+pub fn bench_griffinlim_cqt_2(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 0
+    let .Ok(c) = try librosa.cqt(bench_signal()) else { return 0 }
+    let m = c.abs()
+    while b.step() { if (try librosa.griffinlim_cqt(m, .{ n_iter: 2 })) is .Ok(x) { n = n.wrapping_add(x.len()) } }
+    n
+}

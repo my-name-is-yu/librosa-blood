@@ -73,7 +73,7 @@ pub fn resample(y: Array, options: ResampleOptions) -> Array fails { Error } {
                 let count = if options.res_type == .Polyphase { fixed } else { resample_soxr_len(n, from, to) }
                 for r in 0..rows {
                     let x = y.row(r)
-                    let out = [resample_at(k, x, 0, i) for i in 0..count]
+                    let out = resample_whole(k, x, count)
                     resample_append(mut data, out, width, gain)
                 }
             }
@@ -320,6 +320,78 @@ priv fn resample_at(kernel: ResampleKernel, x: [f64], start: u64, k: u64) -> f64
     let sum = 0.0
     for j in 0..4 { sum += w[j] * resample_dot(kernel.table, (phase + j) * taps + skip, x, at, count) }
     sum
+}
+
+/// How many output samples `resample_block` makes at a time.
+priv const RESAMPLE_BLOCK: u64 = 32
+
+/// The first `count` output samples for the whole input `x`.
+priv fn resample_whole(kernel: ResampleKernel, x: [f64], count: u64) -> Vec<f64> {
+    let (reach, taps, up, down) = (kernel.reach, 2 * kernel.reach + 1, kernel.up, kernel.down)
+    if kernel.kind != .Exact || count / up < RESAMPLE_BLOCK {
+        return [resample_at(kernel, x, 0, k) for k in 0..count]
+    }
+    // Outputs `up` apart share a row of the table and read inputs `down` apart. With every `down`th input
+    // side by side, neighbours of both kinds fill vector registers.
+    let n = x.len()
+    let lane = (n + down - 1) / down
+    let split: Vec<f64> = []
+    if down > 1 {
+        split = Vec.filled<f64>(lane * down, 0.0)
+        for j in 0..down { for m in 0..(n + down - 1 - j) / down { split[j * lane + m] = x[m * down + j] } }
+    }
+    let xs = if down > 1 { split.view_of() } else { x }
+    let out = Vec.filled<f64>(count, 0.0)
+    // Period `m` holds outputs `m * up ..`, centred on inputs from `m * down` on. Those from `start` on do
+    // not reach before the first input.
+    let start = std.num.min((reach + down - 1) / down, count / up)
+    for k in 0..start * up { out[k] = resample_at(kernel, x, 0, k) }
+    let offsets: Vec<u64> = Vec.with_capacity(up * taps)
+    if start * down >= reach {
+        for p in 0..up {
+            for i in 0..taps {
+                let at = start * down - reach + p * down / up + i
+                offsets.push(at % down * lane + at / down)
+            }
+        }
+    }
+    let last = (up - 1) * down / up + reach
+    let block: [f64; 32] = [0.0; 32]
+    let m = start
+    while !offsets.is_empty() && (m + RESAMPLE_BLOCK) * up <= count && (m + RESAMPLE_BLOCK - 1) * down + last < n {
+        let to = out.slice_mut(m * up, (m + RESAMPLE_BLOCK) * up)
+        for p in 0..up {
+            let phase = p * down % up
+            let row = kernel.table.view_of()[phase * taps..(phase + 1) * taps]
+            resample_block(row, xs, offsets.view_of()[p * taps..(p + 1) * taps], m - start, mut block)
+            for i in 0..RESAMPLE_BLOCK { to[p + i * up] = block[i] }
+        }
+        m += RESAMPLE_BLOCK
+    }
+    for k in m * up..count { out[k] = resample_at(kernel, x, 0, k) }
+    out
+}
+
+/// Sums `row[i] * x[offsets[i] + shift + k]` over `i` for `RESAMPLE_BLOCK` successive `k`.
+priv fn resample_block(row: [f64], x: [f64], offsets: [u64], shift: u64, mut out: [f64; 32]) {
+    let zero = std.simd.f64x4.splat(0.0)
+    // Eight sums keep both multiply-add units busy.
+    let (a, b, c, d, e, f, g, h) = (zero, zero, zero, zero, zero, zero, zero, zero)
+    for i in 0..row.len() {
+        let w = std.simd.f64x4.splat(row[i])
+        let from = offsets[i] + shift
+        let v = x[from..from + 32]
+        a = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(v, 0), a)
+        b = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(v, 4), b)
+        c = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(v, 8), c)
+        d = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(v, 12), d)
+        e = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(v, 16), e)
+        f = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(v, 20), f)
+        g = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(v, 24), g)
+        h = std.simd.f64x4.fma(w, std.simd.f64x4.load_slice(v, 28), h)
+    }
+    let sums = [a, b, c, d, e, f, g, h]
+    for i in 0..8 { std.simd.f64x4.store_slice(sums[i], mut out, 4 * i) }
 }
 
 /// The dot product of `count` elements of `a` from `i` and of `b` from `j`.
