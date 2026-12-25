@@ -4,13 +4,13 @@ namespace librosa
 /// optional third-party libraries and are not ported.
 @derive(Copy, Eq, Show)
 pub enum ResampleType {
-    /// Windowed sinc, 168 dB stopband, passband to 91% of the lower Nyquist frequency.
+    /// Windowed sinc, 184 dB stopband, passband to 91% of the lower Nyquist frequency.
     SoxrVhq
-    /// Windowed sinc, 126 dB stopband, passband to 91%.
+    /// Windowed sinc, 125 dB stopband, passband to 91%.
     SoxrHq
-    /// Windowed sinc, 100 dB stopband, passband to 91%.
+    /// Windowed sinc, 110 dB stopband, passband to 91%.
     SoxrMq
-    /// Windowed sinc, 100 dB stopband, passband to 68%.
+    /// Windowed sinc, 115 dB stopband, passband to 68%.
     SoxrLq
     /// Four-point cubic interpolation, without an anti-aliasing filter.
     SoxrQq
@@ -40,15 +40,18 @@ pub struct ResampleOptions {
 /// The `Soxr*` modes use one linear-phase Kaiser-windowed sinc with the band edges of the soxr
 /// recipe of that name. They are not bit-identical to soxr: signals below the passband edge agree to
 /// the filter's rejection, while content in the transition band just below Nyquist is
-/// attenuated along a slightly different curve. Long signals are filtered in blocks by way of the FFT, which
-/// changes results by less than the rejection too.
+/// attenuated along a slightly different curve. `tools/resample_quality.py` compares both with exact tones. Long signals are
+/// filtered in blocks by way of the FFT, which changes results by less than the rejection too.
 pub fn resample(y: Array, options: ResampleOptions) -> Array fails { Error } {
-    audio_validate(y)?
     let (from, to) = (options.orig_sr, options.target_sr)
+    let n = y.cols()
+    let usable = from.is_finite() && to.is_finite() && from > 0.0 && to > 0.0 && from != to && y.ndim() > 0 && y.len() > 0
+    let fast = if usable { resample_fast(options.res_type, from, to, n) } else { Option<ResampleFast>.None }
+    // The fast way notices numbers that are not finite by itself, which saves a trip through memory.
+    if fast is .None { audio_validate(y)? }
     resample_check_rate("orig_sr", from)?
     resample_check_rate("target_sr", to)?
     if from == to { return y.clone() }
-    let n = y.cols()
     let ratio = to / from
     if options.res_type is .Linear | .ZeroOrderHold && (ratio < 1.0 / 256.0 || ratio > 256.0) {
         fail .Parameter { message: "the ratio $ratio of target_sr to orig_sr must be in [1/256, 256] for ${options.res_type}" }
@@ -58,7 +61,16 @@ pub fn resample(y: Array, options: ResampleOptions) -> Array fails { Error } {
     let rows = audio_rows(y)
     let width = if options.fix { fixed } else { resample_natural_len(options, n)? }
     let data: Vec<f64> = []
-    if n > 0 && rows > 0 {
+    if fast is .Some(f) {
+        let (count, finite) = (std.num.min(resample_soxr_len(n, from, to), width), true)
+        data.reserve(rows * width + 1024)
+        for r in 0..rows {
+            if !f.run(y.row(r), count, mut data) { finite = false }
+            if count < width { resample_push(mut data, Vec.filled<f64>(width - count, 0.0)) }
+        }
+        if !finite { audio_validate(y)? }
+        if gain != 1.0 { for v in mut data { v *= gain } }
+    } else if n > 0 && rows > 0 {
         match options.res_type {
             .Fft => {
                 for r in 0..rows { resample_append(mut data, librosa.signal.resample_line(y.row(r), fixed), width, gain) }
@@ -67,9 +79,7 @@ pub fn resample(y: Array, options: ResampleOptions) -> Array fails { Error } {
                 let linear = options.res_type == .Linear
                 for r in 0..rows { resample_append(mut data, resample_hold(y.row(r), ratio, fixed, linear), width, gain) }
             }
-            _ => if options.res_type != .Polyphase && resample_fast(options.res_type, from, to, n) is .Some(fast) {
-                for r in 0..rows { resample_append(mut data, fast.run(y.row(r), resample_soxr_len(n, from, to)), width, gain) }
-            } else {
+            _ => {
                 let k = if options.res_type == .Polyphase { resample_scipy_kernel(from, to)? } else { resample_soxr_kernel(options.res_type, from, to)? }
                 let count = if options.res_type == .Polyphase { fixed } else { resample_soxr_len(n, from, to) }
                 for r in 0..rows {
@@ -148,6 +158,8 @@ priv struct ResampleKernel {
     /// Output `k` reads inputs `centre - reach ..= centre + reach`.
     reach: u64
     table: Vec<f64>
+    /// The weights of cubic interpolation, if they repeat after few outputs.
+    cycle: Option<ResampleFine>
 }
 
 /// The most elements a filter table may hold, which is 3.2 GB.
@@ -180,6 +192,47 @@ priv fn resample_kaiser(x: f64, beta: f64, scale: f64) -> f64 {
     if q < 0.0 { 0.0 } else { librosa.signal.bessel_i0(beta * q.sqrt()) * scale }
 }
 
+/// A Kaiser window like `resample_kaiser`, four places at a time.
+priv struct ResampleWindow {
+    /// `beta^2 / 4`, and one over the peak.
+    square: f64
+    inv: f64
+    /// `1 / k^2` for the terms of the series of the Bessel function, `sum (beta^2 / 4)^k / k!^2`. The last comes first.
+    factors: Vec<f64>
+}
+priv fn resample_window(beta: f64) -> ResampleWindow {
+    let square = 0.25 * beta * beta
+    let (term, factors): (f64, Vec<f64>) = (1.0, [])
+    // The terms grow until `k` is half of `beta`. After that, they get small as fast as the sum could need it.
+    while term > 1e-18 || factors.len().to_f64() < beta {
+        let k = (factors.len() + 1).to_f64()
+        factors.push(1.0 / (k * k))
+        term *= square / (k * k)
+    }
+    factors.reverse()
+    ResampleWindow { square, inv: 1.0 / librosa.signal.bessel_i0(beta), factors: move factors }
+}
+priv fn ResampleWindow.at(w: ResampleWindow, x: simd<f64, 4>) -> simd<f64, 4> {
+    let (zero, one) = (std.simd.f64x4.splat(0.0), std.simd.f64x4.splat(1.0))
+    let inside = one - x * x
+    let (q, sum) = (inside * std.simd.f64x4.splat(w.square), one)
+    for f in w.factors { sum = std.simd.f64x4.fma(sum, q * std.simd.f64x4.splat(f), one) }
+    std.simd.f64x4.select(inside < zero, zero, sum * std.simd.f64x4.splat(w.inv))
+}
+/// The window at `first + step i` for `i < n`.
+priv fn resample_window_line(w: ResampleWindow, first: f64, step: f64, n: u64) -> Vec<f64> {
+    let (out, i): (Vec<f64>, u64) = (Vec.with_capacity(n + 4), 0)
+    while i < n {
+        let k = i.to_f64()
+        let places = std.simd.f64x4.from_array([k, k + 1.0, k + 2.0, k + 3.0]) * std.simd.f64x4.splat(step) + std.simd.f64x4.splat(first)
+        let y = std.simd.f64x4.to_array(w.at(places))
+        for v in y { out.push(v) }
+        i += 4
+    }
+    out.truncate(n)
+    out
+}
+
 /// A Kaiser-windowed sinc, as a function of time in input samples.
 @derive(Copy)
 priv struct ResampleSinc {
@@ -202,10 +255,13 @@ priv fn ResampleSinc.at(f: ResampleSinc, t: f64) -> f64 {
     f.cutoff * librosa.signal.sinc(f.cutoff * t) * resample_kaiser(t / f.half, f.beta, f.inv)
 }
 
-/// The filter of one of the windowed-sinc modes.
+/// Rejection in dB, and the passband edge as a fraction of the lower Nyquist frequency, of one of the windowed-sinc modes.
+priv fn resample_recipe(kind: ResampleType) -> (f64, f64) {
+    match kind { .SoxrVhq => (187.0, 0.9115), .SoxrLq => (121.0, 0.6763), .SoxrMq => (112.0, 0.9151), _ => (128.0, 0.9136) }
+}
+/// The filter of one of these modes.
 priv fn resample_soxr_design(kind: ResampleType, from: f64, to: f64) -> ResampleSinc {
-    // Rejection in dB, and the passband edge as a fraction of the lower Nyquist frequency.
-    let (rejection, edge): (f64, f64) = match kind { .SoxrVhq => (173.0, 0.9115), .SoxrLq => (100.0, 0.6763), .SoxrMq => (100.0, 0.9151), _ => (126.0, 0.9136) }
+    let (rejection, edge) = resample_recipe(kind)
     // The transition band ends at the lower Nyquist frequency.
     let nyquist = 0.5 * std.num.min(1.0, to / from)
     resample_sinc_design(rejection, nyquist * edge, nyquist)
@@ -213,15 +269,23 @@ priv fn resample_soxr_design(kind: ResampleType, from: f64, to: f64) -> Resample
 
 priv fn resample_soxr_kernel(kind: ResampleType, from: f64, to: f64) -> ResampleKernel fails { Error } {
     let step = from / to
-    if kind == .SoxrQq { return ResampleKernel { kind: .Cubic, up: 1, down: 1, step, reach: 2, table: [] } }
+    if kind == .SoxrQq {
+        let cycle: Option<ResampleFine> = .None
+        if resample_fraction(from, to) is .Some(r) && r.0 <= RESAMPLE_MAX_UP {
+            let table: Vec<f64> = Vec.with_capacity(4 * r.0)
+            for p in 0..r.0 { for w in resample_cubic((p * r.1 % r.0).to_f64() / r.0.to_f64()) { table.push(w) } }
+            cycle = .Some(ResampleFine { step, taps: 4, table: move table, skips: resample_skips(r.0, r.1) })
+        }
+        return ResampleKernel { kind: .Cubic, up: 1, down: 1, step, reach: 2, table: [], cycle: move cycle }
+    }
     let f = resample_soxr_design(kind, from, to)
     resample_check_table(2.0 * f.half * RESAMPLE_PHASES.to_f64(), from, to)?
     if resample_fraction(from, to) is .Some(r) && r.0 <= RESAMPLE_MAX_UP {
         let (up, down) = r
-        return ResampleKernel { kind: .Exact, up, down, step, reach: f.half.ceil().to_u64() + 1, table: resample_table(f, up, up, 0.0) }
+        return ResampleKernel { kind: .Exact, up, down, step, reach: f.half.ceil().to_u64() + 1, table: resample_table(f, up, up, 0.0), cycle: .None }
     }
     let table = resample_table(f, RESAMPLE_PHASES + 3, RESAMPLE_PHASES, -1.0)
-    ResampleKernel { kind: .Interpolated, up: RESAMPLE_PHASES, down: 1, step, reach: f.half.ceil().to_u64() + 1, table: move table }
+    ResampleKernel { kind: .Interpolated, up: RESAMPLE_PHASES, down: 1, step, reach: f.half.ceil().to_u64() + 1, table: move table, cycle: .None }
 }
 
 /// The taps of `f` at `rows` phases that are `1 / up` apart, from `first / up` on.
@@ -236,199 +300,183 @@ priv fn resample_table(f: ResampleSinc, rows: u64, up: u64, first: f64) -> Vec<f
     table
 }
 
-/// Resampling by `up / down` in blocks, by multiplying spectra. It equals the filter applied directly, except that
-/// nothing passes above the lower Nyquist frequency, where the filter only suppresses.
-priv struct ResampleBlocks {
-    up: u64
-    down: u64
-    /// A block holds `periods` times `down` input samples, or `up` output samples. This many at each end of it
-    /// suffer from the block being treated as periodic. Both are even.
-    periods: u64
-    margin: u64
-    forward: librosa.fft.RealPlan
-    backward: librosa.fft.RealPlan
-    /// What each bin below the lower Nyquist frequency is multiplied by.
-    gains: Vec<f64>
-}
-
-/// The number of periods in a block that takes the least time per useful output, given that `margin` at each end are
-/// useless and that the longer of the two signals has `rate` samples per period.
-priv fn resample_periods(margin: u64, rate: u64) -> u64 {
-    let (best, least) = (0u64, std.f64.INFINITY)
-    for (odd, passes) in [(1u64, 0u64), (3, 1), (5, 1), (9, 2), (15, 2), (25, 2)] {
-        // A multiple of eight lets all passes of the transforms use vectors.
-        let (m, twos) = (8 * odd, 2u64)
-        while m <= 64 * margin {
-            // The copies take about as long as two passes. Two buffers of more points leave the first-level cache.
-            let cost = (passes + (twos + 1) / 2 + 2).to_f64() * (if m * rate > 3072 { 1.3 } else { 1.0 })
-            let each = cost * m.to_f64() / (m.to_f64() - 2.0 * margin.to_f64())
-            if m > 2 * margin && each < least {
-                best = m
-                least = each
-            }
-            m *= 2
-            twos += 1
-        }
-    }
-    best
-}
-
-/// `.None` when the blocks would be too long to pay off for `n` input samples.
-priv fn resample_blocks(f: ResampleSinc, up: u64, down: u64, n: u64) -> Option<ResampleBlocks> {
-    if 64.0 * f.half + 64.0 * down.to_f64() > n.to_f64() { return .None }
-    let margin = (f.half.ceil().to_u64() / down + 2) / 2 * 2
-    let periods = resample_periods(margin, std.num.max(up, down))
-    let (size, count) = (periods * down, periods * up)
-    // The response of the filter, from samples of it at `over` times the input rate.
-    let over: u64 = if up < down { 1 } else { 2 }
-    let length = size * over
-    let taps = Vec.filled<f64>(length, 0.0)
-    for i in 0..(f.half * over.to_f64()).floor().to_u64() + 1 {
-        let v = f.at(i.to_f64() / over.to_f64())
-        taps[i] = v
-        taps[(length - i) % length] = v
-    }
-    let plan = librosa.fft.RealPlan.new(length)
-    let work = plan.work()
-    plan.load_padded(mut work, taps)
-    plan.forward(mut work)
-    // The transform back divides by the length of the output block, not by that of the input block.
-    let scale = up.to_f64() / down.to_f64() / over.to_f64()
-    .Some(ResampleBlocks {
-        up, down, periods, margin
-        forward: librosa.fft.RealPlan.new(size)
-        backward: librosa.fft.RealPlan.new(count)
-        gains: [scale * work.re[k] for k in 0..std.num.min(size, count) / 2]
-    })
-}
-
-/// Computes `count` output samples, the first of which lies `before` periods ahead of the start of `x`, and calls
-/// `take(work, from, to)` for one run of them after the other, which `ResampleBlocks.unload` gets out of `work`.
-priv fn ResampleBlocks.run(
-    p: ResampleBlocks, x: [f64], before: u64, count: u64, take: (librosa.fft.Work, u64, u64) -> () from { take }
-) {
-    let useful = p.periods - 2 * p.margin
-    let (step_in, step_out) = (useful * p.down, useful * p.up)
-    // The input of a block starts `front` samples early.
-    let (front, span) = ((p.margin + before) * p.down, p.forward.n)
-    // One block at a time, transformed where it is, stays in the first-level cache.
-    let w = p.forward.work_shared(p.backward)
-    let edge: Vec<f64> = []
-    let (from, to) = (0u64, 0u64)
-    while to < count {
-        if from >= front && from - front + span <= x.len() {
-            p.forward.load_padded(mut w, x[from - front..from - front + span])
-        } else {
-            // Zeros surround the signal.
-            edge.clear()
-            for i in from..from + span { edge.push(if i >= front && i - front < x.len() { x[i - front] } else { 0.0 }) }
-            p.forward.load_padded(mut w, edge)
-        }
-        p.forward.forward(mut w)
-        resample_filter(p.gains, mut w.re.slice_mut(0, p.backward.bins()))
-        resample_filter(p.gains, mut w.im.slice_mut(0, p.backward.bins()))
-        p.backward.inverse(mut w)
-        let end = std.num.min(to + step_out, count)
-        take(w, to, end)
-        from += step_in
-        to = end
-    }
-}
-/// The most samples that `run` offers at once.
-priv fn ResampleBlocks.most(p: ResampleBlocks) -> u64 { (p.periods - 2 * p.margin) * p.up }
-priv fn ResampleBlocks.unload(p: ResampleBlocks, w: librosa.fft.Work, mut out: [f64]) {
-    p.backward.unload(w, 0, p.margin * p.up, mut out)
-}
-
-/// Multiplies bins by `gains`. Those beyond become zero.
-@overflow(wrap)
-priv fn resample_filter(gains: [f64], mut x: [f64]) {
-    let n = gains.len()
-    for k in 0..n { x[k] *= gains[k] }
-    for k in n..x.len() { x[k] = 0.0 }
-}
-
 /// A faster way to apply a windowed-sinc mode to long signals.
 priv struct ResampleFast {
-    blocks: ResampleBlocks
-    /// Reads the output of `blocks`, which has at least twice the rate it needs, at any position. Unused when the
-    /// blocks get to the output rate by themselves.
+    blocks: librosa.resampling.Blocks
+    /// Reads the output of `blocks` at any position. Unused when the blocks get to the output rate by themselves.
     fine: Option<ResampleFine>
 }
 
-priv fn resample_fast(kind: ResampleType, from: f64, to: f64, n: u64) -> Option<ResampleFast> {
-    if kind == .SoxrQq { return .None }
-    let f = resample_soxr_design(kind, from, to)
-    if resample_fraction(from, to) is .Some(r) && r.0 <= RESAMPLE_MAX_UP {
-        let .Some(blocks) = resample_blocks(f, r.0, r.1, n) else { return .None }
-        return .Some(ResampleFast { blocks: move blocks, fine: .None })
-    }
-    let (up, down, wanted) = (2u64, 1u64, std.num.min(1.0, to / from))
-    if wanted <= 0.5 { up = 1 }
-    while up.to_f64() / down.to_f64() >= 4.0 * wanted && down < n { down *= 2 }
-    let .Some(blocks) = resample_blocks(f, up, down, n) else { return .None }
-    let (beta, taps) = (0.75 * std.f64.PI * RESAMPLE_FINE.to_f64(), RESAMPLE_FINE.to_f64())
-    // What is left lies below a quarter of the rate of the blocks' output. Within that, the blocks make up in advance
-    // for the frequency response of the fine kernel, whose Fourier transform is `taps * sinh(s) / (s * i0(beta))`.
-    let peak = librosa.signal.bessel_i0(beta)
-    let rate = blocks.backward.n
-    blocks.gains.truncate(std.num.min(blocks.gains.len(), rate / 4 + 1))
-    for k in 0..blocks.gains.len() {
-        let turn = std.f64.PI * taps * k.to_f64() / rate.to_f64()
-        let s = (beta * beta - turn * turn).sqrt()
-        blocks.gains[k] *= 2.0 * s * peak / taps / (s.exp() - (-s).exp())
-    }
-    let fine = resample_fine_new(from / to * up.to_f64() / down.to_f64(), beta, 1.0 / peak)
-    .Some(ResampleFast { blocks: move blocks, fine: .Some(move fine) })
+/// A plan of [[ResampleFast]] and what it takes, in vector operations per input sample.
+@derive(Copy)
+priv struct ResamplePlan {
+    up: u64
+    down: u64
+    /// Taps of the fine kernel, 0 without one.
+    taps: u64
+    /// The highest frequency to keep, in cycles per sample of the blocks' output.
+    band: f64
+    cost: f64
 }
 
-priv fn ResampleFast.run(p: ResampleFast, x: [f64], count: u64) -> Vec<f64> {
-    let .Some(kernel) = p.fine else {
-        let (out, part): (Vec<f64>, Vec<f64>) = (Vec.with_capacity(count), Vec.filled<f64>(p.blocks.most(), 0.0))
-        p.blocks.run(x, 0, count) { w, from, to =>
-            if to - from < part.len() { part.truncate(to - from) }
-            p.blocks.unload(w, mut part)
-            out.append_copy(part)
-        }
-        return out
+/// The plan of getting from the input to `up / down` times its rate in blocks and, if that is not `ratio`, on from there with
+/// a fine kernel. `.None` if no such kernel on offer is good enough, or if the filter `f` is too long for the blocks.
+priv fn resample_plan(f: ResampleSinc, rejection: f64, edge: f64, up: u64, down: u64, ratio: f64) -> Option<ResamplePlan> {
+    let rate = up.to_f64() / down.to_f64()
+    let exact = (rate - ratio).abs() < 1e-14 * ratio
+    let taps: u64 = 0
+    let band = 0.5 * std.num.min(1.0, ratio) / rate
+    if !exact {
+        taps = resample_fine_taps(rejection, band * edge, band)
+        if taps == 0 { return .None }
     }
-    let up = p.blocks.up
-    let before = RESAMPLE_FINE_BEFORE / up + 1
+    let (u, d) = (up.to_f64(), down.to_f64())
+    // The correction for the fine kernel makes the filter longer, the more so the closer the band gets to half the rate.
+    let more = std.num.max(0.0, 10.0 * band - 3.0)
+    let extra = if exact { 0.0 } else { taps.to_f64() + rejection * more * more }
+    let lead = ((f.half + extra / rate) / (4.0 * d)).ceil()
+    let useful = (librosa.resampling.ROWS.to_f64() - 2.0 * lead) * 4.0 * d
+    if useful < 256.0 * d { return .None }
+    let blocks = librosa.resampling.ROWS.to_f64() * (25.0 * (u + d) + 16.0 * u * d) / (2.0 * useful)
+    .Some(ResamplePlan { up, down, taps, band, cost: blocks + if exact { 0.0 } else { ratio * (taps.to_f64() + 8.0) } })
+}
+
+/// `.None` when the blocks would be too long to pay off for `n` input samples.
+priv fn resample_fast(kind: ResampleType, from: f64, to: f64, n: u64) -> Option<ResampleFast> {
+    if kind is .SoxrQq | .Fft | .Polyphase | .Linear | .ZeroOrderHold { return .None }
+    let f = resample_soxr_design(kind, from, to)
+    let (rejection, edge) = resample_recipe(kind)
+    let (ratio, fraction) = (to / from, resample_fraction(from, to))
+    let best: Option<ResamplePlan> = .None
+    let tries: Vec<(u64, u64)> = [(2, 1), (1, 1)]
+    if fraction is .Some(r) && r.0 <= 12 && r.1 <= 12 && r.0 * r.1 <= 12 { tries.push(r) }
+    let halves: u64 = 2
+    while halves <= 64 && 1.0 / halves.to_f64() > ratio {
+        tries.push((1, halves))
+        halves *= 2
+    }
+    for (up, down) in tries {
+        if resample_plan(f, rejection, edge, up, down, ratio) is .Some(p) && (best is .None || p.cost < (best ?? p).cost) { best = .Some(p) }
+    }
+    let .Some(p) = best else { return .None }
+    // Two blocks are done at a time, and the tables for them take time too.
+    if 6144 * p.down > n { return .None }
+    let step = from / to * p.up.to_f64() / p.down.to_f64()
+    let (beta, fine): (f64, Option<ResampleFine>) = (0.0, .None)
+    if p.taps > 0 {
+        beta = std.f64.PI * p.taps.to_f64() * (1.0 - p.band)
+        fine = .Some(resample_fine_new(step, resample_reduced(fraction, p.up, p.down), p.taps, beta))
+    }
+    let taps = resample_block_taps(f, p, beta, 0.01 * (10.0f64).pow(-rejection / 20.0))
+    .Some(ResampleFast { blocks: librosa.resampling.Blocks.new(taps, p.up, p.down), fine: move fine })
+}
+
+/// `(p, q)` when `p` outputs take exactly `q` samples of the blocks' output and `p` is small.
+priv fn resample_reduced(fraction: Option<(u64, u64)>, up: u64, down: u64) -> Option<(u64, u64)> {
+    let .Some(r) = fraction else { return .None }
+    let .Some(s) = resample_fraction(r.0.to_f64() * down.to_f64(), r.1.to_f64() * up.to_f64()) else { return .None }
+    if s.1 <= RESAMPLE_MAX_UP { .Some((s.1, s.0)) } else { .None }
+}
+
+/// The filter for the blocks at steps of `1 / p.up` input samples from its centre on. It makes up in advance for the uneven
+/// frequency response of the fine kernel, and stops where all that follows adds up to less than `least`.
+priv fn resample_block_taps(f: ResampleSinc, p: ResamplePlan, beta: f64, least: f64) -> Vec<f64> {
+    let (up, period) = (p.up.to_f64(), 4 * p.down * p.up * librosa.resampling.ROWS)
+    let taps = resample_window_line(resample_window(f.beta), 0.0, 1.0 / (up * f.half), period / 2)
+    for i in 0..taps.len() { if taps[i] != 0.0 { taps[i] *= f.cutoff * librosa.signal.sinc(f.cutoff * i.to_f64() / up) } }
+    if p.taps > 0 {
+        let plan = librosa.fft.RealPlan.new(period)
+        let w = plan.work()
+        let around = Vec.filled<f64>(period, 0.0)
+        for i in 0..period / 2 {
+            around[i] = taps[i]
+            around[(period - i) % period] = taps[i]
+        }
+        let room = 1.0 - 2.0 * p.band
+        plan.load_padded(mut w, around)
+        plan.forward(mut w)
+        for k in 0..plan.bins() {
+            let at = (k * p.down).to_f64() / period.to_f64()
+            // Beyond the band, the correction goes back to where it began, since it would raise what is to be suppressed. It does
+            // so smoothly, by a polynomial that continues with the same slope and without curvature, because any bend makes the
+            // filter longer.
+            if at > p.band {
+                let v = std.num.min(1.0, (at - p.band) / room)
+                let cube = v * v * v
+                at = p.band * (1.0 - cube * (10.0 - v * (15.0 - 6.0 * v))) + room * (v - cube * (6.0 - v * (8.0 - 3.0 * v)))
+            }
+            let c = resample_fine_level(p.taps, beta, std.f64.PI * p.taps.to_f64() * at)
+            w.re[k] /= c
+            w.im[k] = 0.0
+        }
+        plan.inverse(mut w)
+        for i in 0..period / 2 { taps[i] = plan.signal_at(w, 0, i) }
+    }
+    // The correction is largest at the edge of the band, and what is cut off there is reduced as much by the fine kernel. In
+    // sum, more may go for that reason, but no single tap, which would be heard at all frequencies.
+    let (rest, gain) = (0.0f64, 1.0f64)
+    if p.taps > 0 {
+        let turn = std.f64.PI * p.taps.to_f64() * p.band
+        gain = resample_fine_level(p.taps, beta, 0.0) / resample_fine_level(p.taps, beta, turn)
+    }
+    while taps.len() > 1 {
+        let last = 2.0 * taps[taps.len() - 1].abs()
+        rest += last
+        if rest > least * gain || last > least { break }
+        taps.truncate(taps.len() - 1)
+    }
+    taps
+}
+
+/// Appends `xs` to `out`.
+priv fn resample_push(mut out: Vec<f64>, xs: [f64]) {
+    let at = out.len()
+    out.reserve(xs.len())
+    out.items.copy_from_slice(at, xs, 0, xs.len())
+}
+
+/// Appends `count` output samples to `out`. Returns whether all input was finite, as `Blocks.run` does.
+priv fn ResampleFast.run(p: ResampleFast, x: [f64], count: u64, mut out: Vec<f64>) -> bool {
+    let .Some(kernel) = p.fine else { return p.blocks.run(x, 0, count) { part, n => librosa.resampling.append(mut out, part, n) } }
+    // Making room as it is needed, not all at once, finds it in the cache.
+    let room = Vec.filled<f64>(512, 0.0)
+    let begin = out.len()
+    let wide = 4 * p.blocks.up
+    let ahead = kernel.taps / 2 - 1
+    let before = ahead / wide + 1
     // Outputs come four at a time.
     let last = ((count + 3).to_f64() * kernel.step).ceil().to_u64()
-    // Making room as it is needed, not all at once, finds it in the cache.
-    let (out, room): (Vec<f64>, Vec<f64>) = (Vec.with_capacity(count + 1027), Vec.filled<f64>(1024, 0.0))
     let made: u64 = 0
     // The first tap for the next output meets sample `at.whole` of the blocks' output. `held` keeps the `kept` samples from
     // `dropped` on, those that are still needed.
-    let at = ResamplePosition { whole: before * up - RESAMPLE_FINE_BEFORE, part: 0 }
+    let at = ResamplePosition { whole: before * wide - ahead, part: 0 }
     let stride = resample_position(kernel.step)
-    let slack = RESAMPLE_FINE + 5 + (4.0 * kernel.step).ceil().to_u64()
+    let slack = kernel.taps + 5 + (4.0 * kernel.step).ceil().to_u64()
     let held = Vec.filled<f64>(slack + p.blocks.most(), 0.0)
     let (dropped, kept) = (0u64, 0u64)
-    p.blocks.run(x, before, before * up + last + RESAMPLE_FINE + 1) { w, from, to =>
-        p.blocks.unload(w, mut held.slice_mut(kept, kept + to - from))
-        kept += to - from
+    let finite = p.blocks.run(x, before, before * wide + last + kernel.taps + 1) { part, n =>
+        librosa.resampling.unpack(part, mut held.slice_mut(kept, kept + n))
+        kept += n
         while made < count {
             // The taps for the last of the next four outputs end here.
-            let ends = at.plus(stride).plus(stride).plus(stride).whole + RESAMPLE_FINE
+            let ends = at.whole + (3.0 * kernel.step).ceil().to_u64() + 1 + kernel.taps
             if ends > dropped + kept { break }
             // This many more groups of four surely fit too.
             let more = ((dropped + kept - ends).to_f64() / kernel.step / 4.0 - 0.5 / kernel.step).max(0.0).to_u64()
             let groups = std.num.min(more + 1, (count - made + 3) / 4)
-            while out.len() < made + 4 * groups { out.append_copy(room) }
+            while out.len() < begin + made + 4 * groups { out.append_copy(room) }
             at.whole -= dropped
-            at = resample_fine(kernel, held.view_of()[..kept], at, stride, mut out.slice_mut(made, made + 4 * groups))
+            at = kernel.read(held.view_of()[..kept], at, stride, mut out.slice_mut(begin + made, begin + made + 4 * groups))
             at.whole += dropped
             made += 4 * groups
         }
         let done = std.num.min(at.whole - dropped, kept)
         kept -= done
-        for i in 0..kept { held[i] = held[done + i] }
+        held.copy_within(0, done, kept)
         dropped += done
     }
-    out.truncate(count)
-    out
+    out.truncate(begin + count)
+    finite
 }
 
 /// A position between samples, or a distance: `whole + part / 2^64`. Adding up such numbers is exact.
@@ -444,91 +492,201 @@ priv fn ResamplePosition.plus(a: ResamplePosition, b: ResamplePosition) -> Resam
     ResamplePosition { whole: a.whole + b.whole + (if part < a.part { 1 } else { 0 }), part }
 }
 
-/// Interpolates a signal that has twice the rate it needs or more, with a Kaiser window as the kernel. Such a kernel only has
-/// to suppress the images above three quarters of the rate, here by 190 dB, as long as its uneven frequency response
-/// is made up for. A windowed sinc with an even response would need twice as many taps.
+/// Interpolates a signal that has more than the rate it needs, with a Kaiser window as the kernel. Such a kernel only has to
+/// suppress the images of the band to keep, as long as its uneven frequency response is made up for. A windowed sinc
+/// with an even response would need twice as many taps.
 priv struct ResampleFine {
     /// Input samples per output sample.
     step: f64
-    /// For each of `RESAMPLE_PIECES` ranges of the position between two samples, the taps as cubic polynomials: all
-    /// constant terms first, then all linear ones and so on.
+    taps: u64
+    /// With a `cycle`, the taps for each of its outputs, which lie at the positions `skips` after the start of the cycle.
+    /// Otherwise the taps as cubic polynomials for each of `RESAMPLE_PIECES` ranges of the position between two samples:
+    /// all constant terms first, then all linear ones and so on.
     table: Vec<f64>
+    /// The last one is the length of the cycle.
+    skips: Vec<u64>
 }
-priv const RESAMPLE_FINE: u64 = 12
-/// How many of the taps lie before the sample at or before the position.
-priv const RESAMPLE_FINE_BEFORE: u64 = 5
 /// With this many pieces, the polynomials are off by less than 1e-10.
 priv const RESAMPLE_PIECES: u64 = 64
 
-priv fn resample_fine_new(step: f64, beta: f64, scale: f64) -> ResampleFine {
+/// The frequency response of a Kaiser window of `taps` samples at `turn / (pi taps)` cycles per sample, below `beta`.
+priv fn resample_fine_level(taps: u64, beta: f64, turn: f64) -> f64 {
+    let s = (beta * beta - turn * turn).sqrt()
+    // Both `sinh(s)` and the Bessel function may be huge.
+    taps.to_f64() * 0.5 * (s.exp() - (-s).exp()) / (s * librosa.signal.bessel_i0(beta))
+}
+
+/// How many taps suppress the images of frequencies up to `band` cycles per sample by `rejection` dB, 0 if that takes too
+/// many. The filter before has let everything up to `pass` through and less and less from there on.
+priv fn resample_fine_taps(rejection: f64, pass: f64, band: f64) -> u64 {
+    if band > 0.401 { return 0 }
+    for taps in [8u64, 12, 16, 20] {
+        let turn = std.f64.PI * taps.to_f64()
+        // The response has its first zero just above `1 - band`. It is `sinh(s) / s` before and `sin(x) / x` after that.
+        let s = turn * (1.0 - 2.0 * band).sqrt()
+        let x = turn * ((1.0 - pass) * (1.0 - pass) - (1.0 - band) * (1.0 - band)).sqrt()
+        if 2.0 * s * (-s).exp() / std.num.max(1.0, x) < 0.5 * (10.0f64).pow(-rejection / 20.0) { return taps }
+    }
+    0
+}
+
+/// How many whole samples lie before each output of a cycle of `phases` outputs and `length` samples.
+priv fn resample_skips(phases: u64, length: u64) -> Vec<u64> { [p * length / phases for p in 0..phases + 1] }
+
+priv fn resample_fine_new(step: f64, exact: Option<(u64, u64)>, taps: u64, beta: f64) -> ResampleFine {
+    let half = 0.5 * taps.to_f64()
+    if exact is .Some(r) {
+        let (phases, length) = r
+        let table: Vec<f64> = Vec.with_capacity(phases * taps)
+        // The window is even, and its centre is one of the points `1 / phases` apart at which it is needed.
+        let points = resample_window_line(resample_window(beta), 0.0, 1.0 / (half * phases.to_f64()), taps / 2 * phases + 1)
+        for p in 0..phases {
+            let at = p * length % phases + (taps / 2 - 1) * phases
+            for i in 0..taps { table.push(if at >= i * phases { points[at - i * phases] } else { points[i * phases - at] }) }
+        }
+        return ResampleFine { step, taps, table: move table, skips: resample_skips(phases, length) }
+    }
     // Each polynomial meets the window at the four Chebyshev nodes of its range.
     let nodes = [0.5 - 0.5 * (std.f64.PI * (2 * j + 1).to_f64() / 8.0).cos() for j in 0..4u64]
     let (a, b, c, d) = (nodes[0], nodes[1], nodes[2], nodes[3])
-    let table = Vec.filled<f64>(4 * RESAMPLE_FINE * RESAMPLE_PIECES, 0.0)
+    let (window, scale) = (resample_window(beta), std.simd.f64x4.splat(1.0 / half))
+    let table = Vec.filled<f64>(4 * taps * RESAMPLE_PIECES, 0.0)
     for piece in 0..RESAMPLE_PIECES {
-        for i in 0..RESAMPLE_FINE {
-            let first = RESAMPLE_FINE_BEFORE.to_f64() - i.to_f64()
-            let y = [resample_kaiser(2.0 * (first + (piece.to_f64() + u) / RESAMPLE_PIECES.to_f64()) / RESAMPLE_FINE.to_f64(), beta, scale) for u in nodes]
+        let places = (std.simd.f64x4.from_array([a, b, c, d]) + std.simd.f64x4.splat(piece.to_f64())) * std.simd.f64x4.splat(1.0 / RESAMPLE_PIECES.to_f64())
+        for i in 0..taps {
+            let y = std.simd.f64x4.to_array(window.at((places + std.simd.f64x4.splat(half - 1.0 - i.to_f64())) * scale))
             // Newton's divided differences, then the coefficients.
             let (ab, bc, cd) = ((y[1] - y[0]) / (b - a), (y[2] - y[1]) / (c - b), (y[3] - y[2]) / (d - c))
             let (abc, bcd) = ((bc - ab) / (c - a), (cd - bc) / (d - b))
             let abcd = (bcd - abc) / (d - a)
-            let at = 4 * RESAMPLE_FINE * piece + i
+            let at = 4 * taps * piece + i
             table[at] = y[0] - ab * a + abc * a * b - abcd * a * b * c
-            table[at + RESAMPLE_FINE] = ab - abc * (a + b) + abcd * (a * b + a * c + b * c)
-            table[at + 2 * RESAMPLE_FINE] = abc - abcd * (a + b + c)
-            table[at + 3 * RESAMPLE_FINE] = abcd
+            table[at + taps] = ab - abc * (a + b) + abcd * (a * b + a * c + b * c)
+            table[at + 2 * taps] = abc - abcd * (a + b + c)
+            table[at + 3 * taps] = abcd
         }
     }
-    ResampleFine { step, table: move table }
+    ResampleFine { step, taps, table: move table, skips: [] }
 }
 
-/// Fills `out`, a multiple of four samples, for positions from `start` on that are `stride` apart. The first tap meets
-/// sample `at.whole` of `z`. Returns the position after the last one.
-@overflow(wrap)
-priv fn resample_fine(
+/// The sample at or before output `k`, if there is a cycle.
+priv fn ResampleFine.whole(c: ResampleFine, k: u64) -> u64 {
+    let phases = c.skips.len() - 1
+    k / phases * c.skips[phases] + c.skips[k % phases]
+}
+
+/// Fills `out`, a multiple of four samples unless there is a cycle, for positions from `start` on that are `stride` apart. The first tap meets
+/// sample `at.whole` of `z`. Returns the position after the last one. With a cycle, `part` is just the place in that.
+priv fn ResampleFine.read(
     kernel: ResampleFine, z: [f64], start: ResamplePosition, stride: ResamplePosition, mut out: [f64]
 ) -> ResamplePosition {
-    let table = kernel.table.view_of()[..4 * RESAMPLE_FINE * RESAMPLE_PIECES]
+    if !kernel.skips.is_empty() {
+        return match kernel.taps {
+            4 => kernel.read_cycle(4, z, start, mut out)
+            8 => kernel.read_cycle(8, z, start, mut out)
+            12 => kernel.read_cycle(12, z, start, mut out)
+            16 => kernel.read_cycle(16, z, start, mut out)
+            _ => kernel.read_cycle(kernel.taps, z, start, mut out)
+        }
+    }
+    match kernel.taps {
+        8 => kernel.read_any(8, z, start, stride, mut out)
+        12 => kernel.read_any(12, z, start, stride, mut out)
+        16 => kernel.read_any(16, z, start, stride, mut out)
+        _ => kernel.read_any(kernel.taps, z, start, stride, mut out)
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn ResampleFine.read_any(
+    kernel: ResampleFine, taps: u64, z: [f64], start: ResamplePosition, stride: ResamplePosition, mut out: [f64]
+) -> ResamplePosition {
+    let table = kernel.table.view_of()[..4 * taps * RESAMPLE_PIECES]
     let (at, i) = (start, 0u64)
     while i + 4 <= out.len() {
-        let a = resample_terms(table, z, at)
+        let a = resample_terms(taps, table, z, at)
         at = at.plus(stride)
-        let b = resample_terms(table, z, at)
+        let b = resample_terms(taps, table, z, at)
         at = at.plus(stride)
-        let c = resample_terms(table, z, at)
+        let c = resample_terms(taps, table, z, at)
         at = at.plus(stride)
-        let d = resample_terms(table, z, at)
+        let d = resample_terms(taps, table, z, at)
         at = at.plus(stride)
-        let (p, q) = (std.simd.f64x4.to_array(a), std.simd.f64x4.to_array(b))
-        let (r, s) = (std.simd.f64x4.to_array(c), std.simd.f64x4.to_array(d))
-        // Pairs of neighbours in the same half of a register are cheap to add up.
-        let low = std.simd.f64x4.from_array([p[0], q[0], p[2], q[2]]) + std.simd.f64x4.from_array([p[1], q[1], p[3], q[3]])
-        let high = std.simd.f64x4.from_array([r[0], s[0], r[2], s[2]]) + std.simd.f64x4.from_array([r[1], s[1], r[3], s[3]])
-        let (l, h) = (std.simd.f64x4.to_array(low), std.simd.f64x4.to_array(high))
-        std.simd.f64x4.store_slice(
-            std.simd.f64x4.from_array([l[0], l[1], h[0], h[1]]) + std.simd.f64x4.from_array([l[2], l[3], h[2], h[3]]), mut out, i
-        )
+        std.simd.f64x4.store_slice(resample_sums(a, b, c, d), mut out, i)
         i += 4
     }
     at
 }
+@overflow(wrap)
+@inline(always)
+priv fn ResampleFine.read_cycle(kernel: ResampleFine, taps: u64, z: [f64], start: ResamplePosition, mut out: [f64]) -> ResamplePosition {
+    let phases = kernel.skips.len() - 1
+    let (table, skips) = (kernel.table.view_of()[..phases * taps], kernel.skips.view_of()[..phases + 1])
+    let (whole, p, i) = (start.whole - skips[start.part], start.part, 0u64)
+    while i < out.len() {
+        if p + 4 <= phases && i + 4 <= out.len() {
+            let (t, s) = (table[p * taps..(p + 4) * taps], skips[p..p + 4])
+            let sums = resample_sums(
+                resample_dot_short(taps, t[..taps], z[whole + s[0]..]), resample_dot_short(taps, t[taps..2 * taps], z[whole + s[1]..])
+                resample_dot_short(taps, t[2 * taps..3 * taps], z[whole + s[2]..]), resample_dot_short(taps, t[3 * taps..], z[whole + s[3]..])
+            )
+            std.simd.f64x4.store_slice(sums, mut out, i)
+            p += 4
+            i += 4
+        } else {
+            out[i] = std.simd.f64x4.reduce_add(resample_dot_short(taps, table[p * taps..(p + 1) * taps], z[whole + skips[p]..]))
+            p += 1
+            i += 1
+        }
+        if p == phases {
+            p = 0
+            whole += skips[phases]
+        }
+    }
+    ResamplePosition { whole: whole + skips[p], part: p }
+}
+/// The terms, to be summed, of the product of `taps` numbers each.
+@overflow(wrap)
+@inline(always)
+priv fn resample_dot_short(taps: u64, t: [f64], xs: [f64]) -> simd<f64, 4> {
+    let x = xs[..taps]
+    let sum = std.simd.f64x4.load_slice(t, 0) * std.simd.f64x4.load_slice(x, 0)
+    let k: u64 = 4
+    while k < taps {
+        sum = std.simd.f64x4.fma(std.simd.f64x4.load_slice(t, k), std.simd.f64x4.load_slice(x, k), sum)
+        k += 4
+    }
+    sum
+}
+/// The sums of the four elements of each argument.
+@inline(always)
+priv fn resample_sums(a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>, d: simd<f64, 4>) -> simd<f64, 4> {
+    let (p, q) = (std.simd.f64x4.to_array(a), std.simd.f64x4.to_array(b))
+    let (r, s) = (std.simd.f64x4.to_array(c), std.simd.f64x4.to_array(d))
+    // Pairs of neighbours in the same half of a register are cheap to add up.
+    let low = std.simd.f64x4.from_array([p[0], q[0], p[2], q[2]]) + std.simd.f64x4.from_array([p[1], q[1], p[3], q[3]])
+    let high = std.simd.f64x4.from_array([r[0], s[0], r[2], s[2]]) + std.simd.f64x4.from_array([r[1], s[1], r[3], s[3]])
+    let (l, h) = (std.simd.f64x4.to_array(low), std.simd.f64x4.to_array(high))
+    std.simd.f64x4.from_array([l[0], l[1], h[0], h[1]]) + std.simd.f64x4.from_array([l[2], l[3], h[2], h[3]])
+}
 /// The terms, to be summed, of the sample at `at`.
 @overflow(wrap)
 @inline(always)
-priv fn resample_terms(table: [f64], z: [f64], at: ResamplePosition) -> simd<f64, 4> {
+priv fn resample_terms(taps: u64, table: [f64], z: [f64], at: ResamplePosition) -> simd<f64, 4> {
     // The upper six bits choose the piece, and the others become the place in it, by way of the bits of a number in 1..2.
-    let row = 4 * RESAMPLE_FINE * (at.part >> 58)
+    let row = 4 * taps * (at.part >> 58)
     let u = std.simd.f64x4.splat(std.f64.from_bits(((at.part << 6) >> 12) | 0x3ff0_0000_0000_0000) - 1.0)
-    let (t, x) = (table[row..row + 4 * RESAMPLE_FINE], z[at.whole..at.whole + RESAMPLE_FINE])
+    let (t, x) = (table[row..row + 4 * taps], z[at.whole..at.whole + taps])
     let zero = std.simd.f64x4.splat(0.0)
     let (p, q, r, s) = (zero, zero, zero, zero)
-    for i in 0..3 {
-        let v = std.simd.f64x4.load_slice(x, 4 * i)
-        p = std.simd.f64x4.fma(std.simd.f64x4.load_slice(t, 4 * i), v, p)
-        q = std.simd.f64x4.fma(std.simd.f64x4.load_slice(t, RESAMPLE_FINE + 4 * i), v, q)
-        r = std.simd.f64x4.fma(std.simd.f64x4.load_slice(t, 2 * RESAMPLE_FINE + 4 * i), v, r)
-        s = std.simd.f64x4.fma(std.simd.f64x4.load_slice(t, 3 * RESAMPLE_FINE + 4 * i), v, s)
+    let i: u64 = 0
+    while i < taps {
+        let v = std.simd.f64x4.load_slice(x, i)
+        p = std.simd.f64x4.fma(std.simd.f64x4.load_slice(t, i), v, p)
+        q = std.simd.f64x4.fma(std.simd.f64x4.load_slice(t, taps + i), v, q)
+        r = std.simd.f64x4.fma(std.simd.f64x4.load_slice(t, 2 * taps + i), v, r)
+        s = std.simd.f64x4.fma(std.simd.f64x4.load_slice(t, 3 * taps + i), v, s)
+        i += 4
     }
     std.simd.f64x4.fma(std.simd.f64x4.fma(std.simd.f64x4.fma(s, u, r), u, q), u, p)
 }
@@ -566,7 +724,7 @@ priv fn resample_scipy_kernel(from: f64, to: f64) -> ResampleKernel fails { Erro
             table.push(if d <= half { h[d] * gain } else { 0.0 })
         }
     }
-    ResampleKernel { kind: .Exact, up, down, step: from / to, reach, table: move table }
+    ResampleKernel { kind: .Exact, up, down, step: from / to, reach, table: move table, cycle: .None }
 }
 
 /// The input sample that output `k` is centred on.
@@ -671,6 +829,18 @@ priv fn resample_whole_cubic(kernel: ResampleKernel, x: [f64], count: u64) -> Ve
     let out = Vec.filled<f64>(count, 0.0)
     // Outputs `head..tail` see input on both sides.
     let (head, tail) = (0u64, count)
+    if kernel.cycle is .Some(c) {
+        let phases = c.skips.len() - 1
+        while head < count && c.whole(head) == 0 { head += 1 }
+        while tail > head && c.whole(tail - 1) + 3 > x.len() { tail -= 1 }
+        for k in 0..head { out[k] = resample_at(kernel, x, 0, k) }
+        for k in tail..count { out[k] = resample_at(kernel, x, 0, k) }
+        if head < tail {
+            let at = ResamplePosition { whole: c.whole(head) - 1, part: head % phases }
+            let _ = c.read(x, at, at, mut out.slice_mut(head, tail))
+        }
+        return out
+    }
     while head < count && resample_centre(kernel, head) == 0 { head += 1 }
     while tail > head && resample_centre(kernel, tail - 1) + 3 > x.len() { tail -= 1 }
     let whole = head + (tail - head) / 4 * 4

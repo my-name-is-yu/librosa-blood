@@ -1,7 +1,7 @@
 namespace librosa
 
 test "resampling long signals in blocks matches the plain filter" {
-    let rates: Vec<(f64, f64)> = [(2.0, 1.0), (1.0, 2.0), (22050.0, 16000.0), (16000.0, 22050.0), (5.0, 1.0), (1000.5, 1234.7), (44100.0, 22050.5), (44100.0, 11111.1), (1.0, 1.9999), (1.0, 7.3)]
+    let rates: Vec<(f64, f64)> = [(2.0, 1.0), (1.0, 2.0), (22050.0, 16000.0), (16000.0, 22050.0), (5.0, 1.0), (1000.5, 1234.7), (44100.0, 22050.5), (44100.0, 11111.1), (1.0, 1.9999), (1.0, 7.3), (44100.0, 8000.0), (4.0, 1.0), (2.0, 3.0)]
     let n: u64 = 45000
     let rng = std.rand.seeded(4)
     let y = Array.new([2, n], [rng.unit() - 0.5 for _ in 0..2 * n])
@@ -58,5 +58,136 @@ test "long tones keep their frequency and level at any ratio of rates" {
         let (n, error) = (got.len(), 0.0f64)
         for i in n / 20..n - n / 20 { error = error.maximum((got.data[i] - want[i]).abs()) }
         assert error < limit || "$rate: $error" == ""
+    }
+}
+
+/// What `Blocks` computes, straight from the definition: output `k`, counted from the start of `x`, for a filter whose taps are `1 / up`
+/// input samples apart.
+priv fn plain_blocks(taps: [f64], up: u64, down: u64, x: [f64], k: u64, before: u64) -> f64 {
+    let sum = 0.0
+    // All positions are in steps of `1 / up`, and shifted by `before` output samples.
+    for j in 0..x.len() {
+        let (a, b) = (k * down, (j * up) + before * down)
+        let d = if a > b { a - b } else { b - a }
+        if d < taps.len() { sum += taps[d] * x[j] }
+    }
+    sum
+}
+
+test "block filters match the plain sum at every small ratio" {
+    let rng = std.rand.seeded(11)
+    let ratios: Vec<(u64, u64)> = [(1, 1), (2, 1), (1, 2), (3, 1), (1, 3), (4, 1), (1, 4), (3, 2), (2, 3), (4, 3), (5, 1), (1, 6), (1, 8)]
+    for (up, down) in ratios {
+        for length in [1u64, 2, 40 * up + 7] {
+            let taps = [rng.unit() - 0.5 for _ in 0..length]
+            let b = librosa.resampling.Blocks.new(taps, up, down)
+            // One odd length for less than a block, one for several of them.
+            for n in [301u64, 1024 * down * 5 + 13] {
+                let x = [rng.unit() - 0.5 for _ in 0..n]
+                let ahead: u64 = if n < 1000 { 0 } else { 3 }
+                let count = n * up / down + 17
+                let got: Vec<f64> = []
+                let finite = b.run(x, ahead, count) { part, m =>
+                    let run = Vec.filled<f64>(m, 0.0)
+                    librosa.resampling.unpack(part, mut run)
+                    got.append_copy(run)
+                }
+                assert finite && got.len() == count
+                let (k, worst) = (0u64, 0.0f64)
+                while k < count {
+                    worst = worst.maximum((got[k] - plain_blocks(taps, up, down, x, k, 4 * up * ahead)).abs())
+                    k += if n < 1000 { 1 } else { 211 }
+                }
+                assert worst < 1e-12 || "$up / $down, $length taps, $n samples: $worst" == ""
+            }
+        }
+    }
+}
+
+test "the vector window matches the scalar one" {
+    for beta in [5.0f64, 12.9, 19.6, 45.0] {
+        let got = resample_window_line(resample_window(beta), -1.1, 0.0173, 131)
+        let scale = 1.0 / librosa.signal.bessel_i0(beta)
+        for i in 0..131u64 {
+            let want = resample_kaiser(-1.1 + 0.0173 * i.to_f64(), beta, scale)
+            assert (got[i] - want).abs() <= 1e-14 * want + 1e-300 || "$beta: $i" == ""
+        }
+    }
+}
+
+test "repeating weights of cubic interpolation match those computed for each output" {
+    let rng = std.rand.seeded(3)
+    for n in [1u64, 2, 3, 5, 101, 2000] {
+        let x = [rng.unit() - 0.5 for _ in 0..n]
+        for (from, to) in [(22050.0f64, 16000.0f64), (2.0, 1.0), (1.0, 2.0), (7.0, 5.0), (8000.0, 11025.0), (3.0, 1.0), (1.0, 5.0)] {
+            let k = resample_soxr_kernel(.SoxrQq, from, to)?
+            assert k.cycle.is_some()
+            let count = resample_soxr_len(n, from, to)
+            let got = resample_whole(k, x, count)
+            for i in 0..count {
+                // At a whole position, the computed one may lie just below it. Both sides then agree by continuity.
+                assert (got[i] - resample_at(k, x, 0, i)).abs() < 1e-11 || "$from to $to, $n samples: $i" == ""
+            }
+        }
+    }
+}
+
+test "long signals with a number that is not finite are refused, and channels do not mix" {
+    let rng = std.rand.seeded(5)
+    let n: u64 = 20011
+    let y = Array.new([3, n], [rng.unit() - 0.5 for _ in 0..3 * n])
+    for (orig_sr, target_sr) in [(2.0f64, 1.0f64), (1.0, 2.0), (22050.0, 16000.0), (22050.0, 20811.3), (3.0, 1.0)] {
+        let options = ResampleOptions { orig_sr, target_sr, scale: true }
+        let all = resample(y, options)?
+        for c in 0..3u64 { assert resample(Array.from_slice(y.row(c)), options)?.data == all.row(c).to_vec() }
+        for at in [0u64, 1, n / 2, n - 2, n - 1] {
+            for bad in [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY] {
+                let z = y.clone()
+                z.data[n + at] = bad
+                assert (try resample(z, options)) is .Err(.Parameter { .. }) || "$orig_sr to $target_sr: $bad at $at" == ""
+            }
+        }
+        // Silence stays exact, and tiny numbers do no harm.
+        assert resample(Array.zeros([n]), options)?.data.view_of()[n / 4] == 0.0
+        let tiny = resample(Array.from_vec(Vec.filled<f64>(n, 5e-324)), options)?
+        for v in tiny.data { assert v.abs() < 1e-320 }
+    }
+}
+
+test "long tones are as exact as each mode promises" {
+    // The largest errors for tones in the passband and what is left of tones above the new Nyquist frequency, in dB. Measured by
+    // tools/resample_quality.py, soxr gets to -178, -122, -102 and -106 dB and to -187, -130, -116 and -123 dB at best.
+    let modes: [(ResampleType, f64, f64); 4] = [(.SoxrVhq, -184.0, -184.5), (.SoxrHq, -125.0, -126.0), (.SoxrMq, -111.0, -109.5), (.SoxrLq, -118.0, -115.0)]
+    let rates: [(f64, f64); 7] = [(2.0, 1.0), (1.0, 2.0), (22050.0, 16000.0), (22050.0, 20811.3), (44100.0, 48000.0), (44100.0, 8000.0), (3.0, 1.0)]
+    let n: u64 = 26000
+    for (kind, pass, stop) in modes {
+        for (orig_sr, target_sr) in rates {
+            let nyquist = 0.5 * std.num.min(1.0, target_sr / orig_sr)
+            for (share, keep) in [(0.05f64, true), (0.52, true), (0.93, true), (0.999, true), (1.001, false), (1.04, false), (1.7, false)] {
+                let f = nyquist * share * if keep { resample_recipe(kind).1 } else { 1.0 }
+                if f >= 0.5 || (!keep && target_sr > orig_sr) { continue }
+                let y = Array.from_vec([(0.3 + std.f64.TAU * f * i.to_f64()).cos() for i in 0..n])
+                let got = resample(y, .{ orig_sr, target_sr, res_type: kind })?
+                let (count, worst) = (got.len(), 0.0f64)
+                for i in count / 5..count - count / 5 {
+                    let want = if keep { (0.3 + std.f64.TAU * f * (i.to_f64() * orig_sr / target_sr)).cos() } else { 0.0 }
+                    worst = worst.maximum((got.data[i] - want).abs())
+                }
+                let (level, limit) = (20.0 * worst.log10(), if keep { pass } else { stop })
+                assert level < limit || "$kind, $orig_sr to $target_sr, $f: $level dB" == ""
+            }
+        }
+    }
+}
+
+test "every ratio down to a sixtieth has a plan for long signals" {
+    for kind in [ResampleType.SoxrVhq, .SoxrHq, .SoxrMq, .SoxrLq] {
+        let ratio: f64 = 0.0167
+        while ratio < 9.0 {
+            let plan = resample_fast(kind, 1.0, ratio, 100_000_000)
+            assert plan.is_some() || "$kind $ratio" == ""
+            if plan is .Some(p) { assert p.blocks.lead <= 110 || "$kind $ratio: ${p.blocks.lead}" == "" }
+            ratio *= 1.083
+        }
     }
 }
