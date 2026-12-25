@@ -40,8 +40,9 @@ priv struct SpectrumEngine {
     plan: librosa.fft.RealPlan
     work: librosa.fft.Work
     /// `SPECTRUM_TILE` columns of a spectrum. Going through it touches each row of a large matrix less often.
-    tile_re: Vec<f64>
-    tile_im: Vec<f64>
+    /// The first is for whole spectra, the second for magnitudes; empty until needed.
+    tile: Vec<Complex>
+    tile_mags: Vec<f64>
 }
 
 priv const SPECTRUM_TILE: u64 = 32
@@ -72,9 +73,7 @@ priv fn spectrum_engine(
     let hop = spectrum_hop(hop_length, length)?
     let plan = librosa.fft.RealPlan.new(n_fft)
     let work = plan.work(4)
-    let tile = Vec.filled<f64>(plan.bins() * SPECTRUM_TILE, 0.0)
-    let tile_im = tile.clone()
-    SpectrumEngine { n_fft, hop, center, window: move samples, plan: move plan, work: move work, tile_re: move tile, tile_im: move tile_im }
+    SpectrumEngine { n_fft, hop, center, window: move samples, plan: move plan, work: move work, tile: [], tile_mags: [] }
 }
 
 /// How many frames a signal of `n` samples has.
@@ -96,38 +95,62 @@ priv fn spectrum_analyze(
     mut e: SpectrumEngine, x: [f64], count: u64, part: SpectrumPart, mut out: [Complex], mut mags: [f64], col: u64, cols: u64
 ) {
     let bins = e.plan.bins()
+    if part == .Whole && e.tile.is_empty() { e.tile = Vec.filled<Complex>(bins * SPECTRUM_TILE, COMPLEX_ZERO) }
+    if part != .Whole && e.tile_mags.is_empty() { e.tile_mags = Vec.filled<f64>(bins * SPECTRUM_TILE, 0.0) }
     let t: u64 = 0
     while t < count {
         let lanes = std.num.min(count - t, 4)
         e.plan.load(mut e.work, x[t * e.hop..], e.hop, lanes, e.window)
         e.plan.forward(mut e.work)
         let c = t % SPECTRUM_TILE
-        for k in 0..bins {
-            let (re, im) = (std.simd.f64x4.load_slice(e.work.re, 4 * k), std.simd.f64x4.load_slice(e.work.im, 4 * k))
-            let at = k * SPECTRUM_TILE + c
-            match part {
-                .Whole => {
-                    std.simd.f64x4.store_slice(re, mut e.tile_re, at)
-                    std.simd.f64x4.store_slice(im, mut e.tile_im, at)
+        let (re, im) = (e.work.re.view_of()[..4 * bins], e.work.im.view_of()[..4 * bins])
+        match part {
+            .Whole => spectrum_keep(re, im, mut e.tile, c)
+            .Abs => {
+                for k in 0..bins {
+                    let m = librosa.simd.hypot_x4(std.simd.f64x4.load_slice(re, 4 * k), std.simd.f64x4.load_slice(im, 4 * k))
+                    std.simd.f64x4.store_slice(m, mut e.tile_mags, k * SPECTRUM_TILE + c)
                 }
-                .Abs => std.simd.f64x4.store_slice(librosa.simd.hypot_x4(re, im), mut e.tile_re, at)
-                .Abs2 => std.simd.f64x4.store_slice(re * re + im * im, mut e.tile_re, at)
+            }
+            .Abs2 => {
+                for k in 0..bins {
+                    let (u, v) = (std.simd.f64x4.load_slice(re, 4 * k), std.simd.f64x4.load_slice(im, 4 * k))
+                    std.simd.f64x4.store_slice(u * u + v * v, mut e.tile_mags, k * SPECTRUM_TILE + c)
+                }
             }
         }
         t += lanes
         if t == count || t % SPECTRUM_TILE == 0 {
             let width = c + lanes
-            for k in 0..bins {
-                let (from, to) = (k * SPECTRUM_TILE, k * cols + col + t - width)
-                let (re, im) = (e.tile_re.view_of()[from..from + width], e.tile_im.view_of()[from..from + width])
-                if part == .Whole {
-                    for i in 0..width { out[to + i] = Complex { re: re[i], im: im[i] } }
-                } else {
-                    for i in 0..width { mags[to + i] = re[i] }
-                }
+            if part == .Whole { spectrum_place(e.tile, width, mut out, col + t - width, cols) } else {
+                spectrum_place(e.tile_mags, width, mut mags, col + t - width, cols)
             }
         }
     }
+}
+
+/// Stores four spectra, whose bin `k` lies at `4 k`, in columns `c..` of a tile.
+@overflow(wrap)
+priv fn spectrum_keep(re: [f64], im: [f64], mut tile: [Complex], c: u64) {
+    for k in 0..re.len() / 4 {
+        let row = k * SPECTRUM_TILE + c
+        let (x, y) = (re[4 * k..4 * k + 4], im[4 * k..4 * k + 4])
+        spectrum_join(x, y, mut tile[row..row + 4])
+    }
+}
+/// Copies the first `width` columns of a tile to columns `at..` of the `cols` columns of `out`.
+@overflow(wrap)
+priv fn spectrum_place<T: std.Copy + std.Storable>(tile: [T], width: u64, mut out: [T], at: u64, cols: u64) {
+    for k in 0..tile.len() / SPECTRUM_TILE {
+        let to = k * cols + at
+        let _ = std.slice.copy_from(mut out[to..to + width], tile[k * SPECTRUM_TILE..k * SPECTRUM_TILE + width])
+    }
+}
+@inline(always)
+priv fn spectrum_join(re: [f64], im: [f64], mut out: [Complex]) {
+    let n = out.len()
+    let (x, y) = (re[..n], im[..n])
+    for i in 0..n { out[i] = Complex { re: x[i], im: y[i] } }
 }
 
 /// The spectra of all frames of one channel, `cols` columns wide. The frames at each end are taken from a

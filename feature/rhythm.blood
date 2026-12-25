@@ -102,12 +102,12 @@ pub fn tempogram(
 ) -> librosa.Array fails { librosa.Error } {
     let win = options.win_length
     rhythm_check(options.sr, options.hop_length, win)?
-    let window = librosa.filters.get_window(options.window, win)?
     let env = rhythm_envelope(source, options.sr, options.hop_length)?
     let n = env.cols()
     if env.ndim() == 0 || n == 0 { fail rhythm_bad("cannot take the tempogram of an empty onset envelope") }
     if !options.center && n < win { fail rhythm_bad("the envelope is too short (n=$n) for win_length=$win") }
     if env.len() > RHYTHM_MAX_SIZE / win { fail rhythm_bad("win_length=$win is too long for ${env.len()} frames") }
+    let window = librosa.filters.get_window(options.window, win)?
     let half = if options.center { win / 2 } else { 0 }
     let padded = librosa.util.pad(env, half, half, .{ mode: .LinearRamp })?
     let frames = if options.center { n } else { n - win + 1 }

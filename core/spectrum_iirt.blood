@@ -73,9 +73,8 @@ pub fn iirt(y: Array, options: IirtOptions = IirtOptions {}) -> Array fails { Er
             let x = filtered.row(c)
             for t in 0..frames {
                 let start = (t.to_f64() * step).round_ties_even().to_u64()
-                let sum: f64 = 0.0
-                for i in start..std.num.min(start + width, x.len()) { sum += x[i] * x[i] }
-                out.data[(c * bands + band) * frames + t] = factor * sum
+                let frame = x[std.num.min(start, x.len())..std.num.min(start + width, x.len())]
+                out.data[(c * bands + band) * frames + t] = factor * librosa.linalg.dot(frame, frame)
             }
         }
     }

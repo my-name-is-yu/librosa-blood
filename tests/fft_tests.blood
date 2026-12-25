@@ -1,0 +1,91 @@
+namespace librosa.fft.tests
+
+/// `exp(-2 pi i k / n)` from the smallest equivalent angle: the transform of an impulse at 1, at bin `k`.
+priv fn direct_root(n: u64, k: u64) -> librosa.Complex {
+    // Quarter turns are exact, and what is left is at most an eighth of a turn either way.
+    let quarters = (8 * (k % n) + n) / (2 * n)
+    let rest = (4 * (k % n)).to_f64() - (quarters * n).to_f64()
+    let (s, c) = (rest / n.to_f64() * (std.f64.PI / 2.0)).sin_cos()
+    match quarters % 4 {
+        0 => librosa.Complex.new(c, -s)
+        1 => librosa.Complex.new(-s, -c)
+        2 => librosa.Complex.new(-c, s)
+        _ => librosa.Complex.new(s, c)
+    }
+}
+
+/// The largest error of any bin of any lane, each of which holds an impulse of size 1 at a place of its own.
+priv fn impulse_error(p: librosa.fft.Plan, lanes: u64, backward: bool) -> f64 {
+    let (n, w) = (p.n, p.work(lanes))
+    let places = [(1 + b * (n / 3 + 1)) % n for b in 0..lanes]
+    for b in 0..lanes { w.re[places[b] * lanes + b] = 1.0 }
+    if backward { p.inverse_work(mut w) } else { p.forward_work(mut w) }
+    let worst: f64 = 0.0
+    for k in 0..n {
+        for b in 0..lanes {
+            let z = direct_root(n, k * places[b])
+            let want = if backward { z.conj() } else { z }
+            worst = worst.maximum(librosa.Complex.new(w.re[k * lanes + b], w.im[k * lanes + b]).sub(want).abs())
+        }
+    }
+    worst
+}
+
+test "Transforms of single impulses are exact to a few units in the last place" {
+    // Powers of two, every radix, and lengths that are split.
+    let direct = [
+        1u64, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 16, 22, 26, 35, 54, 60, 64, 98, 162, 200, 343, 1024, 1155, 2048, 3528, 4096, 5005
+        16384, 16875, 19683, 20449, 22050, 32768, 100100, 131072
+    ]
+    // Lengths that need a convolution, some of them split too.
+    let indirect = [17u64, 31, 1009, 16411, 17017, 17527]
+    // One unit in the last place of 1 is 2.2e-16.
+    for n in direct { check_impulses(n, 6.0 * std.f64.EPSILON) }
+    for n in indirect { check_impulses(n, 12.0 * std.f64.EPSILON) }
+}
+priv fn check_impulses(n: u64, limit: f64) {
+    let p = librosa.fft.Plan.new(n)
+    for lanes in [1u64, 4, 3] {
+        let (there, back) = (impulse_error(p, lanes, false), impulse_error(p, lanes, true))
+        assert there < limit && back < limit || "$n x $lanes: $there $back" == ""
+    }
+}
+
+test "Real transforms of any length and any number of lanes agree with the complex one" {
+    let rng = std.rand.seeded(3)
+    for n in [1u64, 2, 5, 6, 8, 10, 14, 50, 101, 256, 400, 1026, 33750, 35054] {
+        for given in [n, n / 2, 0] {
+            let x = [rng.unit() - 0.5 for _ in 0..given]
+            let padded = [librosa.Complex.new(if i < given { x[i] } else { 0.0 }, 0.0) for i in 0..n]
+            let want = librosa.fft.fft(padded)
+            let p = librosa.fft.RealPlan.new(n)
+            for lanes in [1u64, 4] {
+                let w = p.work(lanes)
+                p.load_padded(mut w, x)
+                p.forward(mut w)
+                let error: f64 = 0.0
+                for k in 0..p.bins() {
+                    error = error.maximum(librosa.Complex.new(w.re[k * lanes], w.im[k * lanes]).sub(want[k]).abs())
+                }
+                p.inverse(mut w)
+                let y = Vec.filled<f64>(n, 1.0)
+                p.unload(w, 0, 0, mut y)
+                for i in 0..n { error = error.maximum((y[i] - padded[i].re).abs()) }
+                for from in [n / 3, n / 2 / 2 * 2, n] {
+                    let part = Vec.filled<f64>((n - from) * 2 / 3, 1.0)
+                    p.unload(w, 0, from, mut part)
+                    assert part.view_of() == y.view_of()[from..from + part.len()]
+                }
+                assert error < 1e-14 * n.to_f64().sqrt() || "$n x $lanes, $given given: $error" == ""
+            }
+        }
+    }
+}
+
+test "convolution_len returns smooth multiples of four that are long enough" {
+    for least in [0u64, 1, 4, 5, 100, 1021, 11757, 1322999] {
+        let m = librosa.fft.convolution_len(least)
+        assert m >= least && m % 4 == 0 && librosa.fft.next_fast_len(m) == m
+        assert m <= 4 || m < 2 * least
+    }
+}

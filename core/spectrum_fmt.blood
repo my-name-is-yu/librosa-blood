@@ -39,7 +39,7 @@ pub fn fmt(y: Array, options: FmtOptions = FmtOptions {}) -> CArray fails { Erro
         if n_fmt == 0 { fail spectrum_bad("t_min=$t_min is too large for a signal of length $n") }
     }
     if n_fmt > SPECTRUM_MAX { fail spectrum_bad("n_fmt=$n_fmt is too large") }
-    for v in y.data { if !v.is_finite() { fail spectrum_bad("y must be finite everywhere") } }
+    if !librosa.util.all_finite(y.data) { fail spectrum_bad("y must be finite everywhere") }
 
     let step = 1.0 / size
     let x = [k.to_f64() * step for k in 0..n]
@@ -48,18 +48,33 @@ pub fn fmt(y: Array, options: FmtOptions = FmtOptions {}) -> CArray fails { Erro
     let points = n_fmt.to_f64() + over.ceil()
     // Clipping only undoes rounding errors, but the interpolation accepts no points outside the signal.
     let (low, high) = (t_min / size, x[n - 1])
-    let grid = [base.pow(start + i.to_f64() * (0.0 - start / points)).maximum(low).minimum(high) for i in 0..n_fmt]
+    // Every power of the base is the product of one of these and of the first one of its tile.
+    let (pace, tile) = (0.0 - start / points, 1024u64)
+    let small = [base.pow(i.to_f64() * pace) for i in 0..std.num.min(tile, n_fmt)]
+    let grid = Vec.filled<f64>(n_fmt, 0.0)
+    for from in 0..(n_fmt + tile - 1) / tile {
+        let first = base.pow(start + (from * tile).to_f64() * pace)
+        let to = grid.slice_mut(from * tile, std.num.min((from + 1) * tile, n_fmt))
+        for i in 0..to.len() { to[i] = (first * small[i]).maximum(low).minimum(high) }
+    }
     for i in 1..n_fmt {
         if grid[i] == grid[i - 1] { fail spectrum_bad("Redundant sample positions in Mellin transform") }
     }
-    let resampled = librosa.util.interp1d(x, y, Array.from_slice(grid), .{
+    let times = Array.from_vec(move grid)
+    let resampled = librosa.util.interp1d(x, y, times, .{
         axis: axis.to_i64()
         kind: options.kind
         assume_sorted: true
     })?
 
     let scale = size.sqrt() / n_fmt.to_f64()
-    let window = [v.pow(options.beta) * scale for v in grid]
+    let Array { data: window, .. } = move times
+    // The square root is the default, and much faster than a power.
+    if options.beta == 0.5 {
+        for v in mut window { v = v.sqrt() * scale }
+    } else {
+        for v in mut window { v = v.pow(options.beta) * scale }
+    }
     let l = librosa.util.lanes(resampled.shape, axis.to_i64())?
     let plan = librosa.fft.RealPlan.new(n_fmt)
     let work = plan.work(1)
@@ -67,13 +82,18 @@ pub fn fmt(y: Array, options: FmtOptions = FmtOptions {}) -> CArray fails { Erro
     let shape = resampled.shape.clone()
     shape[axis] = bins
     let out = CArray.zeros(move shape)
-    let lane = Vec.filled<f64>(n_fmt, 0.0)
+    let lane = Vec.filled<f64>(if l.inner == 1 { 0 } else { n_fmt }, 0.0)
     for o in 0..l.outer {
         for i in 0..l.inner {
-            for k in 0..n_fmt { lane[k] = resampled.data[(o * n_fmt + k) * l.inner + i] }
-            plan.load(mut work, lane, 0, 1, window)
+            if l.inner == 1 {
+                plan.load(mut work, resampled.data.view_of()[o * n_fmt..(o + 1) * n_fmt], 0, 1, window)
+            } else {
+                for k in 0..n_fmt { lane[k] = resampled.data[(o * n_fmt + k) * l.inner + i] }
+                plan.load(mut work, lane, 0, 1, window)
+            }
             plan.forward(mut work)
-            for k in 0..bins { out.data[(o * bins + k) * l.inner + i] = Complex { re: work.re[k], im: work.im[k] } }
+            let (re, im) = (work.re.view_of()[..bins], work.im.view_of()[..bins])
+            for k in 0..bins { out.data[(o * bins + k) * l.inner + i] = Complex { re: re[k], im: im[k] } }
         }
     }
     out

@@ -28,13 +28,14 @@ pub fn make_interp_spline(x: [f64], y: librosa.Array, k: u64 = 3, ends: SplineEn
     for i in 1..n { if x[i] <= x[i - 1] { fail bad("x must be strictly increasing") } }
     let natural = ends is .Natural
     if natural && k != 3 { fail bad("natural end conditions need a cubic spline") }
+    // Natural ends stand in for two of the points.
+    if n < (if natural { 2 } else { k + 1 }) { fail bad("a spline of degree $k needs more than $n points") }
     if k < 2 {
         let t = x.to_vec()
         t.push(x[n - 1])
         if k == 1 { t = [if i == 0 { x[0] } else { x[std.num.min(i - 1, n - 1)] } for i in 0..n + 2] }
         return BSpline { t: move t, c: y.clone(), k }
     }
-    if n < 2 || (!natural && n < k + 1) { fail bad("a spline of degree $k needs more than $n points") }
     let t = Vec.filled<f64>(k + 1, x[0])
     if natural { for i in 1..n - 1 { t.push(x[i]) } }
     else if k == 3 { for i in 2..n - 2 { t.push(x[i]) } }
@@ -46,8 +47,9 @@ pub fn make_interp_spline(x: [f64], y: librosa.Array, k: u64 = 3, ends: SplineEn
     let width = y.data.len() / n
     let c = Vec.filled<f64>(size * width, 0.0)
     let band = Band { n: size, k, a: Vec.filled<f64>(size * (3 * k + 1), 0.0) }
+    let at = k
     for i in 0..n {
-        let at = find_interval(t, k, size, x[i])
+        at = find_near(t, k, size, x[i], at)
         let h = basis(t, k, x[i], at, 0)
         for j in 0..k + 1 { band_set(mut band, i + lead, at - k + j, h[j]) }
         for j in 0..width { c[(i + lead) * width + j] = y.data[i * width + j] }
@@ -72,13 +74,17 @@ pub fn BSpline.eval(s: BSpline, x: [f64], extrapolate: bool = true) -> librosa.A
     let k = s.k
     let size = s.t.len() - k - 1
     let width = s.c.data.len() / s.c.shape[0]
+    let shape = s.c.shape.clone()
+    shape[0] = x.len()
+    if k == 3 && width == 1 && extrapolate { return librosa.Array.new(move shape, eval_cubic(s.t, s.c.data, x)) }
     let out: Vec<f64> = Vec.with_capacity(x.len() * width)
+    let at = k
     for v in x {
         if v.is_nan() || (!extrapolate && (v < s.t[k] || v > s.t[size])) {
             for _j in 0..width { out.push(std.f64.NAN) }
             continue
         }
-        let at = find_interval(s.t, k, size, v)
+        at = find_near(s.t, k, size, v, at)
         let h = basis(s.t, k, v, at, 0)
         for j in 0..width {
             let sum = 0.0
@@ -86,8 +92,6 @@ pub fn BSpline.eval(s: BSpline, x: [f64], extrapolate: bool = true) -> librosa.A
             out.push(sum)
         }
     }
-    let shape = s.c.shape.clone()
-    shape[0] = x.len()
     librosa.Array.new(move shape, move out)
 }
 
@@ -99,6 +103,74 @@ priv fn find_interval(t: [f64], k: u64, size: u64, x: f64) -> u64 {
         if t[mid] <= x { lo = mid } else { hi = mid }
     }
     lo
+}
+
+/// `find_interval` for an `x` that is probably in interval `at` or the next one.
+@inline
+priv fn find_near(t: [f64], k: u64, size: u64, x: f64, at: u64) -> u64 {
+    if t[at] <= x {
+        if at + 1 == size || x < t[at + 1] { return at }
+        if at + 2 == size || x < t[at + 2] { return at + 1 }
+    }
+    find_interval(t, k, size, x)
+}
+
+/// The cubic spline with knots `t` and coefficients `c` at `x`. Four values at a time go through the steps of
+/// `basis`, which gives the same result.
+priv fn eval_cubic(t: [f64], c: [f64], x: [f64]) -> Vec<f64> {
+    let (n, size) = (x.len(), c.len())
+    let out = Vec.filled<f64>(n, 0.0)
+    let at: [u64; 4] = [3, 3, 3, 3]
+    let knots: [simd<f64, 4>; 6] = [std.simd.f64x4.splat(0.0); 6]
+    let coefs: [simd<f64, 4>; 4] = [std.simd.f64x4.splat(0.0); 4]
+    // The interval that all lanes of `knots` and `coefs` belong to, or 0.
+    let held: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        // Fewer than four at the end repeat the last one.
+        let last = std.num.min(n - 1 - i, 3)
+        let v = [x[i], x[i + std.num.min(1, last)], x[i + std.num.min(2, last)], x[i + last]]
+        if held > 0 && t[held] <= v[0].minimum(v[1]).minimum(v[2]).minimum(v[3]) && v[0].maximum(v[1]).maximum(v[2]).maximum(v[3]) < t[held + 1] {
+            at = [held, held, held, held]
+        } else {
+            let near = at[3]
+            for b in 0..4 {
+                near = find_near(t, 3, size, v[b], near)
+                at[b] = near
+            }
+            for j in 0..6 {
+                knots[j] = std.simd.f64x4.from_array([t[at[0] + j - 2], t[at[1] + j - 2], t[at[2] + j - 2], t[at[3] + j - 2]])
+            }
+            for j in 0..4 {
+                coefs[j] = std.simd.f64x4.from_array([c[at[0] + j - 3], c[at[1] + j - 3], c[at[2] + j - 3], c[at[3] + j - 3]])
+            }
+            held = if at[0] == at[1] && at[1] == at[2] && at[2] == at[3] { at[0] } else { 0 }
+        }
+        let y = cubic_values(knots, coefs, std.simd.f64x4.from_array(v))
+        if last == 3 {
+            std.simd.f64x4.store_slice(y, mut out, i)
+        } else {
+            let a = std.simd.f64x4.to_array(y)
+            for b in 0..last + 1 { out[i + b] = a[b] }
+        }
+        i += 4
+    }
+    out
+}
+@inline(always)
+priv fn cubic_values(t: [simd<f64, 4>; 6], c: [simd<f64, 4>; 4], x: simd<f64, 4>) -> simd<f64, 4> {
+    let (a, b) = (x - t[2], t[3] - x)
+    let w = std.simd.f64x4.splat(1.0) / (t[3] - t[2])
+    let (p0, p1) = (w * b, w * a)
+    let u = p0 / (t[3] - t[1])
+    let v = p1 / (t[4] - t[2])
+    let (q0, q1, q2) = (u * b, u * (x - t[1]) + v * (t[4] - x), v * a)
+    let r = q0 / (t[3] - t[0])
+    let s = q1 / (t[4] - t[1])
+    let y = q2 / (t[5] - t[2])
+    let (h0, h1) = (r * b, r * (x - t[0]) + s * (t[4] - x))
+    let (h2, h3) = (s * (x - t[1]) + y * (t[5] - x), y * a)
+    h0 * c[0] + h1 * c[1] + h2 * c[2] + h3 * c[3]
 }
 
 /// Derivatives of order `nu` at `x` of the `k + 1` B-splines that are non-zero on `[t[at], t[at + 1]]`.

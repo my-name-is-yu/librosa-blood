@@ -149,11 +149,21 @@ pub fn autocorrelate(y: Array, max_size: Option<u64> = .None) -> Array {
     let shape = y.shape.clone()
     if y.ndim() > 0 { shape[y.ndim() - 1] = size }
     if n == 0 { return Array.zeros(move shape) }
-    let plan = librosa.fft.Plan.new(librosa.fft.next_pow2(2 * n - 1))
-    let out: Vec<f64> = Vec.with_capacity(shape_size(shape))
+    // Lags from `size` on may wrap around.
+    let plan = librosa.fft.RealPlan.new(2 * librosa.fft.convolution_len((n + std.num.max(size, 1)) / 2))
+    let work = plan.work()
+    let bins = plan.bins()
+    let out = Vec.filled<f64>(shape_size(shape), 0.0)
     for r in 0..audio_rows(y) {
-        let power = [Complex { re: z.abs2(), im: 0.0 } for z in plan.rfft(y.row(r))]
-        out.append_copy(plan.irfft(power).slice(0, size))
+        plan.load_padded(mut work, y.row(r))
+        plan.forward(mut work)
+        let (re, im) = (work.re.slice_mut(0, bins), work.im.slice_mut(0, bins))
+        for k in 0..bins {
+            re[k] = re[k] * re[k] + im[k] * im[k]
+            im[k] = 0.0
+        }
+        plan.inverse(mut work)
+        plan.unload(work, 0, 0, mut out.slice_mut(r * size, (r + 1) * size))
     }
     Array.new(move shape, move out)
 }
@@ -165,7 +175,7 @@ pub fn autocorrelate_complex(y: CArray, max_size: Option<u64> = .None) -> CArray
     let shape = y.shape.clone()
     if y.ndim() > 0 { shape[y.ndim() - 1] = size }
     if n == 0 { return CArray.zeros(move shape) }
-    let plan = librosa.fft.Plan.new(librosa.fft.next_pow2(2 * n - 1))
+    let plan = librosa.fft.Plan.new(librosa.fft.convolution_len(n + std.num.max(size, 1) - 1))
     let out: Vec<Complex> = Vec.with_capacity(shape_size(shape))
     for r in 0..y.len() / n {
         let w = Vec.filled<Complex>(plan.n, COMPLEX_ZERO)

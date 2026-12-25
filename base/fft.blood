@@ -31,11 +31,14 @@ priv struct Stage { radix: u64, m: u64, tw: u64 }
 pub struct Plan {
     pub n: u64
     priv stages: Vec<Stage>
-    /// `exp(-2 pi i p k / (radix m))` for each stage, group `p < m` and `0 < k < radix`.
+    /// `exp(-2 pi i p k / (radix m))` for each stage, group `p < m` and `0 < k < radix`. `k` changes fastest, but
+    /// slowest for a first stage of radix 4.
     priv tw_re: Vec<f64>
     priv tw_im: Vec<f64>
     /// The plan of the Bluestein convolution, if there is one.
     priv inner: Vec<Plan>
+    /// Long transforms consist of shorter ones instead of stages.
+    priv split: Vec<Split>
     /// Bluestein chirp `exp(-pi i k^2 / n)`.
     priv chirp: Vec<librosa.Complex>
     /// Transform of the conjugate chirp, scaled by one over the convolution length.
@@ -58,6 +61,8 @@ pub fn next_fast_len(n: u64) -> u64 {
     }
 }
 
+/// Whether there are passes for all prime factors of `n > 0`.
+priv fn is_smooth(n: u64) -> bool { without(without(without(rough_part(n), 7), 11), 13) == 1 }
 /// What is left of `n > 0` once its factors 2, 3 and 5 are divided out.
 priv fn rough_part(n: u64) -> u64 { without(without(without(n, 2), 3), 5) }
 /// What is left of `n > 0` once every factor `p` is divided out.
@@ -70,50 +75,94 @@ priv fn without(n: u64, p: u64) -> u64 {
 /// The powers of `exp(-2 pi i / n)`.
 priv struct Roots {
     n: u64
-    /// Of these many powers and of their multiples, any other power is a product of two. 0 for a small `n`,
-    /// where each power is computed by itself.
-    step: u64
+    /// Any power is a product of one below `1 << bits` and of a multiple of that. 0 for a small `n`, where `fine`
+    /// has all powers up to `n / 8`, or is empty because `n` is not a multiple of 8.
+    bits: u64
     fine: Vec<librosa.Complex>
     coarse: Vec<librosa.Complex>
 }
-priv fn root(n: u64, k: u64) -> librosa.Complex {
-    librosa.Complex.from_polar(1.0, -2.0 * std.f64.PI * k.to_f64() / n.to_f64())
+/// Power `k < n`, found from an angle of at most an eighth of a turn, which loses the least precision.
+@inline
+priv fn root(n: u64, k: u64, eighth: [librosa.Complex]) -> librosa.Complex {
+    // In units of `1 / 8 n` of a turn.
+    let below = 2 * k <= n
+    let half = if below { 8 * k } else { 8 * (n - k) }
+    let ahead = half <= 2 * n
+    let quarter = if ahead { half } else { 4 * n - half }
+    let near = quarter <= n
+    let angle = if near { quarter } else { 2 * n - quarter }
+    let z = if eighth.is_empty() { small_root(n, angle) } else { eighth[angle / 8] }
+    let (x, y) = if near { (z.re, z.im) } else { (z.im, z.re) }
+    librosa.Complex { re: if ahead { x } else { 0.0 - x }, im: if below { 0.0 - y } else { y } }
 }
-priv fn Roots.new(n: u64) -> Roots {
-    if n <= 4096 { return Roots { n, step: 0, fine: [], coarse: [] } }
-    let step = n.to_f64().sqrt().to_u64() + 1
-    Roots { n, step, fine: [root(n, k) for k in 0..step], coarse: [root(n, k * step) for k in 0..n / step + 1] }
+/// `exp(2 pi i k / (8 n))` for `k <= n`.
+priv fn small_root(n: u64, k: u64) -> librosa.Complex {
+    librosa.Complex.from_polar(1.0, std.f64.PI / 4.0 * k.to_f64() / n.to_f64())
+}
+priv fn roots_of(n: u64) -> Roots {
+    if n <= 4096 {
+        let fine: Vec<librosa.Complex> = []
+        if n % 8 == 0 { fine = [small_root(n, 8 * k) for k in 0..n / 8 + 1] }
+        return Roots { n, bits: 0, fine: move fine, coarse: [] }
+    }
+    let bits: u64 = 6
+    while (1u64 << 2 * bits) < n { bits += 1 }
+    let step = 1u64 << bits
+    Roots { n, bits, fine: [root(n, k, []) for k in 0..step], coarse: [root(n, k * step, []) for k in 0..(n - 1) / step + 1] }
 }
 /// Power `k < n`.
 @inline
-priv fn Roots.at(r: Roots, k: u64) -> librosa.Complex {
-    if r.step == 0 { root(r.n, k) } else { r.coarse[k / r.step].mul(r.fine[k % r.step]) }
+priv fn power(r: Roots, k: u64) -> librosa.Complex {
+    if r.bits == 0 { return root(r.n, k, r.fine) }
+    let (a, b) = (r.coarse[k >> r.bits], r.fine[k & ((1u64 << r.bits) - 1)])
+    librosa.Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+
+priv fn Plan.empty(n: u64) -> Plan {
+    Plan { n, stages: [], tw_re: [], tw_im: [], inner: [], split: [], chirp: [], kernel: [] }
 }
 
 pub fn Plan.new(n: u64) -> Plan {
     assert n > 0
-    if without(without(without(rough_part(n), 7), 11), 13) == 1 { return smooth_plan(n) }
-    let m = convolution_len(2 * n - 1)
-    // k^2 is reduced modulo 2n first, so the angle keeps full precision.
-    let roots = Roots.new(2 * n)
-    let chirp = [roots.at(k * k % (2 * n)) for k in 0..n]
-    let kernel = Vec.filled<librosa.Complex>(m, librosa.COMPLEX_ZERO)
-    let inv = 1.0 / m.to_f64()
-    for k in 0..n {
-        let c = chirp[k].conj().scale(inv)
-        kernel[k] = c
-        if k > 0 { kernel[m - k] = c }
+    let p = Plan.empty(n)
+    if split_lengths(n) is .Some(l) {
+        p.split.push(split_new(l.0, l.1))
+        return p
     }
-    let inner = smooth_plan(m)
-    inner.forward(mut kernel)
-    Plan { n, stages: [], tw_re: [], tw_im: [], inner: [move inner], chirp: move chirp, kernel: move kernel }
+    if is_smooth(n) { return smooth_plan(n) }
+    let inner = Plan.new(convolution_len(2 * n - 1))
+    let m = inner.n
+    let roots = roots_of(2 * n)
+    p.chirp = Vec.with_capacity(n)
+    // This is k^2 modulo 2n, which keeps the full precision of the angle.
+    let square: u64 = 0
+    for k in 0..n {
+        p.chirp.push(power(roots, square))
+        square += 2 * k + 1
+        if square >= 2 * n { square -= 2 * n }
+    }
+    let inv = 1.0 / m.to_f64()
+    let w = inner.work()
+    for k in 0..n {
+        let c = p.chirp[k].conj().scale(inv)
+        w.re[k] = c.re
+        w.im[k] = c.im
+        if k > 0 {
+            w.re[m - k] = c.re
+            w.im[m - k] = c.im
+        }
+    }
+    inner.forward_work(mut w)
+    p.kernel = [librosa.Complex { re: w.re[k], im: w.im[k] } for k in 0..m]
+    p.inner.push(move inner)
+    p
 }
 
-/// The length of at least `least` that is cheapest to transform: few passes matter as much as few points. A
+/// The length of at least `least` that is cheapest to transform, a multiple of four: few passes matter as much as few points. A
 /// multiple of four keeps every pass vectorized.
-priv fn convolution_len(least: u64) -> u64 {
+pub fn convolution_len(least: u64) -> u64 {
     let (best, cost) = (0u64, std.u64.MAX)
-    for (odd, passes) in [(1u64, 0u64), (3, 1), (5, 1), (9, 2), (15, 2), (25, 2), (27, 3)] {
+    for (odd, passes) in [(1u64, 0u64), (3, 1), (5, 1), (9, 2), (15, 2), (25, 2), (27, 3), (45, 3), (75, 3), (81, 4)] {
         let (m, twos) = (4 * odd, 2u64)
         while m < least {
             m *= 2
@@ -128,31 +177,70 @@ priv fn convolution_len(least: u64) -> u64 {
     best
 }
 
-priv fn smooth_plan(n: u64) -> Plan {
-    let p = Plan { n, stages: [], tw_re: [], tw_im: [], inner: [], chirp: [], kernel: [] }
-    let roots = Roots.new(n)
-    let left = n
-    for radix in [4u64, 2, 3, 5, 7, 11, 13] {
+/// The radices of the passes that make up a transform of a smooth length `n`.
+priv fn stage_radices(n: u64) -> Vec<u64> {
+    let (left, fours) = (n, 0u64)
+    while left % 4 == 0 {
+        left /= 4
+        fours += 1
+    }
+    let out: Vec<u64> = []
+    // Long transforms gain from fewer passes, although their points are too many places apart for the cache.
+    let sixteens = if n > 65536 && fours > 0 { (fours - 1) / 2 } else { 0 }
+    // Radix 4 comes first, since the first pass is the hardest to vectorize for a single transform.
+    for _ in 0..fours - 2 * sixteens { out.push(4) }
+    for _ in 0..sixteens { out.push(16) }
+    // Without a radix 4, a long first pass makes room for vectors in the next one.
+    for radix in if fours > 0 { [2u64, 3, 5, 7, 11, 13] } else { [7u64, 5, 3, 2, 11, 13] } {
         while left % radix == 0 {
-            let m = left / radix
-            p.stages.push(Stage { radix, m, tw: p.tw_re.len() })
-            for g in 0..m {
-                for k in 1..radix {
-                    let w = roots.at(g * k * (n / left))
+            left /= radix
+            out.push(radix)
+        }
+    }
+    out
+}
+
+priv fn smooth_plan(n: u64) -> Plan {
+    let (p, roots, radices) = (Plan.empty(n), roots_of(n), stage_radices(n))
+    let (left, total) = (n, 0u64)
+    for radix in radices {
+        left /= radix
+        total += (radix - 1) * left
+    }
+    p.tw_re = Vec.with_capacity(total)
+    p.tw_im = Vec.with_capacity(total)
+    left = n
+    for radix in radices {
+        let m = left / radix
+        p.stages.push(Stage { radix, m, tw: p.tw_re.len() })
+        if radix == 4 && left == n {
+            // The first pass of a single transform reads four in a row.
+            for k in 1..4u64 {
+                for g in 0..m {
+                    let w = power(roots, g * k)
                     p.tw_re.push(w.re)
                     p.tw_im.push(w.im)
                 }
             }
             left = m
+            continue
         }
+        for g in 0..m {
+            for k in 1..radix {
+                let w = power(roots, g * k * (n / left))
+                p.tw_re.push(w.re)
+                p.tw_im.push(w.im)
+            }
+        }
+        left = m
     }
     p
 }
 
 /// Buffers for transforming `lanes` signals at a time.
-pub fn Plan.work(p: Plan, lanes: u64 = 1) -> Work {
-    Work.sized(if p.inner.is_empty() { p.n } else { p.inner[0].n }, lanes)
-}
+pub fn Plan.work(p: Plan, lanes: u64 = 1) -> Work { Work.sized(work_points(p), lanes) }
+/// How many points each lane of the buffers must have.
+priv fn work_points(p: Plan) -> u64 { if p.inner.is_empty() { p.n } else { p.inner[0].n } }
 
 /// Transforms every lane of `w` in place, without scaling.
 pub fn Plan.forward_work(p: Plan, mut w: Work) {
@@ -166,19 +254,46 @@ pub fn Plan.inverse_work(p: Plan, mut w: Work) {
 }
 
 priv fn Plan.run(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>, mut re2: Vec<f64>, mut im2: Vec<f64>, lanes: u64) {
+    if !p.split.is_empty() && (lanes == 1 || lanes == 4) {
+        let size = p.n * lanes
+        split_run(
+            p.split[0], mut re.slice_mut(0, size), mut im.slice_mut(0, size), mut re2.slice_mut(0, size), mut im2.slice_mut(0, size), lanes
+        )
+        std.mem.swap(mut re, mut re2)
+        std.mem.swap(mut im, mut im2)
+        return
+    }
+    if !p.split.is_empty() {
+        let w = p.work()
+        for lane in 0..lanes {
+            for k in 0..p.n {
+                w.re[k] = re[k * lanes + lane]
+                w.im[k] = im[k * lanes + lane]
+            }
+            p.forward_work(mut w)
+            for k in 0..p.n {
+                re[k * lanes + lane] = w.re[k]
+                im[k * lanes + lane] = w.im[k]
+            }
+        }
+        return
+    }
     if p.inner.is_empty() {
         let s = lanes
         for g in p.stages {
             let (wr, wi) = (p.tw_re.view_of()[g.tw..], p.tw_im.view_of()[g.tw..])
             match g.radix {
+                2 | 3 | 5 | 7 if s == 1 => pass_first(g.radix, g.m, wr, wi, re, im, mut re2, mut im2)
                 4 => if s == 1 {
                     pass4_first(g.m, wr, wi, re, im, mut re2, mut im2)
                 } else {
-                    pass4(g.m, s, wr, wi, re, im, mut re2, mut im2)
+                    pass4(g.m, s, s == lanes, wr, wi, re, im, mut re2, mut im2)
                 }
+                16 => pass16(g.m, s, wr, wi, re, im, mut re2, mut im2)
                 2 => pass2(g.m, s, wr, wi, re, im, mut re2, mut im2)
                 3 => pass3(g.m, s, wr, wi, re, im, mut re2, mut im2)
                 5 => pass5(g.m, s, wr, wi, re, im, mut re2, mut im2)
+                7 => pass7(g.m, s, wr, wi, re, im, mut re2, mut im2)
                 _ => pass_odd(g.radix, g.m, s, wr, wi, re, im, mut re2, mut im2)
             }
             std.mem.swap(mut re, mut re2)
@@ -197,276 +312,6 @@ priv fn Plan.run(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>, mut re2: Vec<f64>,
     scale_lanes(p.kernel, mut re, mut im, lanes)
     p.inner[0].run(mut im, mut re, mut im2, mut re2, lanes)
     scale_lanes(p.chirp, mut re, mut im, lanes)
-}
-
-/// Multiplies element `k` of every lane by `by[k]`.
-@overflow(wrap)
-priv fn scale_lanes(by: [librosa.Complex], mut re: [f64], mut im: [f64], lanes: u64) {
-    for k in 0..by.len() {
-        let c = by[k]
-        for i in k * lanes..(k + 1) * lanes {
-            let (a, b) = (re[i], im[i])
-            re[i] = a * c.re - b * c.im
-            im[i] = a * c.im + b * c.re
-        }
-    }
-}
-
-/// Four complex numbers.
-@derive(Copy)
-priv struct V { re: simd<f64, 4>, im: simd<f64, 4> }
-
-@inline(always)
-priv fn V.add(a: V, b: V) -> V { V { re: a.re + b.re, im: a.im + b.im } }
-@inline(always)
-priv fn V.sub(a: V, b: V) -> V { V { re: a.re - b.re, im: a.im - b.im } }
-@inline(always)
-priv fn V.scale(a: V, k: f64) -> V {
-    let s = std.simd.f64x4.splat(k)
-    V { re: a.re * s, im: a.im * s }
-}
-/// `a + k b`
-@inline(always)
-priv fn V.add_scaled(a: V, b: V, k: simd<f64, 4>) -> V {
-    V { re: std.simd.f64x4.fma(b.re, k, a.re), im: std.simd.f64x4.fma(b.im, k, a.im) }
-}
-/// `a + -i b`
-@inline(always)
-priv fn V.sub_i(a: V, b: V) -> V { V { re: a.re + b.im, im: a.im - b.re } }
-/// `a + i b`
-@inline(always)
-priv fn V.add_i(a: V, b: V) -> V { V { re: a.re - b.im, im: a.im + b.re } }
-@inline(always)
-priv fn V.mul(a: V, w: V) -> V {
-    V {
-        re: std.simd.f64x4.fma(a.re, w.re, -(a.im * w.im))
-        im: std.simd.f64x4.fma(a.re, w.im, a.im * w.re)
-    }
-}
-@inline(always)
-priv fn V.splat(re: f64, im: f64) -> V { V { re: std.simd.f64x4.splat(re), im: std.simd.f64x4.splat(im) } }
-
-/// `count <= 4` numbers from `at`, the missing ones being zero.
-@inline(always)
-priv fn V.load(re: [f64], im: [f64], at: u64, count: u64) -> V {
-    if count == 4 {
-        V { re: std.simd.f64x4.load_slice(re, at), im: std.simd.f64x4.load_slice(im, at) }
-    } else { load_part(re, im, at, count) }
-}
-@inline(never)
-priv fn load_part(re: [f64], im: [f64], at: u64, count: u64) -> V {
-    let a: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    let b: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    for i in 0..count {
-        a[i] = re[at + i]
-        b[i] = im[at + i]
-    }
-    V { re: std.simd.f64x4.from_array(a), im: std.simd.f64x4.from_array(b) }
-}
-@inline(always)
-priv fn V.store(v: V, mut re: [f64], mut im: [f64], at: u64, count: u64) {
-    if count == 4 {
-        std.simd.f64x4.store_slice(v.re, mut re, at)
-        std.simd.f64x4.store_slice(v.im, mut im, at)
-    } else { store_part(v, mut re, mut im, at, count) }
-}
-@inline(never)
-priv fn store_part(v: V, mut re: [f64], mut im: [f64], at: u64, count: u64) {
-    let (a, b) = (std.simd.f64x4.to_array(v.re), std.simd.f64x4.to_array(v.im))
-    for i in 0..count {
-        re[at + i] = a[i]
-        im[at + i] = b[i]
-    }
-}
-
-// Stockham passes: point `j` of group `p` is read at `(p + j m) s` and written at `(radix p + j) s`,
-// for `s` transforms side by side. This sorts the output on the way, without a bit reversal.
-
-priv fn pass4(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
-    for p in 0..m {
-        let (w1, w2) = (V.splat(wr[3 * p], wi[3 * p]), V.splat(wr[3 * p + 1], wi[3 * p + 1]))
-        let w3 = V.splat(wr[3 * p + 2], wi[3 * p + 2])
-        let q: u64 = 0
-        while q + 4 <= s {
-            join4(p * s + q, m * s, 4 * p * s + q, s, 4, w1, w2, w3, re, im, mut yr, mut yi)
-            q += 4
-        }
-        if q < s { join4(p * s + q, m * s, 4 * p * s + q, s, s - q, w1, w2, w3, re, im, mut yr, mut yi) }
-    }
-}
-@inline(always)
-priv fn join4(
-    from: u64, gap: u64, to: u64, s: u64, n: u64, w1: V, w2: V, w3: V,
-    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
-) {
-    let a = V.load(re, im, from, n)
-    let b = V.load(re, im, from + gap, n)
-    let c = V.load(re, im, from + 2 * gap, n)
-    let d = V.load(re, im, from + 3 * gap, n)
-    let (ac, ca, bd, db) = (a.add(c), a.sub(c), b.add(d), b.sub(d))
-    ac.add(bd).store(mut yr, mut yi, to, n)
-    ca.sub_i(db).mul(w1).store(mut yr, mut yi, to + s, n)
-    ac.sub(bd).mul(w2).store(mut yr, mut yi, to + 2 * s, n)
-    ca.add_i(db).mul(w3).store(mut yr, mut yi, to + 3 * s, n)
-}
-
-/// `pass4` for a single transform, whose butterflies are too short to vectorize.
-priv fn pass4_first(m: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
-    for p in 0..m {
-        let (ar, ai, br, bi) = (re[p], im[p], re[p + m], im[p + m])
-        let (cr, ci, dr, di) = (re[p + 2 * m], im[p + 2 * m], re[p + 3 * m], im[p + 3 * m])
-        let (sr, si, tr, ti) = (ar + cr, ai + ci, br + dr, bi + di)
-        let (ur, ui, vr, vi) = (ar - cr, ai - ci, br - dr, bi - di)
-        yr[4 * p] = sr + tr
-        yi[4 * p] = si + ti
-        let (xr, xi) = (ur + vi, ui - vr)
-        yr[4 * p + 1] = xr * wr[3 * p] - xi * wi[3 * p]
-        yi[4 * p + 1] = xr * wi[3 * p] + xi * wr[3 * p]
-        let (zr, zi) = (sr - tr, si - ti)
-        yr[4 * p + 2] = zr * wr[3 * p + 1] - zi * wi[3 * p + 1]
-        yi[4 * p + 2] = zr * wi[3 * p + 1] + zi * wr[3 * p + 1]
-        let (qr, qi) = (ur - vi, ui + vr)
-        yr[4 * p + 3] = qr * wr[3 * p + 2] - qi * wi[3 * p + 2]
-        yi[4 * p + 3] = qr * wi[3 * p + 2] + qi * wr[3 * p + 2]
-    }
-}
-
-priv fn pass2(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
-    for p in 0..m {
-        let w = V.splat(wr[p], wi[p])
-        let q: u64 = 0
-        while q + 4 <= s {
-            join2(p * s + q, m * s, 2 * p * s + q, s, 4, w, re, im, mut yr, mut yi)
-            q += 4
-        }
-        if q < s { join2(p * s + q, m * s, 2 * p * s + q, s, s - q, w, re, im, mut yr, mut yi) }
-    }
-}
-@inline(always)
-priv fn join2(
-    from: u64, gap: u64, to: u64, s: u64, n: u64, w: V,
-    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
-) {
-    let a = V.load(re, im, from, n)
-    let b = V.load(re, im, from + gap, n)
-    a.add(b).store(mut yr, mut yi, to, n)
-    a.sub(b).mul(w).store(mut yr, mut yi, to + s, n)
-}
-
-priv fn pass3(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
-    for p in 0..m {
-        let (w1, w2) = (V.splat(wr[2 * p], wi[2 * p]), V.splat(wr[2 * p + 1], wi[2 * p + 1]))
-        let q: u64 = 0
-        while q + 4 <= s {
-            join3(p * s + q, m * s, 3 * p * s + q, s, 4, w1, w2, re, im, mut yr, mut yi)
-            q += 4
-        }
-        if q < s { join3(p * s + q, m * s, 3 * p * s + q, s, s - q, w1, w2, re, im, mut yr, mut yi) }
-    }
-}
-@inline(always)
-priv fn join3(
-    from: u64, gap: u64, to: u64, s: u64, n: u64, w1: V, w2: V,
-    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
-) {
-    let a = V.load(re, im, from, n)
-    let b = V.load(re, im, from + gap, n)
-    let c = V.load(re, im, from + 2 * gap, n)
-    let sum = b.add(c)
-    let mid = a.add(sum.scale(-0.5))
-    let side = b.sub(c).scale(0.8660254037844386)
-    a.add(sum).store(mut yr, mut yi, to, n)
-    mid.sub_i(side).mul(w1).store(mut yr, mut yi, to + s, n)
-    mid.add_i(side).mul(w2).store(mut yr, mut yi, to + 2 * s, n)
-}
-
-/// Cosines and sines of `2 pi / 5` and `4 pi / 5`.
-priv const COS1: f64 = 0.30901699437494745
-priv const COS2: f64 = -0.8090169943749475
-priv const SIN1: f64 = 0.9510565162951535
-priv const SIN2: f64 = 0.5877852522924731
-
-priv fn pass5(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
-    for p in 0..m {
-        let t = 4 * p
-        let (w1, w2) = (V.splat(wr[t], wi[t]), V.splat(wr[t + 1], wi[t + 1]))
-        let (w3, w4) = (V.splat(wr[t + 2], wi[t + 2]), V.splat(wr[t + 3], wi[t + 3]))
-        let q: u64 = 0
-        while q + 4 <= s {
-            join5(p * s + q, m * s, 5 * p * s + q, s, 4, w1, w2, w3, w4, re, im, mut yr, mut yi)
-            q += 4
-        }
-        if q < s { join5(p * s + q, m * s, 5 * p * s + q, s, s - q, w1, w2, w3, w4, re, im, mut yr, mut yi) }
-    }
-}
-@inline(always)
-priv fn join5(
-    from: u64, gap: u64, to: u64, s: u64, n: u64, w1: V, w2: V, w3: V, w4: V,
-    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
-) {
-    let a = V.load(re, im, from, n)
-    let b = V.load(re, im, from + gap, n)
-    let c = V.load(re, im, from + 2 * gap, n)
-    let d = V.load(re, im, from + 3 * gap, n)
-    let e = V.load(re, im, from + 4 * gap, n)
-    let (be, eb, cd, dc) = (b.add(e), b.sub(e), c.add(d), c.sub(d))
-    let near = a.add(be.scale(COS1)).add(cd.scale(COS2))
-    let far = a.add(be.scale(COS2)).add(cd.scale(COS1))
-    let near_i = eb.scale(SIN1).add(dc.scale(SIN2))
-    let far_i = eb.scale(SIN2).sub(dc.scale(SIN1))
-    a.add(be).add(cd).store(mut yr, mut yi, to, n)
-    near.sub_i(near_i).mul(w1).store(mut yr, mut yi, to + s, n)
-    far.sub_i(far_i).mul(w2).store(mut yr, mut yi, to + 2 * s, n)
-    far.add_i(far_i).mul(w3).store(mut yr, mut yi, to + 3 * s, n)
-    near.add_i(near_i).mul(w4).store(mut yr, mut yi, to + 4 * s, n)
-}
-
-/// A pass of any odd `radix` up to 13.
-priv fn pass_odd(
-    radix: u64, m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]
-) {
-    let half = radix / 2
-    let turn = 2.0 * std.f64.PI / radix.to_f64()
-    let roots: [V; 13] = [V.splat(0.0, 0.0); 13]
-    for k in 0..radix {
-        let (sin, cos) = (turn * k.to_f64()).sin_cos()
-        roots[k] = V.splat(cos, sin)
-    }
-    // Sums and differences of the points `j` and `radix - j`.
-    let sums: [V; 7] = [V.splat(0.0, 0.0); 7]
-    let gaps: [V; 7] = [V.splat(0.0, 0.0); 7]
-    for p in 0..m {
-        let q: u64 = 0
-        while q < s {
-            let n = std.num.min(s - q, 4)
-            let (from, to) = (p * s + q, radix * p * s + q)
-            let first = V.load(re, im, from, n)
-            let total = first
-            for j in 1..half + 1 {
-                let a = V.load(re, im, from + j * m * s, n)
-                let b = V.load(re, im, from + (radix - j) * m * s, n)
-                sums[j] = a.add(b)
-                gaps[j] = a.sub(b)
-                total = total.add(sums[j])
-            }
-            total.store(mut yr, mut yi, to, n)
-            for k in 1..half + 1 {
-                let (even, odd) = (first, V.splat(0.0, 0.0))
-                let at: u64 = 0
-                for j in 1..half + 1 {
-                    at += k
-                    if at >= radix { at -= radix }
-                    let r = roots[at]
-                    even = even.add_scaled(sums[j], r.re)
-                    odd = odd.add_scaled(gaps[j], r.im)
-                }
-                let (w, u) = ((radix - 1) * p + k - 1, (radix - 1) * (p + 1) - k)
-                even.sub_i(odd).mul(V.splat(wr[w], wi[w])).store(mut yr, mut yi, to + k * s, n)
-                even.add_i(odd).mul(V.splat(wr[u], wi[u])).store(mut yr, mut yi, to + (radix - k) * s, n)
-            }
-            q += n
-        }
-    }
 }
 
 /// Unnormalised forward transform, in place. `x` must hold `n` values.
@@ -532,16 +377,14 @@ priv fn Work.set_bin(mut w: Work, n: u64, k: u64, lane: u64, z: librosa.Complex)
 pub struct RealPlan {
     pub n: u64
     priv plan: Plan
-    /// `exp(-2 pi i k / n)` for `k <= n / 4`; unused for odd `n`.
-    priv tw: Vec<librosa.Complex>
+    /// Empty for odd `n`.
+    priv tw: Vec<Twist>
 }
 
 pub fn RealPlan.new(n: u64) -> RealPlan {
     assert n > 0
     if n % 2 == 1 { return RealPlan { n, plan: Plan.new(n), tw: [] } }
-    let roots = Roots.new(n)
-    let tw = [roots.at(k) for k in 0..n / 4 + 1]
-    RealPlan { n, plan: Plan.new(n / 2), tw: move tw }
+    RealPlan { n, plan: Plan.new(n / 2), tw: [twist(n)] }
 }
 
 /// How many bins the spectrum has: `n / 2 + 1`.
@@ -549,9 +392,13 @@ pub fn RealPlan.bins(p: RealPlan) -> u64 { p.n / 2 + 1 }
 
 /// Buffers for transforming `lanes` signals at a time.
 pub fn RealPlan.work(p: RealPlan, lanes: u64 = 1) -> Work {
-    let inner = if p.plan.inner.is_empty() { p.plan.n } else { p.plan.inner[0].n }
-    Work.sized(std.num.max(inner, p.bins()), lanes)
+    Work.sized(p.room(), lanes)
 }
+/// Buffers that serve both plans.
+pub fn RealPlan.work_shared(p: RealPlan, other: RealPlan, lanes: u64 = 1) -> Work {
+    Work.sized(std.num.max(p.room(), other.room()), lanes)
+}
+priv fn RealPlan.room(p: RealPlan) -> u64 { std.num.max(work_points(p.plan), p.bins()) }
 
 /// Puts `count` frames of `x`, starting `hop` samples apart and multiplied by `window`, in the first lanes, to
 /// be transformed by `forward`. What the other lanes hold is unspecified.
@@ -579,13 +426,29 @@ pub fn RealPlan.load(p: RealPlan, mut w: Work, x: [f64], hop: u64, count: u64, w
         }
     }
 }
-priv fn load4(a: [f64], b: [f64], c: [f64], d: [f64], win: [f64], mut re: [f64], mut im: [f64]) {
-    for i in 0..win.len() / 2 {
-        let (e, o) = (2 * i, 2 * i + 1)
-        let even = std.simd.f64x4.from_array([a[e], b[e], c[e], d[e]]) * std.simd.f64x4.splat(win[e])
-        let odd = std.simd.f64x4.from_array([a[o], b[o], c[o], d[o]]) * std.simd.f64x4.splat(win[o])
-        std.simd.f64x4.store_slice(even, mut re, 4 * i)
-        std.simd.f64x4.store_slice(odd, mut im, 4 * i)
+/// Puts `x` in the first lane, followed by zeros.
+pub fn RealPlan.load_padded(p: RealPlan, mut w: Work, x: [f64]) {
+    assert x.len() <= p.n
+    let step = w.lanes
+    if p.n % 2 == 1 {
+        for i in 0..p.n {
+            w.re[i * step] = if i < x.len() { x[i] } else { 0.0 }
+            w.im[i * step] = 0.0
+        }
+        return
+    }
+    let (h, half) = (p.n / 2, x.len() / 2)
+    if step == 1 {
+        unzip(x[..2 * half], mut w.re.slice_mut(0, half), mut w.im.slice_mut(0, half))
+    } else {
+        for i in 0..half {
+            w.re[i * step] = x[2 * i]
+            w.im[i * step] = x[2 * i + 1]
+        }
+    }
+    for i in half..h {
+        w.re[i * step] = if 2 * i < x.len() { x[2 * i] } else { 0.0 }
+        w.im[i * step] = 0.0
     }
 }
 
@@ -605,29 +468,7 @@ pub fn RealPlan.forward(p: RealPlan, mut w: Work) {
         w.re[h * s + q] = a - b
         w.im[h * s + q] = 0.0
     }
-    split_bins(p.tw, h, s, mut w.re, mut w.im, 0.5)
-}
-
-/// Separates the transforms of the even and odd samples and joins them again.
-priv fn split_bins(tw: [librosa.Complex], h: u64, s: u64, mut re: [f64], mut im: [f64], gain: f64) {
-    for k in 1..h / 2 + 1 {
-        let w = V.splat(tw[k].re, tw[k].im)
-        let q: u64 = 0
-        while q + 4 <= s {
-            split_pair(k * s + q, (h - k) * s + q, 4, w, gain, mut re, mut im)
-            q += 4
-        }
-        if q < s { split_pair(k * s + q, (h - k) * s + q, s - q, w, gain, mut re, mut im) }
-    }
-}
-@inline(always)
-priv fn split_pair(at: u64, mirror: u64, n: u64, w: V, gain: f64, mut re: [f64], mut im: [f64]) {
-    let a = V.load(re, im, at, n).scale(gain)
-    let b = V.load(re, im, mirror, n).scale(gain)
-    let even = V { re: a.re + b.re, im: a.im - b.im }
-    let odd = V { re: a.im + b.im, im: b.re - a.re }.mul(w)
-    V { re: even.re + odd.re, im: even.im + odd.im }.store(mut re, mut im, at, n)
-    V { re: even.re - odd.re, im: odd.im - even.im }.store(mut re, mut im, mirror, n)
+    split_bins(p.tw[0], h, s, mut w.re, mut w.im, 0.5)
 }
 
 /// Turns spectra laid out as `forward` leaves them into signals, to be read with `signal_at` or `overlap_add`.
@@ -651,30 +492,8 @@ pub fn RealPlan.inverse(p: RealPlan, mut w: Work) {
         w.re[q] = a + b
         w.im[q] = a - b
     }
-    join_bins(p.tw, h, s, mut w.re, mut w.im, gain)
+    join_bins(p.tw[0], h, s, mut w.re, mut w.im, gain)
     p.plan.inverse_work(mut w)
-}
-
-/// The inverse of `split_bins`.
-priv fn join_bins(tw: [librosa.Complex], h: u64, s: u64, mut re: [f64], mut im: [f64], gain: f64) {
-    for k in 1..h / 2 + 1 {
-        let w = V.splat(tw[k].re, -tw[k].im)
-        let q: u64 = 0
-        while q + 4 <= s {
-            join_pair(k * s + q, (h - k) * s + q, 4, w, gain, mut re, mut im)
-            q += 4
-        }
-        if q < s { join_pair(k * s + q, (h - k) * s + q, s - q, w, gain, mut re, mut im) }
-    }
-}
-@inline(always)
-priv fn join_pair(at: u64, mirror: u64, n: u64, w: V, gain: f64, mut re: [f64], mut im: [f64]) {
-    let a = V.load(re, im, at, n).scale(gain)
-    let b = V.load(re, im, mirror, n).scale(gain)
-    let even = V { re: a.re + b.re, im: a.im - b.im }
-    let odd = V { re: a.re - b.re, im: a.im + b.im }.mul(w)
-    V { re: even.re - odd.im, im: even.im + odd.re }.store(mut re, mut im, at, n)
-    V { re: even.re + odd.im, im: odd.re - even.im }.store(mut re, mut im, mirror, n)
 }
 
 /// Sample `i < n` of one lane after `inverse`.
@@ -684,6 +503,15 @@ pub fn RealPlan.signal_at(p: RealPlan, w: Work, lane: u64, i: u64) -> f64 {
     if p.n % 2 == 1 { return w.re[i * w.lanes + lane] }
     let at = i / 2 * w.lanes + lane
     if i % 2 == 0 { w.re[at] } else { w.im[at] }
+}
+
+/// Copies samples `from..from + y.len()` of one lane to `y`.
+pub fn RealPlan.unload(p: RealPlan, w: Work, lane: u64, from: u64, mut y: [f64]) {
+    let count = y.len()
+    assert from + count <= p.n && lane < w.lanes
+    let half = if p.n % 2 == 0 && from % 2 == 0 && w.lanes == 1 { count / 2 } else { 0 }
+    zip(w.re.view_of()[from / 2..from / 2 + half], w.im.view_of()[from / 2..from / 2 + half], mut y[..2 * half])
+    for i in 2 * half..count { y[i] = p.signal_at(w, lane, from + i) }
 }
 
 /// Adds samples `from..from + y.len()` of one lane, times `window`, to `y`.

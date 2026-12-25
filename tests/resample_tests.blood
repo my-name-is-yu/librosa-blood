@@ -40,3 +40,23 @@ test "zeros around a signal do not change what it is resampled to" {
         for i in 0..r.len() { assert (r.data[i] - w.data[300 * factor + i]).abs() < 1e-7 || "$factor: $i" == "" }
     }
 }
+
+priv fn resample_tone(n: u64, sr: f64) -> Vec<f64> {
+    [(0.3 + 2.0 * std.f64.PI * 440.0 * i.to_f64() / sr).sin() for i in 0..n]
+}
+
+test "long tones keep their frequency and level at any ratio of rates" {
+    let y = librosa.Array.from_vec(resample_tone(60000, 22050.0))
+    let cases: Vec<(f64, librosa.ResampleType, f64)> = [
+        (20811.3, .SoxrHq, 1e-6), (11000.7, .SoxrVhq, 1e-8), (100000.7, .SoxrHq, 1e-6), (400000.7, .SoxrHq, 1e-6)
+        (3000.7, .SoxrHq, 1e-6), (11025.0, .SoxrVhq, 1e-8), (44100.0, .SoxrVhq, 1e-8)
+    ]
+    for (rate, kind, limit) in cases {
+        let got = librosa.resample(y, .{ orig_sr: 22050.0, target_sr: rate, res_type: kind })?
+        let want = resample_tone(got.len(), rate)
+        // The ends still ring from the jump to silence.
+        let (n, error) = (got.len(), 0.0f64)
+        for i in n / 20..n - n / 20 { error = error.maximum((got.data[i] - want[i]).abs()) }
+        assert error < limit || "$rate: $error" == ""
+    }
+}

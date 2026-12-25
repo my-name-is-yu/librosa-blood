@@ -1,0 +1,143 @@
+namespace librosa.fft
+
+/// A long transform of `n = cols.n * rows.n` points as many short ones, each of which fits in the cache. Point
+/// `a * rows.n + b` is seen as row `a` and column `b` of a matrix: the columns are transformed, multiplied by
+/// `exp(-2 pi i b k / n)` for bin `k` of the column, and then the rows are transformed.
+priv struct Split {
+    cols: Plan
+    rows: Plan
+    /// How many short transforms run at a time, a multiple of four.
+    lanes: u64
+    roots: Roots
+}
+
+/// Shorter lengths are never split.
+priv const SPLIT_FROM: u64 = 16384
+/// Short transforms with more points than this do not fit in the cache with eight lanes.
+priv const SPLIT_WIDE: u64 = 8192
+
+/// About how long the transform of `n` points takes per point, from the number of passes and from how far
+/// their data is from the processor.
+priv fn point_cost(n: u64) -> f64 {
+    if !is_smooth(n) {
+        let m = convolution_len(2 * n - 1)
+        return 2.0 * m.to_f64() / n.to_f64() * (point_cost(m) + 2.0)
+    }
+    let passes = n.to_f64().log2()
+    (passes + 2.0) * (1.0 + 0.35 * (passes - 16.0).max(0.0))
+}
+
+/// The best lengths of the columns and rows for `n` points, if splitting pays off. For a smooth `n` it only does
+/// when the first pass cannot use vectors.
+priv fn split_lengths(n: u64) -> Option<(u64, u64)> {
+    if n < SPLIT_FROM || (is_smooth(n) && (n % 4 == 0 || n % 5 == 0 || n % 7 == 0)) { return .None }
+    let (best, cost) = (0u64, if is_smooth(n) { std.f64.INFINITY } else { point_cost(n) })
+    let a: u64 = 2
+    while a * a <= n {
+        if n % a == 0 {
+            // Lengths close to each other keep both sets of transforms short. The copies count like some passes.
+            let skew = (n / a).to_f64().log2() - a.to_f64().log2()
+            let c = point_cost(a) + point_cost(n / a) + 0.5 * skew + 10.0
+            if c < cost {
+                best = a
+                cost = c
+            }
+        }
+        a += 1
+    }
+    if best == 0 { .None } else { .Some((best, n / best)) }
+}
+
+priv fn split_new(a: u64, b: u64) -> Split {
+    let (cols, rows) = (Plan.new(a), Plan.new(b))
+    let lanes: u64 = if std.num.max(work_points(cols), work_points(rows)) > SPLIT_WIDE { 4 } else { 8 }
+    Split { cols: move cols, rows: move rows, lanes, roots: roots_of(a * b) }
+}
+
+/// Factors for the columns that a block of lanes holds, laid out like the block.
+priv struct Turns {
+    /// Those of a block that starts at column 0.
+    first_re: Vec<f64>
+    first_im: Vec<f64>
+    re: Vec<f64>
+    im: Vec<f64>
+}
+/// `s` lanes next to each other belong to the same column.
+priv fn Split.turns(p: Split, s: u64) -> Turns {
+    let size = p.cols.n * p.lanes
+    let t = Turns {
+        first_re: Vec.filled<f64>(size, 1.0)
+        first_im: Vec.filled<f64>(size, 0.0)
+        re: Vec.filled<f64>(size, 0.0)
+        im: Vec.filled<f64>(size, 0.0)
+    }
+    for k in 0..p.cols.n {
+        for lane in 0..p.lanes {
+            let w = power(p.roots, lane / s * k)
+            t.first_re[k * p.lanes + lane] = w.re
+            t.first_im[k * p.lanes + lane] = w.im
+        }
+    }
+    t
+}
+/// Moves `t` to the block that starts at `column`.
+priv fn Split.turn_to(p: Split, mut t: Turns, column: u64) {
+    let base = [power(p.roots, column * k) for k in 0..p.cols.n]
+    turn_rows(base, p.lanes, t.first_re, t.first_im, mut t.re, mut t.im)
+}
+
+/// How many lanes travel between a long matrix and the cache at a time, a multiple of those of any block. Every
+/// row of the matrix is on a page of its own, so each visit should be worth it.
+priv const TILE: u64 = 32
+
+/// Transforms the columns of `s` interleaved signals and multiplies them by their factors, in place.
+priv fn Split.columns(p: Split, mut re: [f64], mut im: [f64], s: u64) {
+    let (height, width, lanes) = (p.cols.n, p.rows.n * s, p.lanes)
+    let (t, w) = (p.turns(s), p.cols.work(lanes))
+    let (tile_re, tile_im) = (Vec.filled<f64>(height * TILE, 0.0), Vec.filled<f64>(height * TILE, 0.0))
+    let at: u64 = 0
+    while at < width {
+        let count = std.num.min(width - at, TILE)
+        gather(re, at, width, TILE, count, mut tile_re)
+        gather(im, at, width, TILE, count, mut tile_im)
+        let from: u64 = 0
+        while from < count {
+            gather(tile_re, from, TILE, lanes, lanes, mut w.re)
+            gather(tile_im, from, TILE, lanes, lanes, mut w.im)
+            p.cols.forward_work(mut w)
+            p.turn_to(mut t, (at + from) / s)
+            multiply(t.re, t.im, mut w.re.slice_mut(0, height * lanes), mut w.im.slice_mut(0, height * lanes))
+            scatter(w.re, from, TILE, lanes, lanes, mut tile_re)
+            scatter(w.im, from, TILE, lanes, lanes, mut tile_im)
+            from += lanes
+        }
+        scatter(tile_re, at, width, TILE, count, mut re)
+        scatter(tile_im, at, width, TILE, count, mut im)
+        at += count
+    }
+}
+
+/// Transforms 1 or 4 interleaved signals from `re` and `im` to `re2` and `im2`, using the former as scratch.
+priv fn split_run(p: Split, mut re: [f64], mut im: [f64], mut re2: [f64], mut im2: [f64], s: u64) {
+    p.columns(mut re, mut im, s)
+    let (height, width, lanes) = (p.cols.n * s, p.rows.n, p.lanes)
+    let w = p.rows.work(lanes)
+    let (tile_re, tile_im) = (Vec.filled<f64>(width * TILE, 0.0), Vec.filled<f64>(width * TILE, 0.0))
+    let at: u64 = 0
+    while at < height {
+        let count = std.num.min(height - at, TILE)
+        let from: u64 = 0
+        while from < count {
+            let rows = std.num.min(count - from, lanes) / s
+            gather_rows(re, (at + from) / s, width, s, lanes, rows, mut w.re)
+            gather_rows(im, (at + from) / s, width, s, lanes, rows, mut w.im)
+            p.rows.forward_work(mut w)
+            scatter(w.re, from, TILE, lanes, lanes, mut tile_re)
+            scatter(w.im, from, TILE, lanes, lanes, mut tile_im)
+            from += lanes
+        }
+        scatter(tile_re, at, height, TILE, count, mut re2)
+        scatter(tile_im, at, height, TILE, count, mut im2)
+        at += count
+    }
+}

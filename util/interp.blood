@@ -130,22 +130,24 @@ priv fn interp_run(x_in: [f64], y_in: [f64], q: [f64], order: Option<Vec<u64>>, 
 
 priv fn interp_sorted(x: [f64], y: [f64], q: [f64], outer: u64, inner: u64, kind: InterpKind) -> Vec<f64> fails { librosa.Error } {
     let n = x.len()
-    let out: Vec<f64> = Vec.with_capacity(outer * q.len() * inner)
     if kind is .Quadratic | .Cubic {
         // Coordinates have to lead for the spline, so the outer axes travel with the inner ones.
         let wide = outer * inner
-        let lead = Vec.filled<f64>(n * wide, 0.0)
-        for b in 0..outer {
+        let lead = if outer == 1 { y.to_vec() } else { Vec.filled<f64>(n * wide, 0.0) }
+        for b in 0..if outer == 1 { 0 } else { outer } {
             for i in 0..n { for j in 0..inner { lead[i * wide + b * inner + j] = y[(b * n + i) * inner + j] } }
         }
         let degree: u64 = if kind is .Cubic { 3 } else { 2 }
         let s = librosa.linalg.make_interp_spline(x, librosa.Array.new([n, wide], move lead), degree)?
-        let v = s.eval(q).data
+        let librosa.Array { data: v, .. } = s.eval(q)
+        if outer == 1 { return v }
+        let out: Vec<f64> = Vec.with_capacity(v.len())
         for b in 0..outer {
             for i in 0..q.len() { for j in 0..inner { out.push(v[i * wide + b * inner + j]) } }
         }
         return out
     }
+    let out: Vec<f64> = Vec.with_capacity(outer * q.len() * inner)
     let right_side = kind is .Linear | .NearestUp | .Zero | .Previous
     let pos = [interp_search(x, v, right_side) for v in q]
     if n == 1 || !(kind is .Linear) {

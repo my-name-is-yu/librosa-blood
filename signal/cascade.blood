@@ -1,0 +1,57 @@
+// Kernel: run_four_sections keeps the four sections of a filter cascade in the lanes of a vector, each one sample behind the previous one.
+// Reference: signal/filter.blood#run_section
+// Test: tests/signal_tests.blood#Four filter sections at a time give what one at a time gives
+namespace librosa.signal
+
+/// Coefficients or state of four sections.
+priv struct FourSections {
+    b0: simd<f64, 4>
+    b1: simd<f64, 4>
+    b2: simd<f64, 4>
+    a1: simd<f64, 4>
+    a2: simd<f64, 4>
+}
+
+/// Applies the first four rows of `sos` in place, with two values of state per section in `z`. `y` must hold at least
+/// four samples.
+@overflow(wrap)
+priv fn run_four_sections(sos: [f64], mut y: [f64], mut z: [f64]) {
+    let n = y.len()
+    // Every section is one sample ahead of the next one before the lanes start and after they end.
+    for t in 0..3 { for k in 0..t + 1 { step_section(sos, k, mut y, t - k, mut z) } }
+    let c = FourSections {
+        b0: section_column(sos, 0), b1: section_column(sos, 1), b2: section_column(sos, 2)
+        a1: section_column(sos, 4), a2: section_column(sos, 5)
+    }
+    let z0 = std.simd.f64x4.from_array([z[0], z[2], z[4], z[6]])
+    let z1 = std.simd.f64x4.from_array([z[1], z[3], z[5], z[7]])
+    let v = std.simd.f64x4.from_array([y[3], y[2], y[1], y[0]])
+    let i: u64 = 0
+    // What the sections put out last.
+    let out = std.simd.f64x4.splat(0.0)
+    while i + 3 < n {
+        out = c.b0 * v + z0
+        z0 = c.b1 * v - c.a1 * out + z1
+        z1 = c.b2 * v - c.a2 * out
+        let o = std.simd.f64x4.to_array(out)
+        y[i] = o[3]
+        i += 1
+        if i + 3 < n { v = std.simd.f64x4.from_array([y[i + 3], o[0], o[1], o[2]]) }
+    }
+    let (o, s0, s1) = (std.simd.f64x4.to_array(out), std.simd.f64x4.to_array(z0), std.simd.f64x4.to_array(z1))
+    for k in 0..3 { y[n - 1 - k] = o[k] }
+    for k in 0..4 {
+        z[2 * k] = s0[k]
+        z[2 * k + 1] = s1[k]
+    }
+    for t in n..n + 3 { for k in t - n + 1..4 { step_section(sos, k, mut y, t - k, mut z) } }
+}
+@overflow(wrap)
+@inline(always)
+priv fn section_column(sos: [f64], j: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([sos[j], sos[6 + j], sos[12 + j], sos[18 + j]])
+}
+/// Section `k` for sample `i` alone.
+priv fn step_section(sos: [f64], k: u64, mut y: [f64], i: u64, mut z: [f64]) {
+    run_section(sos[6 * k..6 * k + 6], mut y[i..i + 1], mut z[2 * k..2 * k + 2])
+}

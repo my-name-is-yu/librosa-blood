@@ -379,6 +379,7 @@ test "splines match scipy" {
         assert natural.eval([std.f64.NAN]).data[1].is_nan()
         assert (try librosa.linalg.make_interp_spline([0.0, 1.0, 1.0, 2.0], vec([0.0, 1.0, 2.0, 3.0]))).is_err()
         assert (try librosa.linalg.make_interp_spline([0.0, 1.0, 2.0], vec([0.0, 1.0, 2.0]))).is_err()
+        assert (try librosa.linalg.make_interp_spline([1.0], vec([1.0]), 1)).is_err()
         assert (try librosa.linalg.make_interp_spline(x, y, 4)) is .Err(.Unsupported(_))
     }
 }
@@ -533,4 +534,27 @@ test "point tiles match scalar sums over the features of each point" {
             }
         }
     }
+}
+
+test "a cubic spline of one column equals the same column among others" {
+    let rng = std.rand.seeded(9)
+    let x: Vec<f64> = [0.0]
+    for i in 0..40 { x.push(x[i] + 0.01 + rng.unit()) }
+    let y = [rng.unit() for _ in 0..41]
+    let pair = [y[i / 2] for i in 0..82]
+    let one = librosa.linalg.make_interp_spline(x, vec(y.clone()))?
+    let two = librosa.linalg.make_interp_spline(x, librosa.Array.new([41, 2], move pair))?
+    // Ascending and descending runs, knots, points outside, and values that are not finite.
+    let q: Vec<f64> = [x[40] * i.to_f64() / 300.0 for i in 0..301]
+    for v in x { q.push(v) }
+    for i in 0..50 { q.push(x[40] - 0.7 * i.to_f64()) }
+    for v in [-1.0f64, 1e3, std.f64.NAN, 0.5, -0.0, std.f64.INFINITY, 1.0] { q.push(v) }
+    for n in q.len() - 5..q.len() + 1 {
+        let (a, b) = (one.eval(q.view_of()[..n]), two.eval(q.view_of()[..n]))
+        assert a.shape.view_of() == [n]
+        for i in 0..n { assert a.data[i] == b.at(i, 0) || (a.data[i].is_nan() && b.at(i, 0).is_nan()) }
+    }
+    // A trailing axis of length 1 stays.
+    let column = librosa.linalg.make_interp_spline(x, vec(y.clone()).reshape([41, 1]))?.eval(q)
+    assert column.shape.view_of() == [q.len(), 1]
 }
