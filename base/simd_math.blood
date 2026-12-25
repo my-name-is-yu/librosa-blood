@@ -44,7 +44,7 @@ pub fn map(xs: [f64], f: (mut [f64]) -> () from { f }) -> Vec<f64> {
 /// filled up with ones.
 @inline(always)
 pub fn collect(xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) -> Vec<f64> {
-    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    let out: Vec<f64> = Vec.with_capacity(xs.len() + 4)
     append(mut out, xs) { x => f(x) }
     out
 }
@@ -53,14 +53,19 @@ pub fn collect(xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) -> Vec<f
 @inline(always)
 pub fn append(mut out: Vec<f64>, xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> from { f }) {
     let (n, at) = (xs.len(), out.len())
-    out.reserve(n)
-    let i: u64 = 0
-    while i < n {
-        let full = n - i >= 4
-        let y = f(if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) }).to_array()
-        if full { out.items.copy_from_slice(at + i, y, 0, 4) } else { out.items.copy_from_slice(at + i, y, 0, n - i) }
-        i += 4
+    out.reserve(n + 4)
+    let rest = load_rest(xs, n / 4 * 4).to_array()
+    // First the full groups, then the filled up one, whose surplus is cut off in the end.
+    for part in 0..2u64 {
+        let from = if part == 0 { xs[..n / 4 * 4] } else { rest[..] }
+        let i: u64 = 0
+        while i + 4 <= from.len() {
+            let y = f(std.simd.f64x4.load_slice(from, i)).to_array()
+            out.items.copy_from_slice(out.len(), y, 0, 4)
+            i += 4
+        }
     }
+    out.truncate(at + n)
 }
 
 /// Appends `f` of the pairs of elements of `xs` and `ys`, which have the same length, to `out`, like `collect`.
@@ -68,16 +73,18 @@ pub fn append(mut out: Vec<f64>, xs: [f64], f: (simd<f64, 4>) -> simd<f64, 4> fr
 pub fn append_pairs(mut out: Vec<f64>, xs: [f64], ys: [f64], f: (simd<f64, 4>, simd<f64, 4>) -> simd<f64, 4> from { f }) {
     let (n, at) = (xs.len(), out.len())
     assert ys.len() == n
-    out.reserve(n)
-    let i: u64 = 0
-    while i < n {
-        let full = n - i >= 4
-        let x = if full { std.simd.f64x4.load_slice(xs, i) } else { load_rest(xs, i) }
-        let y = if full { std.simd.f64x4.load_slice(ys, i) } else { load_rest(ys, i) }
-        let r = f(x, y).to_array()
-        if full { out.items.copy_from_slice(at + i, r, 0, 4) } else { out.items.copy_from_slice(at + i, r, 0, n - i) }
-        i += 4
+    out.reserve(n + 4)
+    let (rest, other) = (load_rest(xs, n / 4 * 4).to_array(), load_rest(ys, n / 4 * 4).to_array())
+    for part in 0..2u64 {
+        let (from, with) = if part == 0 { (xs[..n / 4 * 4], ys[..n / 4 * 4]) } else { (rest[..], other[..]) }
+        let i: u64 = 0
+        while i + 4 <= from.len() {
+            let y = f(std.simd.f64x4.load_slice(from, i), std.simd.f64x4.load_slice(with, i)).to_array()
+            out.items.copy_from_slice(out.len(), y, 0, 4)
+            i += 4
+        }
     }
+    out.truncate(at + n)
 }
 
 /// Replaces `xs` by `f` of it, four elements at a time. The last group is filled up with ones.

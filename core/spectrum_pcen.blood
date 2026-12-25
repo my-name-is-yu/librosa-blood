@@ -97,7 +97,7 @@ pub fn pcen_with_state(s: Array, options: PcenOptions = PcenOptions {}) -> Pcen 
 priv fn spectrum_pcen_run(
     xs: [f64], level: [f64], l: librosa.util.Lanes, b: f64, gains: SpectrumPcenGains, mut z: [f64]
 ) -> Vec<f64> {
-    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    let out: Vec<f64> = Vec.with_capacity(xs.len() + 4)
     if l.inner == 1 {
         // Time runs along the rows; four of them are smoothed side by side.
         let smooth = Vec.filled<f64>(4 * l.n, 0.0)
