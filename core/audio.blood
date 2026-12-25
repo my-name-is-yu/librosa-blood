@@ -149,6 +149,11 @@ pub fn autocorrelate(y: Array, max_size: Option<u64> = .None) -> Array {
     let shape = y.shape.clone()
     if y.ndim() > 0 { shape[y.ndim() - 1] = size }
     if n == 0 { return Array.zeros(move shape) }
+    if librosa.fft.LongLags.new(n, size) is .Some(plan) {
+        let out = Vec.filled<f64>(shape_size(shape), 0.0)
+        for r in 0..audio_rows(y) { plan.run(y.row(r), mut out.slice_mut(r * size, (r + 1) * size)) }
+        return Array.new(move shape, move out)
+    }
     // Lags from `size` on may wrap around.
     let plan = librosa.fft.RealPlan.new(2 * librosa.fft.convolution_len((n + std.num.max(size, 1)) / 2))
     let work = plan.work()

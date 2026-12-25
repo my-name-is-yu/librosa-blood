@@ -96,6 +96,13 @@ pub struct TempogramOptions {
     pub norm: Option<librosa.util.Norm> = .Some(.Inf)
 }
 
+priv fn rhythm_check_envelope(env: librosa.Array, win: u64, center: bool) fails { librosa.Error } {
+    let n = env.cols()
+    if env.ndim() == 0 || n == 0 { fail rhythm_bad("cannot take the tempogram of an empty onset envelope") }
+    if !center && n < win { fail rhythm_bad("the envelope is too short (n=$n) for win_length=$win") }
+    if env.len() > RHYTHM_MAX_SIZE / win { fail rhythm_bad("win_length=$win is too long for ${env.len()} frames") }
+}
+
 /// The local autocorrelation of an onset envelope, of shape `(.., win_length, n_frames)`.
 pub fn tempogram(
     source: librosa.onset.EnvelopeSource, options: TempogramOptions = .{}
@@ -103,72 +110,83 @@ pub fn tempogram(
     let win = options.win_length
     rhythm_check(options.sr, options.hop_length, win)?
     let env = rhythm_envelope(source, options.sr, options.hop_length)?
-    let n = env.cols()
-    if env.ndim() == 0 || n == 0 { fail rhythm_bad("cannot take the tempogram of an empty onset envelope") }
-    if !options.center && n < win { fail rhythm_bad("the envelope is too short (n=$n) for win_length=$win") }
-    if env.len() > RHYTHM_MAX_SIZE / win { fail rhythm_bad("win_length=$win is too long for ${env.len()} frames") }
-    let window = librosa.filters.get_window(options.window, win)?
-    let half = if options.center { win / 2 } else { 0 }
-    let padded = librosa.util.pad(env, half, half, .{ mode: .LinearRamp })?
-    let frames = if options.center { n } else { n - win + 1 }
-
+    rhythm_check_envelope(env, win, options.center)?
+    let (padded, frames) = rhythm_pad(env, win, options.center)?
     let shape = env.shape.view_of()[..env.ndim() - 1].to_vec()
     shape.push(win)
     shape.push(frames)
     let out = librosa.Array.zeros(move shape)
-    let plan = librosa.fft.RealPlan.new(librosa.fft.next_pow2(2 * win - 1))
-    let work = plan.work(4)
-    window.append_move(Vec.filled<f64>(plan.n - win, 0.0))
+    let plan = librosa.fft.FrameLags.new(librosa.filters.get_window(options.window, win)?)
+    let work = plan.powers()
+    let one = librosa.fft.V.splat(1.0, 1.0)
     let scaled = options.norm == .Some(.Inf)
+    let tiny = if scaled { Option.Some(librosa.util.tiny()) } else { Option<f64>.None }
     let finite = true
-    for b in 0..out.batches() {
-        // Zeros let every frame reach as far as the transform.
-        let x = padded.row(b).to_vec()
-        x.append_move(Vec.filled<f64>(plan.n, 0.0))
-        let to = out.data.slice_mut(b * win * frames, (b + 1) * win * frames)
+    for r in 0..out.batches() {
+        let x = rhythm_reach(padded.row(r))
+        let to = out.data.slice_mut(r * win * frames, (r + 1) * win * frames)
         let t: u64 = 0
         while t < frames {
-            let lanes = std.num.min(frames - t, 4)
-            plan.load(mut work, x.view_of()[t..], 1, lanes, window)
-            plan.forward(mut work)
-            for i in 0..plan.bins() * 4 {
-                work.re[i] = work.re[i] * work.re[i] + work.im[i] * work.im[i]
-                work.im[i] = 0.0
-            }
-            plan.inverse(mut work)
-            // Columns are not next to each other in memory, so the most common norm is applied before they are stored.
-            let peaks = if scaled { rhythm_peaks(plan, work, win) } else { std.simd.f64x4.splat(1.0) }
-            for q in 0..lanes { finite = finite && std.simd.f64x4.lane(peaks, q).is_finite() }
-            let small = peaks < std.simd.f64x4.splat(librosa.util.tiny())
-            let lengths = std.simd.f64x4.select(small, std.simd.f64x4.splat(1.0), peaks)
-            for k in 0..win {
-                let four = rhythm_lag(plan, work, k) / lengths
-                let at = k * frames + t
-                if lanes == 4 { std.simd.f64x4.store_slice(four, mut to, at) } else {
-                    for q in 0..lanes { to[at + q] = std.simd.f64x4.lane(four, q) }
+            let count = std.num.min(frames - t, 8)
+            plan.measure(mut work, x.view_of()[t..], count)
+            if work.sound(count) {
+                plan.scaled(mut work)
+                plan.store(work, work.peaks, tiny, count, t, frames, mut to)
+            } else {
+                finite = finite && work.finite(count)
+                // The last four go first, since the rest is overwritten when there are no others.
+                if count > 4 {
+                    let other = work.clone()
+                    plan.alone(mut other, true)
+                    plan.store(other, one, tiny, count, t, frames, mut to)
                 }
+                plan.alone(mut work, false)
+                plan.store(work, one, tiny, std.num.min(count, 4), t, frames, mut to)
             }
-            t += lanes
+            t += count
         }
     }
     if scaled && finite { return out }
     librosa.util.normalize(out, .{ norm: options.norm, axis: .Some(-2) })?
 }
 
-/// Element `k` of the four signals in `work`, whose plan has an even length.
-@inline
-priv fn rhythm_lag(plan: librosa.fft.RealPlan, work: librosa.fft.Work, k: u64) -> simd<f64, 4> {
-    std.simd.f64x4.load_slice(if k % 2 == 0 { work.re.view_of() } else { work.im.view_of() }, k / 2 * 4)
+/// `x` and what `FrameLags.measure` needs to be there after it.
+priv fn rhythm_reach(x: [f64]) -> Vec<f64> {
+    let out = x.to_vec()
+    out.append_move(Vec.filled<f64>(8, 0.0))
+    out
 }
 
-/// The largest magnitude among the first `win` elements of each of the four signals in `work`; NaN if there is one.
-priv fn rhythm_peaks(plan: librosa.fft.RealPlan, work: librosa.fft.Work, win: u64) -> simd<f64, 4> {
-    let peak = std.simd.f64x4.splat(0.0)
-    for k in 0..win {
-        let v = std.simd.f64x4.abs(rhythm_lag(plan, work, k))
-        peak = std.simd.f64x4.select(peak >= v, peak, std.simd.f64x4.select(peak == peak, v, peak))
+/// `env` with room for the windows around its frames, and the number of frames.
+priv fn rhythm_pad(env: librosa.Array, win: u64, center: bool) -> (librosa.Array, u64) fails { librosa.Error } {
+    let half = if center { win / 2 } else { 0 }
+    (librosa.util.pad(env, half, half, .{ mode: .LinearRamp })?, if center { env.cols() } else { env.cols() - win + 1 })
+}
+
+/// The mean over time of the default kind of tempogram, of shape `(.., win_length, 1)`. The transform is linear, so
+/// the frames are added up before the only inverse one. `.None` if there is a frame that is not finite.
+priv fn rhythm_mean_tempogram(env: librosa.Array, win: u64) -> Option<librosa.Array> fails { librosa.Error } {
+    let (padded, frames) = rhythm_pad(env, win, true)?
+    let shape = env.shape.view_of()[..env.ndim() - 1].to_vec()
+    shape.push(win)
+    shape.push(1)
+    let out = librosa.Array.zeros(move shape)
+    let plan = librosa.fft.FrameLags.new(librosa.filters.get_window(.Hann, win)?)
+    let work = plan.powers()
+    for r in 0..out.batches() {
+        let (x, sum) = (rhythm_reach(padded.row(r)), plan.powers())
+        let t: u64 = 0
+        while t < frames {
+            let count = std.num.min(frames - t, 8)
+            plan.measure(mut work, x.view_of()[t..], count)
+            if !work.finite(count) { return .None }
+            plan.add(mut sum, work, librosa.util.tiny())
+            t += count
+        }
+        let mean = plan.total(mut sum, 1.0 / frames.to_f64())
+        for k in 0..win { out.data[r * win + k] = mean[k] }
     }
-    peak
+    .Some(move out)
 }
 
 pub struct FourierTempogramOptions {
@@ -249,12 +267,21 @@ priv fn rhythm_scores(column: [f64], prior: [f64]) -> Vec<f64> {
     out
 }
 
+/// The tempogram that a tempo is estimated from, or already its mean over time if that is what is needed.
 priv fn rhythm_tempo_tempogram(
     source: librosa.onset.EnvelopeSource, o: TempoOptions
 ) -> librosa.Array fails { librosa.Error } {
     let win = librosa.time_to_frames(o.ac_size, .{ sr: o.sr, hop_length: o.hop_length })
     if win < 1 { fail rhythm_bad("ac_size=${o.ac_size} is shorter than a frame") }
-    tempogram(source, .{ sr: o.sr, hop_length: o.hop_length, win_length: win.to_u64() })?
+    let win_length = win.to_u64()
+    if o.aggregate is .Some(.Mean) {
+        rhythm_check(o.sr, o.hop_length, win_length)?
+        let env = rhythm_envelope(source, o.sr, o.hop_length)?
+        rhythm_check_envelope(env, win_length, true)?
+        if rhythm_mean_tempogram(env, win_length)? is .Some(mean) { return mean }
+        return tempogram(.Envelope(env), .{ sr: o.sr, hop_length: o.hop_length, win_length })?
+    }
+    tempogram(source, .{ sr: o.sr, hop_length: o.hop_length, win_length })?
 }
 
 /// The multiples of the tempo that `tempogram_ratio` measures by default, from sixteenth to whole notes.

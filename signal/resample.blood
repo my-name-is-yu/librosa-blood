@@ -4,6 +4,7 @@ namespace librosa.signal
 pub fn resample(x: librosa.Array, num: u64) -> librosa.Array fails { librosa.Error } {
     require_samples(x)?
     if num == 0 { fail bad_parameter("the number of output samples must be positive") }
+    if librosa.fft.LongResample.new(x.cols(), num) is .Some(plan) { return along(x, -1, num) { line, mut out => plan.run(line, mut out) }? }
     let plans = ResamplePlans.new(x.cols(), num)
     along(x, -1, num) { line, mut out => plans.run(line, mut out) }?
 }
@@ -11,6 +12,10 @@ pub fn resample(x: librosa.Array, num: u64) -> librosa.Array fails { librosa.Err
 /// [[librosa.signal.resample]] of one signal; both lengths must be positive.
 pub fn resample_line(x: [f64], num: u64) -> Vec<f64> {
     let out = Vec.filled<f64>(num, 0.0)
+    if librosa.fft.LongResample.new(x.len(), num) is .Some(plan) {
+        plan.run(x, mut out)
+        return out
+    }
     ResamplePlans.new(x.len(), num).run(x, mut out)
     out
 }

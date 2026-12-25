@@ -1,0 +1,199 @@
+namespace librosa.fft
+
+/// Tables for autocorrelations of windowed frames that start one sample apart, eight at a time.
+///
+/// The spectrum of a frame is taken a quarter of a bin off, that is of `x[i] exp(-i pi i / 2n)`. Its `n` bins then stand
+/// for `2n` of a real signal, so that lags below `n` do not wrap around although nothing is padded to `2n`. The power
+/// spectrum is real, so one inverse transform serves two sets of four frames.
+pub struct FrameLags {
+    /// The length of the frames, and how many lags there are.
+    pub win: u64
+    priv batch: Batch
+    /// The window times the shift.
+    priv window: Vec<librosa.Complex>
+    /// Half of `exp(-i pi k / 2n)` for `k <= n / 2`.
+    priv turn: Vec<librosa.Complex>
+}
+
+/// The power spectra of eight frames, and room to transform them.
+pub struct FramePowers {
+    /// Those of the first four frames are the real parts.
+    priv power: Vec<V>
+    /// `n` times the energies of the frames.
+    priv totals: V
+    /// The autocorrelations at lag 0, which no other lag exceeds.
+    pub peaks: V
+    /// The autocorrelations, once transformed back, with real and imaginary parts swapped.
+    priv w: Vec<V>
+    priv v: Vec<V>
+}
+
+/// Peaks below this are not divided by before the transform.
+priv const LAGS_FAINT: f64 = 1e-290
+
+pub fn FrameLags.new(window: [f64]) -> FrameLags {
+    let win = window.len()
+    let (best, cost) = (0u64, std.f64.INFINITY)
+    for n in win..2 * win + 1 {
+        if !is_batch_len(n) { continue }
+        let c = n.to_f64() * (batch_cost(n) + 1.0)
+        if c < cost {
+            best = n
+            cost = c
+        }
+    }
+    let turn = quarter_shift(best)
+    FrameLags {
+        win
+        batch: Batch.new(best)
+        window: [turn[i].scale(window[i]) for i in 0..win]
+        turn: [turn[k].scale(0.5) for k in 0..best / 2 + 1]
+    }
+}
+
+pub fn FrameLags.powers(p: FrameLags) -> FramePowers {
+    let none = V.splat(0.0, 0.0)
+    FramePowers { power: p.batch.room(), totals: none, peaks: none, w: p.batch.room(), v: p.batch.room() }
+}
+
+/// Finds the power spectra of `count <= 8` frames, which start at `x[0]`, `x[1]` and so on. The others count as silent. `x`
+/// must have 8 samples more than one frame.
+pub fn FrameLags.measure(p: FrameLags, mut a: FramePowers, x: [f64], count: u64) {
+    let there: [f64; 8] = [0.0; 8]
+    for q in 0..count { there[q] = 1.0 }
+    let none = std.simd.f64x4.splat(0.0)
+    p.half(mut a, x, std.simd.f64x4.load_slice(there, 0) > none, false)
+    if count > 4 { p.half(mut a, x[4..], std.simd.f64x4.load_slice(there, 4) > none, true) } else {
+        for z in mut a.power { z.im = none }
+        a.totals.im = none
+    }
+    a.peaks = a.totals.scale(1.0 / p.batch.n.to_f64())
+}
+/// Four of the frames that `measure` is about, except those that are not `there`.
+@overflow(wrap)
+priv fn FrameLags.half(p: FrameLags, mut a: FramePowers, x: [f64], there: simd<bool, 4>, second: bool) {
+    let (win, n) = (p.win, p.batch.n)
+    let (xs, by) = (x[..win + 3], p.window.view_of()[..win])
+    for i in 0..win {
+        let y = std.simd.f64x4.load_slice(xs, i)
+        a.w[i] = V { re: y * std.simd.f64x4.splat(by[i].re), im: y * std.simd.f64x4.splat(by[i].im) }
+    }
+    for i in win..n { a.w[i] = V.splat(0.0, 0.0) }
+    p.batch.run(mut a.w, mut a.v)
+    let none = std.simd.f64x4.splat(0.0)
+    let total = none
+    for k in 0..n {
+        let z = a.w[k]
+        let power = std.simd.f64x4.select(there, std.simd.f64x4.fma(z.re, z.re, z.im * z.im), none)
+        total = total + power
+        a.power[k] = if second { V { re: a.power[k].re, im: power } } else { V { re: power, im: none } }
+    }
+    a.totals = if second { V { re: a.totals.re, im: total } } else { V { re: total, im: none } }
+}
+
+/// Whether the first `count` frames are free of NaN and infinities.
+pub fn FramePowers.finite(a: FramePowers, count: u64) -> bool {
+    let ok = true
+    for q in 0..count { ok = ok && std.simd.f64x4.lane(if q < 4 { a.totals.re } else { a.totals.im }, q % 4).is_finite() }
+    ok
+}
+/// Whether the first `count` frames can be divided by their peaks, after which they can share a transform: rounding errors
+/// of loud frames stay out of quiet ones. Silence would not stay silent, though, nor could what is not finite be kept apart.
+pub fn FramePowers.sound(a: FramePowers, count: u64) -> bool {
+    let ok = a.finite(count)
+    for q in 0..count { ok = ok && std.simd.f64x4.lane(if q < 4 { a.peaks.re } else { a.peaks.im }, q % 4) >= LAGS_FAINT }
+    ok
+}
+
+/// Finds the autocorrelations of all frames divided by those at lag 0. They must be `sound`.
+pub fn FrameLags.scaled(p: FrameLags, mut a: FramePowers) {
+    p.back(mut a, lags_share(a.totals.re), lags_share(a.totals.im))
+}
+@inline
+priv fn lags_share(total: simd<f64, 4>) -> simd<f64, 4> {
+    let one = std.simd.f64x4.splat(1.0)
+    let there = total > std.simd.f64x4.splat(0.0)
+    std.simd.f64x4.select(there, one / std.simd.f64x4.select(there, total, one), std.simd.f64x4.splat(0.0))
+}
+/// Finds the autocorrelations of the first four frames, or of the second four, undivided, without the others.
+pub fn FrameLags.alone(p: FrameLags, mut a: FramePowers, second: bool) {
+    let (by, none) = (std.simd.f64x4.splat(1.0 / p.batch.n.to_f64()), std.simd.f64x4.splat(0.0))
+    // Not by a factor of zero, which would turn infinities into NaN.
+    for z in mut a.power { if second { z.re = none } else { z.im = none } }
+    p.back(mut a, by, by)
+}
+priv fn FrameLags.back(p: FrameLags, mut a: FramePowers, first: simd<f64, 4>, second: simd<f64, 4>) {
+    for k in 0..p.batch.n {
+        let z = a.power[k]
+        a.w[k] = V { re: z.im * second, im: z.re * first }
+    }
+    p.batch.run(mut a.w, mut a.v)
+}
+
+/// Writes the autocorrelations of the first `count` frames, times `by`, to the columns from `t` on of a matrix with
+/// `width` columns. With `tiny`, each is then divided by its value at lag 0, unless that is below `tiny`.
+pub fn FrameLags.store(
+    p: FrameLags, a: FramePowers, by: V, tiny: Option<f64>, count: u64, t: u64, width: u64, mut to: [f64]
+) {
+    if tiny is .Some(least) { p.store_at(a, by, true, least, count, t, width, mut to) } else {
+        p.store_at(a, by, false, 0.0, count, t, width, mut to)
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn FrameLags.store_at(
+    p: FrameLags, a: FramePowers, by: V, divide: bool, tiny: f64, count: u64, t: u64, width: u64, mut to: [f64]
+) {
+    let (n, win, one) = (p.batch.n, p.win, std.simd.f64x4.splat(1.0))
+    let (over_a, over_b) = (one, one)
+    for j in 0..std.num.min(n / 2 + 1, win) {
+        let mirror = if j == 0 { 0 } else { n - j }
+        let (y, z, w) = (a.w[j], a.w[mirror], p.turn[j])
+        let turn = V.splat(w.re, -w.im)
+        let first = V { re: y.im + z.im, im: y.re - z.re }.mul(turn)
+        let second = V { re: y.re + z.re, im: z.im - y.im }.mul(turn)
+        if divide && j == 0 {
+            // No other lag exceeds this one.
+            let (u, v, least) = (first.re * by.re, second.re * by.im, std.simd.f64x4.splat(tiny))
+            over_a = std.simd.f64x4.select(u < least, one, u)
+            over_b = std.simd.f64x4.select(v < least, one, v)
+        }
+        lags_put(first.re * by.re, second.re * by.im, divide, over_a, over_b, count, mut to, j * width + t)
+        if mirror < win && mirror > j {
+            lags_put(first.im * by.re, second.im * by.im, divide, over_a, over_b, count, mut to, mirror * width + t)
+        }
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn lags_put(
+    x: simd<f64, 4>, y: simd<f64, 4>, divide: bool, over_x: simd<f64, 4>, over_y: simd<f64, 4>, count: u64, mut to: [f64], at: u64
+) {
+    let (a, b) = if divide { (x / over_x, y / over_y) } else { (x, y) }
+    if count == 8 {
+        std.simd.f64x4.store_slice(a, mut to, at)
+        std.simd.f64x4.store_slice(b, mut to, at + 4)
+        return
+    }
+    for q in 0..count { to[at + q] = std.simd.f64x4.lane(if q < 4 { a } else { b }, q % 4) }
+}
+
+/// Adds the power spectra of all frames to those of `sum`, each divided so that its peak becomes 1, unless it is below `tiny`.
+@overflow(wrap)
+pub fn FrameLags.add(p: FrameLags, mut sum: FramePowers, a: FramePowers, tiny: f64) {
+    let (one, n) = (std.simd.f64x4.splat(1.0), std.simd.f64x4.splat(p.batch.n.to_f64()))
+    let least = std.simd.f64x4.splat(tiny)
+    let first = one / std.simd.f64x4.select(a.peaks.re < least, n, a.totals.re)
+    let second = one / std.simd.f64x4.select(a.peaks.im < least, n, a.totals.im)
+    for k in 0..p.batch.n {
+        let (z, s) = (a.power[k], sum.power[k])
+        sum.power[k] = V { re: std.simd.f64x4.fma(z.re, first, s.re), im: std.simd.f64x4.fma(z.im, second, s.im) }
+    }
+}
+/// The autocorrelation that belongs to all the power spectra together that `add` has added up, times `by`.
+pub fn FrameLags.total(p: FrameLags, mut sum: FramePowers, by: f64) -> Vec<f64> {
+    p.back(mut sum, std.simd.f64x4.splat(by), std.simd.f64x4.splat(by))
+    let eight = Vec.filled<f64>(8 * p.win, 0.0)
+    p.store(sum, V.splat(1.0, 1.0), .None, 8, 0, 8, mut eight)
+    [std.simd.f64x4.reduce_add(std.simd.f64x4.load_slice(eight, 8 * k) + std.simd.f64x4.load_slice(eight, 8 * k + 4)) for k in 0..p.win]
+}

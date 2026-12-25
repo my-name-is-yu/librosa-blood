@@ -1,0 +1,184 @@
+// Kernel: the passes handle one butterfly of four signals at a time.
+// Reference: base/fft.blood#librosa.fft.Plan
+// Test: tests/fft_tests.blood#Batches of four agree with single transforms
+namespace librosa.fft
+
+/// Tables for transforming four signals of one length at a time. Point `k` of all four is one `V`, which keeps the data
+/// aligned and each butterfly in few places. The factors of `n` must be among 2, 3, 5 and 7.
+pub struct Batch {
+    pub n: u64
+    priv stages: Vec<Stage>
+    /// As for `Plan`: `radix - 1` powers for each group of a stage.
+    priv tw: Vec<librosa.Complex>
+}
+
+priv fn is_batch_len(n: u64) -> bool { n > 0 && without(rough_part(n), 7) == 1 }
+
+/// The radices of the passes for `n` points: as many eights as possible, without leaving a two behind.
+priv fn batch_radices(n: u64) -> Vec<u64> {
+    let (left, twos) = (n, 0u64)
+    while left % 2 == 0 {
+        left /= 2
+        twos += 1
+    }
+    let out: Vec<u64> = []
+    while twos % 3 != 0 && twos > 1 {
+        out.push(4)
+        twos -= 2
+    }
+    for _ in 0..twos / 3 { out.push(8) }
+    if twos % 3 == 1 { out.push(2) }
+    for radix in [3u64, 5, 7] {
+        while left % radix == 0 {
+            left /= radix
+            out.push(radix)
+        }
+    }
+    out
+}
+
+/// About how long a batch of `n` points takes per point, in units of a pass of radix 4 in the nearest cache.
+priv fn batch_cost(n: u64) -> f64 {
+    let sum: f64 = 0.0
+    for radix in batch_radices(n) { sum += match radix { 2 => 0.8, 3 => 0.95, 4 => 1.0, 5 => 1.4, 7 => 2.0, _ => 1.5 } }
+    // A point takes 128 bytes, half of them for the results of a pass.
+    sum * (if n <= 448 { 1.0 } else if n <= 2048 { 1.4 } else { 1.7 })
+}
+
+pub fn Batch.new(n: u64) -> Batch {
+    assert is_batch_len(n)
+    let (roots, left) = (roots_of(n), n)
+    let p = Batch { n, stages: [], tw: [] }
+    for radix in batch_radices(n) {
+        let m = left / radix
+        p.stages.push(Stage { radix, m, tw: p.tw.len() })
+        for g in 0..m { for k in 1..radix { p.tw.push(power(roots, g * k * (n / left))) } }
+        left = m
+    }
+    p
+}
+
+pub fn Batch.room(p: Batch) -> Vec<V> { Vec.filled<V>(p.n, V.splat(0.0, 0.0)) }
+
+/// The transform of `x`, which serves as scratch as well as `y`. The result ends up in `x`.
+pub fn Batch.run(p: Batch, mut x: Vec<V>, mut y: Vec<V>) {
+    let s: u64 = 1
+    for g in p.stages {
+        batch_pass(g, s, p.tw.view_of()[g.tw..], x, mut y)
+        std.mem.swap(mut x, mut y)
+        s *= g.radix
+    }
+}
+
+/// The transform of `x`, left in `y`; `z` is scratch.
+pub fn Batch.run_from(p: Batch, x: [V], mut y: Vec<V>, mut z: Vec<V>) {
+    if p.stages.is_empty() { y[0] = x[0] }
+    let s: u64 = 1
+    for i in 0..p.stages.len() {
+        let g = p.stages[i]
+        let tw = p.tw.view_of()[g.tw..]
+        if i == 0 { batch_pass(g, s, tw, x, mut y) } else {
+            batch_pass(g, s, tw, y, mut z)
+            std.mem.swap(mut y, mut z)
+        }
+        s *= g.radix
+    }
+}
+
+/// The Stockham pass described in `fft_kernels.blood`.
+priv fn batch_pass(g: Stage, s: u64, tw: [librosa.Complex], x: [V], mut y: [V]) {
+    let ws = tw[..(g.radix - 1) * g.m]
+    match g.radix {
+        2 => batch_pass_at(2, g.m, s, ws, x, mut y)
+        3 => batch_pass_at(3, g.m, s, ws, x, mut y)
+        4 => batch_pass_at(4, g.m, s, ws, x, mut y)
+        5 => batch_pass_at(5, g.m, s, ws, x, mut y)
+        7 => batch_pass_at(7, g.m, s, ws, x, mut y)
+        _ => batch_pass_at(8, g.m, s, ws, x, mut y)
+    }
+}
+@inline(always)
+priv fn batch_pass_at(radix: u64, m: u64, s: u64, tw: [librosa.Complex], x: [V], mut y: [V]) {
+    // The first pass has the most groups and the last one has just one, without factors.
+    if m == 1 { batch_groups(radix, 1, s, false, tw, x, mut y) } else if s == 1 {
+        batch_groups(radix, m, 1, true, tw, x, mut y)
+    } else { batch_groups(radix, m, s, true, tw, x, mut y) }
+}
+@overflow(wrap)
+@inline(always)
+priv fn batch_groups(radix: u64, m: u64, s: u64, turn: bool, tw: [librosa.Complex], x: [V], mut y: [V]) {
+    let n = m * s
+    for p in 0..m {
+        let i = p * s
+        let w = if turn { tw[(radix - 1) * p..(radix - 1) * p + radix - 1] } else { tw[..0] }
+        let (a, b) = (x[i..i + s], x[i + n..i + n + s])
+        let c = if radix > 2 { x[i + 2 * n..i + 2 * n + s] } else { a }
+        let d = if radix > 3 { x[i + 3 * n..i + 3 * n + s] } else { a }
+        let e = if radix > 4 { x[i + 4 * n..i + 4 * n + s] } else { a }
+        let f = if radix > 5 { x[i + 5 * n..i + 5 * n + s] } else { a }
+        let g = if radix > 5 { x[i + 6 * n..i + 6 * n + s] } else { a }
+        let h = if radix > 7 { x[i + 7 * n..i + 7 * n + s] } else { a }
+        batch_group(radix, s, turn, w, a, b, c, d, e, f, g, h, mut y[radix * i..radix * (i + s)])
+    }
+}
+/// One group of a pass, given the parts of the input that hold the points to join.
+@overflow(wrap)
+@inline(always)
+priv fn batch_group(
+    radix: u64, s: u64, turn: bool, w: [librosa.Complex],
+    a: [V], b: [V], c: [V], d: [V], e: [V], f: [V], g: [V], h: [V], mut to: [V],
+) {
+    for q in 0..s {
+        match radix {
+            2 => {
+                to[q] = a[q].add(b[q])
+                to[q + s] = a[q].sub(b[q]).turn_by(turn, w, 0)
+            }
+            3 => {
+                let (x0, x1, x2) = thirds(a[q], b[q], c[q])
+                to[q] = x0
+                to[q + s] = x1.turn_by(turn, w, 0)
+                to[q + 2 * s] = x2.turn_by(turn, w, 1)
+            }
+            4 => {
+                let (x0, x1, x2, x3) = quarters(a[q], b[q], c[q], d[q])
+                to[q] = x0
+                to[q + s] = x1.turn_by(turn, w, 0)
+                to[q + 2 * s] = x2.turn_by(turn, w, 1)
+                to[q + 3 * s] = x3.turn_by(turn, w, 2)
+            }
+            5 => {
+                let (x0, x1, x2, x3, x4) = fifths(a[q], b[q], c[q], d[q], e[q])
+                to[q] = x0
+                to[q + s] = x1.turn_by(turn, w, 0)
+                to[q + 2 * s] = x2.turn_by(turn, w, 1)
+                to[q + 3 * s] = x3.turn_by(turn, w, 2)
+                to[q + 4 * s] = x4.turn_by(turn, w, 3)
+            }
+            7 => {
+                let (x0, x1, x2, x3, x4, x5, x6) = sevenths(a[q], b[q], c[q], d[q], e[q], f[q], g[q])
+                to[q] = x0
+                to[q + s] = x1.turn_by(turn, w, 0)
+                to[q + 2 * s] = x2.turn_by(turn, w, 1)
+                to[q + 3 * s] = x3.turn_by(turn, w, 2)
+                to[q + 4 * s] = x4.turn_by(turn, w, 3)
+                to[q + 5 * s] = x5.turn_by(turn, w, 4)
+                to[q + 6 * s] = x6.turn_by(turn, w, 5)
+            }
+            _ => {
+                let (x0, x1, x2, x3, x4, x5, x6, x7) = eighths(a[q], b[q], c[q], d[q], e[q], f[q], g[q], h[q])
+                to[q] = x0
+                to[q + s] = x1.turn_by(turn, w, 0)
+                to[q + 2 * s] = x2.turn_by(turn, w, 1)
+                to[q + 3 * s] = x3.turn_by(turn, w, 2)
+                to[q + 4 * s] = x4.turn_by(turn, w, 3)
+                to[q + 5 * s] = x5.turn_by(turn, w, 4)
+                to[q + 6 * s] = x6.turn_by(turn, w, 5)
+                to[q + 7 * s] = x7.turn_by(turn, w, 6)
+            }
+        }
+    }
+}
+/// `a w[k]`, or just `a`.
+@inline(always)
+pub fn V.turn_by(a: V, turn: bool, w: [librosa.Complex], k: u64) -> V { if turn { a.mul(V.splat(w[k].re, w[k].im)) } else { a } }

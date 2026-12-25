@@ -3,32 +3,32 @@
 // Test: tests/fft_tests.blood#Transforms of single impulses are exact to a few units in the last place
 namespace librosa.fft
 
-/// Four complex numbers.
+/// Four complex numbers, for the transforms in this namespace.
 @derive(Copy)
-priv struct V { re: simd<f64, 4>, im: simd<f64, 4> }
+pub struct V { pub re: simd<f64, 4>, pub im: simd<f64, 4> }
 
 @inline(always)
-priv fn V.add(a: V, b: V) -> V { V { re: a.re + b.re, im: a.im + b.im } }
+pub fn V.add(a: V, b: V) -> V { V { re: a.re + b.re, im: a.im + b.im } }
 @inline(always)
-priv fn V.sub(a: V, b: V) -> V { V { re: a.re - b.re, im: a.im - b.im } }
+pub fn V.sub(a: V, b: V) -> V { V { re: a.re - b.re, im: a.im - b.im } }
 @inline(always)
-priv fn V.scale(a: V, k: f64) -> V {
+pub fn V.scale(a: V, k: f64) -> V {
     let s = std.simd.f64x4.splat(k)
     V { re: a.re * s, im: a.im * s }
 }
 /// `a + k b`
 @inline(always)
-priv fn V.add_scaled(a: V, b: V, k: simd<f64, 4>) -> V {
+pub fn V.add_scaled(a: V, b: V, k: simd<f64, 4>) -> V {
     V { re: std.simd.f64x4.fma(b.re, k, a.re), im: std.simd.f64x4.fma(b.im, k, a.im) }
 }
 /// `a + -i b`
 @inline(always)
-priv fn V.sub_i(a: V, b: V) -> V { V { re: a.re + b.im, im: a.im - b.re } }
+pub fn V.sub_i(a: V, b: V) -> V { V { re: a.re + b.im, im: a.im - b.re } }
 /// `a + i b`
 @inline(always)
-priv fn V.add_i(a: V, b: V) -> V { V { re: a.re - b.im, im: a.im + b.re } }
+pub fn V.add_i(a: V, b: V) -> V { V { re: a.re - b.im, im: a.im + b.re } }
 @inline(always)
-priv fn V.mul(a: V, w: V) -> V {
+pub fn V.mul(a: V, w: V) -> V {
     V {
         re: std.simd.f64x4.fma(a.re, w.re, -(a.im * w.im))
         im: std.simd.f64x4.fma(a.re, w.im, a.im * w.re)
@@ -36,19 +36,19 @@ priv fn V.mul(a: V, w: V) -> V {
 }
 /// `a w`, or just `a`.
 @inline(always)
-priv fn V.turned(a: V, turn: bool, w: V) -> V { if turn { a.mul(w) } else { a } }
+pub fn V.turned(a: V, turn: bool, w: V) -> V { if turn { a.mul(w) } else { a } }
 @inline(always)
-priv fn V.splat(re: f64, im: f64) -> V { V { re: std.simd.f64x4.splat(re), im: std.simd.f64x4.splat(im) } }
+pub fn V.splat(re: f64, im: f64) -> V { V { re: std.simd.f64x4.splat(re), im: std.simd.f64x4.splat(im) } }
 
 /// `a` times `exp(-i pi / 4)`
 @inline(always)
-priv fn V.eighth(a: V) -> V { V { re: a.re + a.im, im: a.im - a.re }.scale(COS_8) }
+pub fn V.eighth(a: V) -> V { V { re: a.re + a.im, im: a.im - a.re }.scale(COS_8) }
 /// `a` times `exp(-3 i pi / 4)`
 @inline(always)
-priv fn V.eighth_back(a: V) -> V { V { re: a.im - a.re, im: -(a.re + a.im) }.scale(COS_8) }
+pub fn V.eighth_back(a: V) -> V { V { re: a.im - a.re, im: -(a.re + a.im) }.scale(COS_8) }
 /// The same numbers in the opposite order.
 @inline(always)
-priv fn V.reverse(a: V) -> V { V { re: turned(a.re), im: turned(a.im) } }
+pub fn V.reverse(a: V) -> V { V { re: turned(a.re), im: turned(a.im) } }
 @inline(always)
 priv fn turned(v: simd<f64, 4>) -> simd<f64, 4> {
     let a = std.simd.f64x4.to_array(v)
@@ -70,7 +70,7 @@ priv fn transposed(
 
 /// `count <= 4` numbers from `at`, the missing ones being zero.
 @inline(always)
-priv fn V.load(re: [f64], im: [f64], at: u64, count: u64) -> V {
+pub fn V.load(re: [f64], im: [f64], at: u64, count: u64) -> V {
     if count == 4 {
         V { re: std.simd.f64x4.load_slice(re, at), im: std.simd.f64x4.load_slice(im, at) }
     } else { load_part(re, im, at, count) }
@@ -86,7 +86,7 @@ priv fn load_part(re: [f64], im: [f64], at: u64, count: u64) -> V {
     V { re: std.simd.f64x4.from_array(a), im: std.simd.f64x4.from_array(b) }
 }
 @inline(always)
-priv fn V.store(v: V, mut re: [f64], mut im: [f64], at: u64, count: u64) {
+pub fn V.store(v: V, mut re: [f64], mut im: [f64], at: u64, count: u64) {
     if count == 4 {
         std.simd.f64x4.store_slice(v.re, mut re, at)
         std.simd.f64x4.store_slice(v.im, mut im, at)
@@ -160,6 +160,67 @@ priv fn join4(
     ca.sub_i(db).turned(turn, w1).store(mut yr, mut yi, to + s, n)
     ac.sub(bd).turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
     ca.add_i(db).turned(turn, w3).store(mut yr, mut yi, to + 3 * s, n)
+}
+
+priv fn pass8(m: u64, s: u64, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    if m == 1 {
+        pass8_at(1, s, false, wr, wi, re, im, mut yr, mut yi)
+        return
+    }
+    match s {
+        4 => pass8_at(m, 4, true, wr, wi, re, im, mut yr, mut yi)
+        16 => pass8_at(m, 16, true, wr, wi, re, im, mut yr, mut yi)
+        32 => pass8_at(m, 32, true, wr, wi, re, im, mut yr, mut yi)
+        _ => pass8_at(m, s, true, wr, wi, re, im, mut yr, mut yi)
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn pass8_at(m: u64, s: u64, turn: bool, wr: [f64], wi: [f64], re: [f64], im: [f64], mut yr: [f64], mut yi: [f64]) {
+    let n = m * s
+    let (xr, xi, ur, ui) = (re[..8 * n], im[..8 * n], wr[..7 * m], wi[..7 * m])
+    let w: [V; 8] = [V.splat(1.0, 0.0); 8]
+    for p in 0..m {
+        for k in 0..7 { w[k + 1] = V.splat(ur[7 * p + k], ui[7 * p + k]) }
+        let q: u64 = 0
+        while q + 4 <= s {
+            join8(p * s + q, n, 8 * p * s + q, s, 4, turn, w, xr, xi, mut yr[..8 * n], mut yi[..8 * n])
+            q += 4
+        }
+        if q < s {
+            let (from, count) = if s >= 4 { (s - 4, 4u64) } else { (q, s - q) }
+            join8(p * s + from, n, 8 * p * s + from, s, count, turn, w, xr, xi, mut yr[..8 * n], mut yi[..8 * n])
+        }
+    }
+}
+@overflow(wrap)
+@inline(always)
+priv fn join8(
+    from: u64, gap: u64, to: u64, s: u64, n: u64, turn: bool, w: [V; 8],
+    re: [f64], im: [f64], mut yr: [f64], mut yi: [f64],
+) {
+    let (x0, x1, x2, x3, x4, x5, x6, x7) = eighths(
+        V.load(re, im, from, n), V.load(re, im, from + gap, n),
+        V.load(re, im, from + 2 * gap, n), V.load(re, im, from + 3 * gap, n),
+        V.load(re, im, from + 4 * gap, n), V.load(re, im, from + 5 * gap, n),
+        V.load(re, im, from + 6 * gap, n), V.load(re, im, from + 7 * gap, n),
+    )
+    x0.store(mut yr, mut yi, to, n)
+    x1.turned(turn, w[1]).store(mut yr, mut yi, to + s, n)
+    x2.turned(turn, w[2]).store(mut yr, mut yi, to + 2 * s, n)
+    x3.turned(turn, w[3]).store(mut yr, mut yi, to + 3 * s, n)
+    x4.turned(turn, w[4]).store(mut yr, mut yi, to + 4 * s, n)
+    x5.turned(turn, w[5]).store(mut yr, mut yi, to + 5 * s, n)
+    x6.turned(turn, w[6]).store(mut yr, mut yi, to + 6 * s, n)
+    x7.turned(turn, w[7]).store(mut yr, mut yi, to + 7 * s, n)
+}
+/// The transform of eight points.
+@inline(always)
+priv fn eighths(a: V, b: V, c: V, d: V, e: V, f: V, g: V, h: V) -> (V, V, V, V, V, V, V, V) {
+    let (a0, a1, a2, a3) = quarters(a, c, e, g)
+    let (b0, b1, b2, b3) = quarters(b, d, f, h)
+    let (c1, c3) = (b1.eighth(), b3.eighth_back())
+    (a0.add(b0), a1.add(c1), a2.sub_i(b2), a3.add(c3), a0.sub(b0), a1.sub(c1), a2.add_i(b2), a3.sub(c3))
 }
 
 /// Two radix-4 passes in one trip through memory.
@@ -399,12 +460,18 @@ priv fn join3(
     let a = V.load(re[..gap], im[..gap], from, n)
     let b = V.load(re[gap..2 * gap], im[gap..2 * gap], from, n)
     let c = V.load(re[2 * gap..3 * gap], im[2 * gap..3 * gap], from, n)
+    let (x0, x1, x2) = thirds(a, b, c)
+    x0.store(mut yr, mut yi, to, n)
+    x1.turned(turn, w1).store(mut yr, mut yi, to + s, n)
+    x2.turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
+}
+/// The transform of three points.
+@inline(always)
+priv fn thirds(a: V, b: V, c: V) -> (V, V, V) {
     let sum = b.add(c)
     let mid = a.add_scaled(sum, std.simd.f64x4.splat(-0.5))
     let side = b.sub(c).scale(0.8660254037844386)
-    a.add(sum).store(mut yr, mut yi, to, n)
-    mid.sub_i(side).turned(turn, w1).store(mut yr, mut yi, to + s, n)
-    mid.add_i(side).turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
+    (a.add(sum), mid.sub_i(side), mid.add_i(side))
 }
 
 /// Cosines and sines of `2 pi / 5` and `4 pi / 5`.
@@ -455,17 +522,23 @@ priv fn join5(
     let c = V.load(re[2 * gap..3 * gap], im[2 * gap..3 * gap], from, n)
     let d = V.load(re[3 * gap..4 * gap], im[3 * gap..4 * gap], from, n)
     let e = V.load(re[4 * gap..5 * gap], im[4 * gap..5 * gap], from, n)
+    let (x0, x1, x2, x3, x4) = fifths(a, b, c, d, e)
+    x0.store(mut yr, mut yi, to, n)
+    x1.turned(turn, w1).store(mut yr, mut yi, to + s, n)
+    x2.turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
+    x3.turned(turn, w3).store(mut yr, mut yi, to + 3 * s, n)
+    x4.turned(turn, w4).store(mut yr, mut yi, to + 4 * s, n)
+}
+/// The transform of five points.
+@inline(always)
+priv fn fifths(a: V, b: V, c: V, d: V, e: V) -> (V, V, V, V, V) {
     let (be, eb, cd, dc) = (b.add(e), b.sub(e), c.add(d), c.sub(d))
     let (c1, c2) = (std.simd.f64x4.splat(COS1), std.simd.f64x4.splat(COS2))
     let near = a.add_scaled(be, c1).add_scaled(cd, c2)
     let far = a.add_scaled(be, c2).add_scaled(cd, c1)
     let near_i = eb.scale(SIN1).add_scaled(dc, std.simd.f64x4.splat(SIN2))
     let far_i = eb.scale(SIN2).add_scaled(dc, std.simd.f64x4.splat(-SIN1))
-    a.add(be).add(cd).store(mut yr, mut yi, to, n)
-    near.sub_i(near_i).turned(turn, w1).store(mut yr, mut yi, to + s, n)
-    far.sub_i(far_i).turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
-    far.add_i(far_i).turned(turn, w3).store(mut yr, mut yi, to + 3 * s, n)
-    near.add_i(near_i).turned(turn, w4).store(mut yr, mut yi, to + 4 * s, n)
+    (a.add(be).add(cd), near.sub_i(near_i), far.sub_i(far_i), far.add_i(far_i), near.add_i(near_i))
 }
 
 /// Cosines and sines of `2 pi / 7`, `4 pi / 7` and `6 pi / 7`.
@@ -521,22 +594,31 @@ priv fn join7(
     let e = V.load(re[4 * gap..5 * gap], im[4 * gap..5 * gap], from, n)
     let f = V.load(re[5 * gap..6 * gap], im[5 * gap..6 * gap], from, n)
     let g = V.load(re[6 * gap..7 * gap], im[6 * gap..7 * gap], from, n)
+    let (x0, x1, x2, x3, x4, x5, x6) = sevenths(a, b, c, d, e, f, g)
+    x0.store(mut yr, mut yi, to, n)
+    x1.turned(turn, w1).store(mut yr, mut yi, to + s, n)
+    x2.turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
+    x3.turned(turn, w3).store(mut yr, mut yi, to + 3 * s, n)
+    x4.turned(turn, w4).store(mut yr, mut yi, to + 4 * s, n)
+    x5.turned(turn, w5).store(mut yr, mut yi, to + 5 * s, n)
+    x6.turned(turn, w6).store(mut yr, mut yi, to + 6 * s, n)
+}
+/// The transform of seven points.
+@inline(always)
+priv fn sevenths(a: V, b: V, c: V, d: V, e: V, f: V, g: V) -> (V, V, V, V, V, V, V) {
     let (bg, gb, cf, fc, de, ed) = (b.add(g), b.sub(g), c.add(f), c.sub(f), d.add(e), d.sub(e))
     let (c1, c2, c3) = (std.simd.f64x4.splat(COS7_1), std.simd.f64x4.splat(COS7_2), std.simd.f64x4.splat(COS7_3))
     let (s1, s2, s3) = (std.simd.f64x4.splat(SIN7_1), std.simd.f64x4.splat(SIN7_2), std.simd.f64x4.splat(SIN7_3))
-    a.add(bg).add(cf).add(de).store(mut yr, mut yi, to, n)
     let x1 = a.add_scaled(bg, c1).add_scaled(cf, c2).add_scaled(de, c3)
     let y1 = gb.scale(SIN7_1).add_scaled(fc, s2).add_scaled(ed, s3)
-    x1.sub_i(y1).turned(turn, w1).store(mut yr, mut yi, to + s, n)
-    x1.add_i(y1).turned(turn, w6).store(mut yr, mut yi, to + 6 * s, n)
     let x2 = a.add_scaled(bg, c2).add_scaled(cf, c3).add_scaled(de, c1)
     let y2 = gb.scale(SIN7_2).add_scaled(fc, -s3).add_scaled(ed, -s1)
-    x2.sub_i(y2).turned(turn, w2).store(mut yr, mut yi, to + 2 * s, n)
-    x2.add_i(y2).turned(turn, w5).store(mut yr, mut yi, to + 5 * s, n)
     let x3 = a.add_scaled(bg, c3).add_scaled(cf, c1).add_scaled(de, c2)
     let y3 = gb.scale(SIN7_3).add_scaled(fc, -s1).add_scaled(ed, s2)
-    x3.sub_i(y3).turned(turn, w3).store(mut yr, mut yi, to + 3 * s, n)
-    x3.add_i(y3).turned(turn, w4).store(mut yr, mut yi, to + 4 * s, n)
+    (
+        a.add(bg).add(cf).add(de), x1.sub_i(y1), x2.sub_i(y2), x3.sub_i(y3),
+        x3.add_i(y3), x2.add_i(y2), x1.add_i(y1),
+    )
 }
 
 /// A pass of radix 11 or 13.
