@@ -1,0 +1,39 @@
+namespace librosa.tests
+
+const SIZES: [u64; 9] = [1, 2, 3, 7, 16, 100, 1024, 1000, 1009]
+
+test "fft matches numpy" {
+    provide { std.sys.Host } {
+        for n in SIZES {
+            let x = librosa.testkit.complex("base/fft_in_$n")?
+            let f = librosa.CArray.new([n], librosa.fft.fft(x.data))
+            assert librosa.testkit.diff_complex(f, librosa.testkit.complex("base/fft_out_$n")?) == ""
+            let i = librosa.CArray.new([n], librosa.fft.ifft(x.data))
+            assert librosa.testkit.diff_complex(i, librosa.testkit.complex("base/ifft_out_$n")?) == ""
+            let re = [z.re for z in x.data]
+            let r = librosa.fft.rfft(re, n)
+            let back = librosa.Array.from_vec(librosa.fft.irfft(r, n))
+            assert librosa.testkit.diff(back, librosa.testkit.real("base/irfft_out_$n")?) == ""
+            let r2 = librosa.CArray.new([n / 2 + 1], move r)
+            assert librosa.testkit.diff_complex(r2, librosa.testkit.complex("base/rfft_out_$n")?) == ""
+        }
+    }
+}
+
+test "npy reads integers and round-trips floats" {
+    provide { std.sys.Host } {
+        let a = librosa.testkit.real("base/ints")?
+        assert a == librosa.Array.new([2, 3], [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0])
+        let back = librosa.npy.decode(librosa.npy.encode(a))?
+        assert back is .Real(b) && b == a
+        assert a.transpose() == librosa.Array.new([3, 2], [-3.0, 0.0, -2.0, 1.0, -1.0, 2.0])
+    }
+}
+
+test "diff reports mismatches and NaN" {
+    let a = librosa.Array.from_vec([1.0, std.f64.NAN])
+    let b = librosa.Array.from_vec([1.0, 2.0])
+    assert librosa.testkit.diff(a, a) == ""
+    assert librosa.testkit.diff(a, b) != ""
+    assert librosa.testkit.diff(b, a) != ""
+}

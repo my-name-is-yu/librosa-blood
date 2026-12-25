@@ -1,0 +1,12 @@
+namespace librosa
+
+/// Every recoverable failure in the package.
+@derive(Eq, Show)
+pub enum Error {
+    /// An argument is outside the range the function accepts.
+    Parameter { message: str }
+    /// A file or byte stream could not be read or written.
+    Io { message: str }
+    /// The input is valid but this port does not handle it.
+    Unsupported { message: str }
+}

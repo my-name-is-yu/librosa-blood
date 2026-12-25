@@ -1,0 +1,107 @@
+/// Reads and writes NumPy `.npy` files.
+namespace librosa.npy
+
+/// What a `.npy` file holds.
+pub enum Value {
+    Real { array: librosa.Array }
+    Complex { array: librosa.CArray }
+}
+
+priv fn bad(message: str) -> librosa.Error { librosa.Error.Io { message: "npy: $message" } }
+
+/// The text between `after` and the next `until` in the header.
+priv fn between(head: str, after: str, until: str) -> str fails { librosa.Error } {
+    let a = (head.find(after) catch { _ => fail bad("header lacks $after") }) + after.len()
+    let b = head.find_from(until, a) catch { _ => fail bad("header is cut short") }
+    head[a..b].clone()
+}
+
+/// Decodes a C-order file of bool, integer, float or complex elements as `f64`.
+pub fn decode(file: [u8]) -> Value fails { librosa.Error } {
+    if file.len() < 12 || file[0] != 0x93 || file[1] != 'N' { fail bad("not an npy file") }
+    let wide = file[6] >= 2
+    let start: u64 = if wide { 12 } else { 10 }
+    let head_len = file[8].to_u64() | (file[9].to_u64() << 8)
+    if wide { head_len |= (file[10].to_u64() << 16) | (file[11].to_u64() << 24) }
+    let body = start + head_len
+    if file.len() < body { fail bad("header is cut short") }
+    let head = std.text.from_utf8_slice(file[start..body]) catch { _ => fail bad("header is not text") }
+    if head.contains("'fortran_order': True") { fail bad("Fortran order is not supported") }
+    let descr = between(head, "'descr': '", "'")?
+    let shape: Vec<u64> = []
+    for part in between(head, "'shape': (", ")")?.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { shape.push(std.num.parse_u64(t) catch { _ => fail bad("bad shape") }) }
+    }
+    let n = librosa.shape_size(shape)
+    let kind = descr[1..].clone()
+    let width: u64 = match kind.byte(1) { '1' => if kind.len() > 2 { 16 } else { 1 }, '2' => 2, '4' => 4, '8' => 8, _ => 0 }
+    if width == 0 { fail bad("unsupported type $descr") }
+    if file.len() < body + n * width { fail bad("data is cut short") }
+    if kind.byte(0) == 'c' {
+        let out: Vec<librosa.Complex> = Vec.with_capacity(n)
+        let half = width / 2
+        for i in 0..n {
+            let p = body + i * width
+            out.push(librosa.Complex { re: float_at(file, p, half), im: float_at(file, p + half, half) })
+        }
+        return .Complex(librosa.CArray.new(move shape, move out))
+    }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let c = kind.byte(0)
+    for i in 0..n {
+        let p = body + i * width
+        out.push(if c == 'f' { float_at(file, p, width) } else {
+            let u = word_at(file, p, width)
+            let sh = 64 - 8 * width
+            if c == 'i' { ((u << sh).to_i64() >> sh.to_i64()).to_f64() } else { u.to_f64() }
+        })
+    }
+    .Real(librosa.Array.new(move shape, move out))
+}
+
+priv fn word_at(b: [u8], at: u64, width: u64) -> u64 {
+    let u: u64 = 0
+    for k in 0..width { u |= b[at + k].to_u64() << (8 * k) }
+    u
+}
+priv fn float_at(b: [u8], at: u64, width: u64) -> f64 {
+    let u = word_at(b, at, width)
+    if width == 4 { std.f32.from_bits(u.to_u32()).to_f64() } else { std.f64.from_bits(u) }
+}
+
+/// Encodes as little-endian `<f8`.
+pub fn encode(a: librosa.Array) -> Vec<u8> {
+    let dims = ""
+    for d in a.shape { dims.push("$d, ") }
+    let head = "{'descr': '<f8', 'fortran_order': False, 'shape': ($dims), }"
+    while (head.len() + 11) % 64 != 0 { head.push(" ") }
+    head.push("\n")
+    let out = std.bytes.Bytes.with_capacity(10 + head.len() + 8 * a.data.len())
+    out.push_byte(0x93)
+    out.push_str("NUMPY")
+    out.push_byte(1)
+    out.push_byte(0)
+    out.push_u16_le(head.len().to_u16())
+    out.push_str(head)
+    for x in a.data { out.push_u64_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads a real-valued file.
+pub fn load(path: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    match move decode(read(path)?)? {
+        .Real(a) => a
+        .Complex(_) => fail bad("$path is complex")
+    }
+}
+/// Reads a complex-valued file.
+pub fn load_complex(path: str) -> librosa.CArray needs { std.sys.Fs } fails { librosa.Error } {
+    match move decode(read(path)?)? {
+        .Complex(a) => a
+        .Real(_) => fail bad("$path is real")
+    }
+}
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { librosa.Error } {
+    std.sys.Fs.read(path) catch { _ => fail bad("cannot read $path") }
+}

@@ -1,0 +1,11 @@
+/// `librosa`: audio and music analysis, ported from the Python library of the same name.
+Package {
+    name: "librosa"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs]
+    batches: [
+        Batch { name: "librosa", include: ["*.blood"], exclude: ["tests/*.blood", "examples/*.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["tests/*.blood"] }
+    ]
+}

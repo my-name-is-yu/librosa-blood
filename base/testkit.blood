@@ -1,0 +1,52 @@
+/// Helpers that compare results with fixtures made by the Python library.
+namespace librosa.testkit
+
+/// `""` when every element is within `atol + rtol * |want|`; otherwise says where it is not.
+/// NaN matches NaN and an infinity matches itself.
+pub fn diff(got: librosa.Array, want: librosa.Array, rtol: f64 = 1e-7, atol: f64 = 1e-9) -> str {
+    if got.shape != want.shape { return "shape ${dims(got.shape)}, want ${dims(want.shape)}" }
+    let bad: u64 = 0
+    let worst: f64 = -1.0
+    let at: u64 = 0
+    for i in 0..want.data.len() {
+        let (g, w) = (got.data[i], want.data[i])
+        if g == w || (g.is_nan() && w.is_nan()) { continue }
+        let e = (g - w).abs()
+        if e <= atol + rtol * w.abs() && w.is_finite() { continue }
+        bad += 1
+        let rank = if e.is_nan() { std.f64.INFINITY } else { e }
+        if rank > worst {
+            worst = rank
+            at = i
+        }
+    }
+    if bad == 0 { return "" }
+    "$bad of ${want.data.len()} differ; worst at $at: got ${got.data[at]}, want ${want.data[at]}"
+}
+
+pub fn diff_complex(got: librosa.CArray, want: librosa.CArray, rtol: f64 = 1e-7, atol: f64 = 1e-9) -> str {
+    if got.shape != want.shape { return "shape ${dims(got.shape)}, want ${dims(want.shape)}" }
+    for i in 0..want.data.len() {
+        let (g, w) = (got.data[i], want.data[i])
+        // Written so that a NaN difference counts as a mismatch.
+        if !(g.sub(w).abs() <= atol + rtol * w.abs()) {
+            return "at $i: got ${g.re} ${g.im}, want ${w.re} ${w.im}"
+        }
+    }
+    ""
+}
+
+/// Fixture `name`, such as `"spectrum/stft_y"`.
+pub fn real(name: str) -> librosa.Array needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.npy.load("fixtures/$name.npy")?
+}
+pub fn complex(name: str) -> librosa.CArray needs { std.sys.Fs } fails { librosa.Error } {
+    librosa.npy.load_complex("fixtures/$name.npy")?
+}
+
+priv fn dims(s: [u64]) -> str {
+    let out = "("
+    for d in s { out.push("$d,") }
+    out.push(")")
+    out
+}

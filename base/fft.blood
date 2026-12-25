@@ -1,0 +1,160 @@
+namespace librosa.fft
+
+/// Precomputed tables for discrete Fourier transforms of one length.
+/// Lengths that are not a power of two go through Bluestein's algorithm.
+pub struct Plan {
+    pub n: u64
+    /// Power-of-two size actually transformed: `n`, or the Bluestein convolution size.
+    priv m: u64
+    priv rev: Vec<u64>
+    /// `exp(-2 pi i k / m)` for `k < m / 2`.
+    priv tw: Vec<librosa.Complex>
+    /// Bluestein chirp `exp(-pi i k^2 / n)`; empty for a power of two.
+    priv chirp: Vec<librosa.Complex>
+    /// Transform of the conjugate chirp, scaled by `1 / m`.
+    priv kernel: Vec<librosa.Complex>
+}
+
+priv fn is_pow2(n: u64) -> bool { n > 0 && n & (n - 1) == 0 }
+
+/// The smallest power of two that is at least `n`.
+pub fn next_pow2(n: u64) -> u64 {
+    let m: u64 = 1
+    while m < n { m *= 2 }
+    m
+}
+
+/// The smallest 5-smooth number that is at least `n`.
+pub fn next_fast_len(n: u64) -> u64 {
+    let k = std.num.max(n, 1)
+    loop (c: u64 = k) {
+        let r = c
+        while r % 2 == 0 { r /= 2 }
+        while r % 3 == 0 { r /= 3 }
+        while r % 5 == 0 { r /= 5 }
+        if r == 1 { break c }
+        continue(c + 1)
+    }
+}
+
+pub fn Plan.new(n: u64) -> Plan {
+    assert n > 0
+    let direct = is_pow2(n)
+    let m = if direct { n } else { next_pow2(2 * n - 1) }
+    let bits: u64 = 0
+    while (1u64 << bits) < m { bits += 1 }
+    let rev = Vec.filled<u64>(m, 0)
+    for i in 1..m { rev[i] = (rev[i >> 1] >> 1) | ((i & 1) << (bits - 1)) }
+    let tw: Vec<librosa.Complex> = Vec.with_capacity(m / 2)
+    for k in 0..m / 2 {
+        tw.push(librosa.Complex.from_polar(1.0, -2.0 * std.f64.PI * k.to_f64() / m.to_f64()))
+    }
+    let p = Plan { n, m, rev: move rev, tw: move tw, chirp: [], kernel: [] }
+    if direct { return p }
+    let chirp: Vec<librosa.Complex> = Vec.with_capacity(n)
+    // k^2 is reduced modulo 2n first, so the angle keeps full precision.
+    for k in 0..n {
+        chirp.push(librosa.Complex.from_polar(1.0, 0.0 - std.f64.PI * (k * k % (2 * n)).to_f64() / n.to_f64()))
+    }
+    let kernel = Vec.filled<librosa.Complex>(m, librosa.COMPLEX_ZERO)
+    let inv = 1.0 / m.to_f64()
+    for k in 0..n {
+        let c = chirp[k].conj().scale(inv)
+        kernel[k] = c
+        if k > 0 { kernel[m - k] = c }
+    }
+    radix2(p.rev, p.tw, mut kernel)
+    p.chirp = move chirp
+    p.kernel = move kernel
+    p
+}
+
+priv fn radix2(rev: [u64], tw: [librosa.Complex], mut x: [librosa.Complex]) {
+    let n = x.len()
+    for i in 0..n {
+        let j = rev[i]
+        if i < j {
+            let t = x[i]
+            x[i] = x[j]
+            x[j] = t
+        }
+    }
+    let half: u64 = 1
+    while half < n {
+        let step = n / (2 * half)
+        let start: u64 = 0
+        while start < n {
+            for k in 0..half {
+                let w = tw[k * step]
+                let a = x[start + k]
+                let b = x[start + k + half]
+                let tr = b.re * w.re - b.im * w.im
+                let ti = b.re * w.im + b.im * w.re
+                x[start + k] = librosa.Complex { re: a.re + tr, im: a.im + ti }
+                x[start + k + half] = librosa.Complex { re: a.re - tr, im: a.im - ti }
+            }
+            start += 2 * half
+        }
+        half *= 2
+    }
+}
+
+/// Unnormalised forward transform, in place. `x` must hold `n` values.
+pub fn Plan.forward(p: Plan, mut x: [librosa.Complex]) {
+    assert x.len() == p.n
+    if p.chirp.is_empty() {
+        radix2(p.rev, p.tw, mut x)
+        return
+    }
+    let w = Vec.filled<librosa.Complex>(p.m, librosa.COMPLEX_ZERO)
+    for k in 0..p.n { w[k] = x[k].mul(p.chirp[k]) }
+    radix2(p.rev, p.tw, mut w)
+    // The conjugations turn the second forward transform into an inverse one.
+    for k in 0..p.m { w[k] = w[k].mul(p.kernel[k]).conj() }
+    radix2(p.rev, p.tw, mut w)
+    for k in 0..p.n { x[k] = w[k].conj().mul(p.chirp[k]) }
+}
+
+/// Inverse transform scaled by `1 / n`, in place.
+pub fn Plan.inverse(p: Plan, mut x: [librosa.Complex]) {
+    for i in 0..x.len() { x[i] = x[i].conj() }
+    p.forward(mut x)
+    let k = 1.0 / p.n.to_f64()
+    for i in 0..x.len() { x[i] = x[i].conj().scale(k) }
+}
+
+/// The `n / 2 + 1` non-negative frequencies of a real signal, cropped or zero-padded to `n`.
+pub fn Plan.rfft(p: Plan, x: [f64]) -> Vec<librosa.Complex> {
+    let w = Vec.filled<librosa.Complex>(p.n, librosa.COMPLEX_ZERO)
+    for i in 0..std.num.min(p.n, x.len()) { w[i].re = x[i] }
+    p.forward(mut w)
+    w.truncate(p.n / 2 + 1)
+    w
+}
+
+/// The real signal of length `n` whose non-negative frequencies are `x`. Missing bins are zero.
+pub fn Plan.irfft(p: Plan, x: [librosa.Complex]) -> Vec<f64> {
+    let w = Vec.filled<librosa.Complex>(p.n, librosa.COMPLEX_ZERO)
+    for k in 0..std.num.min(p.n / 2 + 1, x.len()) {
+        w[k] = x[k]
+        if k > 0 { w[p.n - k] = x[k].conj() }
+    }
+    w[0].im = 0.0
+    if p.n % 2 == 0 { w[p.n / 2].im = 0.0 }
+    p.inverse(mut w)
+    [z.re for z in w]
+}
+
+/// One-shot transforms; build a `Plan` to run many of the same length.
+pub fn fft(x: [librosa.Complex]) -> Vec<librosa.Complex> {
+    let w = x.to_vec()
+    Plan.new(w.len()).forward(mut w)
+    w
+}
+pub fn ifft(x: [librosa.Complex]) -> Vec<librosa.Complex> {
+    let w = x.to_vec()
+    Plan.new(w.len()).inverse(mut w)
+    w
+}
+pub fn rfft(x: [f64], n: u64) -> Vec<librosa.Complex> { Plan.new(n).rfft(x) }
+pub fn irfft(x: [librosa.Complex], n: u64) -> Vec<f64> { Plan.new(n).irfft(x) }

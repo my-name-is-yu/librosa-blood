@@ -1,0 +1,192 @@
+namespace librosa
+
+/// A complex number.
+@derive(Copy, Eq, Show)
+pub struct Complex { pub re: f64, pub im: f64 }
+
+pub const COMPLEX_ZERO: Complex = Complex { re: 0.0, im: 0.0 }
+
+pub fn Complex.new(re: f64, im: f64) -> Complex { Complex { re, im } }
+/// `mag * exp(i * phase)`.
+pub fn Complex.from_polar(mag: f64, phase: f64) -> Complex {
+    let (s, c) = phase.sin_cos()
+    Complex { re: mag * c, im: mag * s }
+}
+pub fn Complex.add(a: Complex, b: Complex) -> Complex { Complex { re: a.re + b.re, im: a.im + b.im } }
+pub fn Complex.sub(a: Complex, b: Complex) -> Complex { Complex { re: a.re - b.re, im: a.im - b.im } }
+pub fn Complex.mul(a: Complex, b: Complex) -> Complex {
+    Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+pub fn Complex.div(a: Complex, b: Complex) -> Complex {
+    let d = b.re * b.re + b.im * b.im
+    Complex { re: (a.re * b.re + a.im * b.im) / d, im: (a.im * b.re - a.re * b.im) / d }
+}
+pub fn Complex.scale(a: Complex, k: f64) -> Complex { Complex { re: a.re * k, im: a.im * k } }
+pub fn Complex.conj(a: Complex) -> Complex { Complex { re: a.re, im: 0.0 - a.im } }
+pub fn Complex.abs(a: Complex) -> f64 { a.re.hypot(a.im) }
+pub fn Complex.abs2(a: Complex) -> f64 { a.re * a.re + a.im * a.im }
+pub fn Complex.angle(a: Complex) -> f64 { a.im.atan2(a.re) }
+
+/// The number of elements an array of `shape` holds.
+pub fn shape_size(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for d in shape { n *= d }
+    n
+}
+
+/// A dense row-major (C order) array of `f64`, like a NumPy `ndarray`.
+@derive(Eq)
+pub struct Array { pub shape: Vec<u64>, pub data: Vec<f64> }
+
+/// Traps unless `data` holds exactly as many elements as `shape` asks for.
+pub fn Array.new(move shape: Vec<u64>, move data: Vec<f64>) -> Array {
+    assert shape_size(shape) == data.len()
+    Array { shape: move shape, data: move data }
+}
+pub fn Array.filled(move shape: Vec<u64>, value: f64) -> Array {
+    let n = shape_size(shape)
+    Array { shape: move shape, data: Vec.filled<f64>(n, value) }
+}
+pub fn Array.zeros(move shape: Vec<u64>) -> Array { Array.filled(move shape, 0.0) }
+/// A one-dimensional array.
+pub fn Array.from_vec(move data: Vec<f64>) -> Array {
+    let n = data.len()
+    Array { shape: [n], data: move data }
+}
+/// A one-dimensional array copied from a slice.
+pub fn Array.from_slice(xs: [f64]) -> Array { Array.from_vec(xs.to_vec()) }
+pub fn Array.ndim(a: Array) -> u64 { a.shape.len() }
+pub fn Array.len(a: Array) -> u64 { a.data.len() }
+/// The size of the last axis; 1 for a zero-dimensional array.
+pub fn Array.cols(a: Array) -> u64 {
+    let d = a.shape.len()
+    if d == 0 { 1 } else { a.shape[d - 1] }
+}
+/// The size of the second-to-last axis; 1 when there is none.
+pub fn Array.rows(a: Array) -> u64 {
+    let d = a.shape.len()
+    if d < 2 { 1 } else { a.shape[d - 2] }
+}
+/// How many 2-D matrices (rows x cols) are stacked in the leading axes.
+pub fn Array.batches(a: Array) -> u64 {
+    let d = a.shape.len()
+    if d < 3 { 1 } else { shape_size(a.shape.view_of()[0..d - 2]) }
+}
+/// Element `(r, c)` of a 2-D array.
+@inline
+pub fn Array.at(a: Array, r: u64, c: u64) -> f64 { a.data[r * a.cols() + c] }
+@inline
+pub fn Array.set(mut a: Array, r: u64, c: u64, value: f64) {
+    let i = r * a.cols() + c
+    a.data[i] = value
+}
+/// Row `r` of the array flattened to `(.., cols)`.
+pub fn Array.row(a: Array, r: u64) -> [f64] {
+    let n = a.cols()
+    a.data.view_of()[r * n..(r + 1) * n]
+}
+/// Matrix `b` of the stack as an owned 2-D array.
+pub fn Array.batch(a: Array, b: u64) -> Array {
+    let (r, c) = (a.rows(), a.cols())
+    Array { shape: [r, c], data: a.data.view_of()[b * r * c..(b + 1) * r * c].to_vec() }
+}
+/// The same elements under another shape of equal size.
+pub fn Array.reshape(move a: Array, move shape: Vec<u64>) -> Array {
+    let Array { data, .. } = move a
+    Array.new(move shape, move data)
+}
+/// Swaps the last two axes.
+pub fn Array.transpose(a: Array) -> Array {
+    if a.shape.len() < 2 { return a.clone() }
+    let (r, c, b) = (a.rows(), a.cols(), a.batches())
+    let out = Array.zeros(swapped_shape(a.shape))
+    for k in 0..b {
+        let base = k * r * c
+        for i in 0..r {
+            for j in 0..c { out.data[base + j * r + i] = a.data[base + i * c + j] }
+        }
+    }
+    out
+}
+pub fn Array.map(a: Array, f: f64 -> f64 from { f }) -> Array {
+    Array { shape: a.shape.clone(), data: [f(x) for x in a.data] }
+}
+pub fn Array.max(a: Array) -> f64 {
+    let m = 0.0 - std.f64.INFINITY
+    for x in a.data { if x > m || x.is_nan() { m = x } }
+    m
+}
+pub fn Array.min(a: Array) -> f64 {
+    let m = std.f64.INFINITY
+    for x in a.data { if x < m || x.is_nan() { m = x } }
+    m
+}
+
+/// A dense row-major array of complex numbers.
+@derive(Eq)
+pub struct CArray { pub shape: Vec<u64>, pub data: Vec<Complex> }
+
+pub fn CArray.new(move shape: Vec<u64>, move data: Vec<Complex>) -> CArray {
+    assert shape_size(shape) == data.len()
+    CArray { shape: move shape, data: move data }
+}
+pub fn CArray.zeros(move shape: Vec<u64>) -> CArray {
+    let n = shape_size(shape)
+    CArray { shape: move shape, data: Vec.filled<Complex>(n, COMPLEX_ZERO) }
+}
+pub fn CArray.ndim(a: CArray) -> u64 { a.shape.len() }
+pub fn CArray.len(a: CArray) -> u64 { a.data.len() }
+pub fn CArray.cols(a: CArray) -> u64 {
+    let d = a.shape.len()
+    if d == 0 { 1 } else { a.shape[d - 1] }
+}
+pub fn CArray.rows(a: CArray) -> u64 {
+    let d = a.shape.len()
+    if d < 2 { 1 } else { a.shape[d - 2] }
+}
+pub fn CArray.batches(a: CArray) -> u64 {
+    let d = a.shape.len()
+    if d < 3 { 1 } else { shape_size(a.shape.view_of()[0..d - 2]) }
+}
+@inline
+pub fn CArray.at(a: CArray, r: u64, c: u64) -> Complex { a.data[r * a.cols() + c] }
+@inline
+pub fn CArray.set(mut a: CArray, r: u64, c: u64, value: Complex) {
+    let i = r * a.cols() + c
+    a.data[i] = value
+}
+pub fn CArray.row(a: CArray, r: u64) -> [Complex] {
+    let n = a.cols()
+    a.data.view_of()[r * n..(r + 1) * n]
+}
+pub fn CArray.batch(a: CArray, b: u64) -> CArray {
+    let (r, c) = (a.rows(), a.cols())
+    CArray { shape: [r, c], data: a.data.view_of()[b * r * c..(b + 1) * r * c].to_vec() }
+}
+pub fn CArray.transpose(a: CArray) -> CArray {
+    if a.shape.len() < 2 { return a.clone() }
+    let (r, c, b) = (a.rows(), a.cols(), a.batches())
+    let out = CArray.zeros(swapped_shape(a.shape))
+    for k in 0..b {
+        let base = k * r * c
+        for i in 0..r {
+            for j in 0..c { out.data[base + j * r + i] = a.data[base + i * c + j] }
+        }
+    }
+    out
+}
+/// Element magnitudes.
+pub fn CArray.abs(a: CArray) -> Array { Array { shape: a.shape.clone(), data: [z.abs() for z in a.data] } }
+/// Squared element magnitudes.
+pub fn CArray.abs2(a: CArray) -> Array { Array { shape: a.shape.clone(), data: [z.abs2() for z in a.data] } }
+/// Element phases in radians.
+pub fn CArray.angle(a: CArray) -> Array { Array { shape: a.shape.clone(), data: [z.angle() for z in a.data] } }
+
+priv fn swapped_shape(shape: [u64]) -> Vec<u64> {
+    let s = shape.to_vec()
+    let d = s.len()
+    let t = s[d - 1]
+    s[d - 1] = s[d - 2]
+    s[d - 2] = t
+    s
+}
